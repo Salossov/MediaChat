@@ -1,0 +1,1 @@
+<template><span class="brand"><svg viewBox="0 0 36 32" aria-hidden="true"><path fill="#8a6de7" d="M7 6H36V26H31V32H27V29H23V26H7Z"/><path fill="#c6adff" d="M4 0H28V4H32V19H28V23H15V26H11V29H7V23H4V19H0V4H4Z"/><path fill="#211935" d="M7 9H11V14H7ZM14 9H18V14H14ZM21 9H25V14H21Z"/></svg>MediaChat</span></template>

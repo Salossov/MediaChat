@@ -1,0 +1,696 @@
+<script setup lang="ts">
+import { computed, ref, reactive, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move } from 'lucide-vue-next'
+import './editor.css'
+import Timeline from './Timeline.vue'
+import FrameTools from './FrameTools.vue'
+import { useSite } from './store'
+import { errorText, uploadFile } from './api'
+declare global { var mediaWorkerSource: string }
+import type { Media, Reply, Options, Request } from './media'
+
+const props = defineProps<{ source?: File }>()
+const emit = defineEmits<{ saved: [id: string] }>()
+const site = useSite()
+
+type Output = { url: string, filename: string, blob: Blob, count: number }
+type PlayCacheKey = { start: number, seconds: number, fps: number }
+
+const formats = ['webp', 'avif', 'png'] as const
+const kinds = { sticker: ['Стикер', Sticker], emoji: ['Эмодзи', Smile] } as const
+const kind = ref<keyof typeof kinds>('sticker')
+const sizes = computed(() => kind.value === 'sticker' ? [128, 256, 512] : [64, 96, 128])
+const original = { zoom: 1, rotation: 0, flip: false, panX: 0, panY: 0, fill: false }
+const opts = reactive<Required<Options>>({ ...original, size: 256, format: 'webp', animated: false, start: 0, seconds: 2, fps: 12, quality: 82 })
+
+const input = ref<HTMLInputElement>()
+const canvas = ref<HTMLCanvasElement>()
+const mini = ref<HTMLCanvasElement>()
+const timelineRef = ref<InstanceType<typeof Timeline>>()
+
+const info = ref<Media>()
+const file = ref<File>()
+const result = ref<Output>()
+const status = ref('')
+const error = ref('')
+const over = ref(false)
+const saving = ref(false)
+const saved = ref(false)
+
+const playhead = ref(0)
+const playing = ref(false)
+const playLoading = ref(false)
+const stripBusy = ref(false)
+
+const locked = computed(() => !!status.value || saving.value)
+const duration = computed(() => info.value?.duration || 0)
+const maxStart = computed(() => Math.max(0, Math.floor((duration.value - .1) * 100) / 100))
+const maxLength = computed(() => Math.max(.1, Math.min(5, Math.floor((duration.value - opts.start) * 100) / 100)))
+const animated = computed(() => opts.animated && duration.value > 0)
+const count = computed(() => animated.value ? Math.max(1, Math.round(opts.fps * opts.seconds)) : 1)
+const tooBig = computed(() => count.value * opts.size ** 2 > 16777216)
+
+let worker: Worker | undefined
+let bitmap: ImageBitmap | undefined
+let activeFrame: ImageBitmap | undefined
+let activeNaturalAspect = false
+
+let reqSeq = 0
+let latestPreviewId = 0
+let scrubInFlight = false
+let pendingScrubTime: number | null = null
+
+let stripToken = 0
+let playToken = 0
+let playFrames: ImageBitmap[] = []
+let playFps = 12
+let playCacheKey: PlayCacheKey | null = null
+let rafId = 0
+let playOriginMs = 0
+
+function bytes(n: number) { return n < 1048576 ? (n / 1024).toFixed(1) + ' КиБ' : (n / 1048576).toFixed(1) + ' МиБ' }
+function round2(n: number) { return Math.round(n * 100) / 100 }
+function clamp(v: number, lo: number, hi: number) { return Math.max(lo, Math.min(hi, v)) }
+
+function clearPlayFrames() {
+  stopLoop()
+  playToken++
+  playLoading.value = false
+  for (const frame of playFrames) frame?.close()
+  playFrames = []
+  playCacheKey = null
+  activeFrame = undefined
+  activeNaturalAspect = false
+  worker?.postMessage({ cancelPlay: true } satisfies Request)
+}
+
+function stopLoop() {
+  if (rafId) {
+    cancelAnimationFrame(rafId)
+    rafId = 0
+  }
+  playing.value = false
+}
+
+function stopPlayback() {
+  const wasPlaying = playing.value || playLoading.value
+  stopLoop()
+  if (playLoading.value) {
+    clearPlayFrames()
+  }
+  if (wasPlaying) {
+    activeFrame = undefined
+    activeNaturalAspect = false
+    paint()
+  }
+}
+
+function clear() {
+  if (result.value) URL.revokeObjectURL(result.value.url)
+  result.value = undefined
+  saved.value = false
+}
+
+function reset() {
+  clearPlayFrames()
+  stripToken++
+  stripBusy.value = false
+  scrubInFlight = false
+  pendingScrubTime = null
+  timelineRef.value?.resetStrip()
+  worker?.terminate()
+  worker = undefined
+  bitmap?.close()
+  bitmap = undefined
+  activeFrame = undefined
+  activeNaturalAspect = false
+  clear()
+  file.value = info.value = undefined
+  playhead.value = 0
+  error.value = status.value = ''
+}
+
+function paste(e: ClipboardEvent) {
+  const first = e.clipboardData?.files[0]
+  if (first && !locked.value) { e.preventDefault(); load(first) }
+}
+
+onMounted(() => {
+  window.addEventListener('paste', paste)
+  if (props.source) load(props.source)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('paste', paste)
+  reset()
+})
+
+function paint(frame?: ImageBitmap, naturalAspect = false) {
+  const target = frame || activeFrame || bitmap
+  const useNatural = frame ? naturalAspect : (activeFrame ? activeNaturalAspect : false)
+  if (!target || !canvas.value || !info.value) return
+  const { width: w, height: h } = info.value
+  const n = canvas.value.width
+  const ctx = canvas.value.getContext('2d')!
+  ctx.clearRect(0, 0, n, n)
+  ctx.save()
+  ctx.translate(n * (.5 + opts.panX), n * (.5 + opts.panY))
+  ctx.scale(opts.flip ? -1 : 1, 1)
+  ctx.rotate(opts.rotation * Math.PI / 180)
+  if (useNatural) {
+    const factor = (opts.fill ? Math.max(n / w, n / h) : Math.min(n / w, n / h)) * opts.zoom
+    const dw = w * factor
+    const dh = h * factor
+    ctx.drawImage(target, -dw / 2, -dh / 2, dw, dh)
+  } else {
+    const side = n * opts.zoom * (opts.fill ? Math.max(w, h) / Math.min(w, h) : 1)
+    ctx.drawImage(target, -side / 2, -side / 2, side, side)
+  }
+  ctx.restore()
+  if (mini.value) {
+    const small = mini.value.getContext('2d')!
+    small.clearRect(0, 0, 96, 96)
+    small.drawImage(canvas.value, 0, 0, 96, 96)
+  }
+}
+
+const frameActions = {
+  rotate() {
+    opts.rotation = (opts.rotation + 90) % 360
+    opts.panX = opts.panY = 0
+  },
+  flip() {
+    opts.flip = !opts.flip
+    opts.panX = -opts.panX
+  },
+  reset() { Object.assign(opts, original) }
+}
+
+function changeZoom(event: Event) {
+  const input = event.target as HTMLInputElement
+  setZoom(Number(input.value))
+  input.value = String(Math.round(opts.zoom * 100))
+}
+
+function setZoom(percent: number) {
+  if (locked.value) return
+  opts.zoom = clamp(Math.round(percent), 100, 300) / 100
+  clear()
+  pan(opts.panX, opts.panY)
+}
+
+function pan(x: number, y: number) {
+  if (!info.value || locked.value || result.value) return
+  const { width, height } = info.value
+  const w = opts.rotation % 180 ? height : width, h = opts.rotation % 180 ? width : height
+  const scale = opts.zoom / (opts.fill ? Math.min(w, h) : Math.max(w, h))
+  const limit = (v: number, side: number) => {
+    const max = Math.abs(side * scale - 1) / 2
+    return Math.max(-max, Math.min(max, v))
+  }
+  opts.panX = limit(x, w)
+  opts.panY = limit(y, h)
+}
+
+let drag = { x: 0, y: 0 }
+function startDrag(e: PointerEvent) {
+  if (!canvas.value || !info.value || locked.value || e.button !== 0) return
+  canvas.value.setPointerCapture(e.pointerId)
+  drag = { x: e.clientX, y: e.clientY }
+}
+function move(e: PointerEvent) {
+  if (!canvas.value?.hasPointerCapture(e.pointerId)) return
+  const side = canvas.value.clientWidth
+  pan(opts.panX + (e.clientX - drag.x) / side, opts.panY + (e.clientY - drag.y) / side)
+  drag = { x: e.clientX, y: e.clientY }
+}
+
+function matchesPlayCache() {
+  return Boolean(
+    playCacheKey &&
+    playFrames.length > 0 &&
+    Math.abs(playCacheKey.start - opts.start) < 0.005 &&
+    Math.abs(playCacheKey.seconds - opts.seconds) < 0.005 &&
+    Math.abs(playCacheKey.fps - opts.fps) < 0.01
+  )
+}
+
+watch([opts, kind], () => {
+  clear()
+  if (info.value) error.value = ''
+  if (playCacheKey && !matchesPlayCache()) {
+    clearPlayFrames()
+  }
+  paint()
+}, { flush: 'post' })
+
+watch(kind, () => { opts.size = sizes.value[1] })
+watch(maxLength, max => { opts.seconds = Math.min(opts.seconds, max) })
+watch(() => opts.animated, (isAnim) => {
+  if (!isAnim) {
+    clearPlayFrames()
+    requestScrub(playhead.value, true)
+  } else {
+    opts.start = Math.min(opts.start, maxStart.value)
+  }
+})
+
+function sendPreview(time: number) {
+  if (!worker || !info.value) return
+  const reqId = ++reqSeq
+  latestPreviewId = reqId
+  scrubInFlight = true
+  worker.postMessage({ previewAt: clamp(time, 0, duration.value) , reqId } satisfies Request)
+}
+
+function requestScrub(time: number, final: boolean) {
+  if (!worker || !info.value || locked.value) return
+  if (playing.value || playLoading.value) stopPlayback()
+  if (result.value) clear()
+  playhead.value = clamp(time, 0, duration.value)
+  if (!animated.value) opts.start = playhead.value
+  if (!scrubInFlight || final) {
+    pendingScrubTime = null
+    sendPreview(playhead.value)
+  } else {
+    pendingScrubTime = playhead.value
+  }
+}
+
+function requestFilmstrip() {
+  if (!worker || !info.value || duration.value <= 0) return
+  stripToken++
+  const token = stripToken
+  stripBusy.value = true
+  timelineRef.value?.resetStrip()
+  const aspect = info.value.width / info.value.height
+  const h = 56
+  const w = Math.max(36, Math.min(112, Math.round(h * aspect)))
+  const count = Math.max(8, Math.min(14, Math.round(760 / w)))
+  worker.postMessage({ filmstrip: true, count, width: w, height: h, token } satisfies Request)
+}
+
+function startPlayLoop() {
+  if (!playFrames.length || !animated.value) return
+  playing.value = true
+  playLoading.value = false
+  const clipDuration = Math.max(0.1, opts.seconds)
+  const rel = playhead.value >= opts.start && playhead.value < opts.start + clipDuration - 0.02
+    ? playhead.value - opts.start
+    : 0
+  playhead.value = round2(clamp(opts.start + rel, opts.start, opts.start + clipDuration))
+  playOriginMs = performance.now() - rel * 1000
+  const frameStep = (now: number) => {
+    if (!playing.value || !playFrames.length) return
+    const elapsed = ((now - playOriginMs) / 1000) % clipDuration
+    const idx = Math.min(playFrames.length - 1, Math.floor(elapsed * playFps))
+    playhead.value = round2(clamp(opts.start + elapsed, opts.start, opts.start + clipDuration))
+    activeFrame = playFrames[idx]
+    activeNaturalAspect = true
+    paint()
+    rafId = requestAnimationFrame(frameStep)
+  }
+  rafId = requestAnimationFrame(frameStep)
+}
+
+function togglePlay() {
+  if (!worker || !info.value || !animated.value || locked.value) return
+  if (playing.value || playLoading.value) {
+    stopPlayback()
+    sendPreview(playhead.value)
+    return
+  }
+  if (result.value) clear()
+  if (matchesPlayCache()) {
+    startPlayLoop()
+    return
+  }
+  clearPlayFrames()
+  playToken++
+  const token = playToken
+  playLoading.value = true
+  playCacheKey = { start: opts.start, seconds: opts.seconds, fps: opts.fps }
+  worker.postMessage({
+    playClip: true,
+    start: opts.start,
+    seconds: opts.seconds,
+    fps: opts.fps,
+    token,
+  } satisfies Request)
+}
+
+function onTrimChange(newStart: number, newSeconds: number, focusTime: number, final: boolean) {
+  if (locked.value || !info.value) return
+  if (playing.value || playLoading.value) stopPlayback()
+  opts.start = newStart
+  if (animated.value) opts.seconds = Math.min(newSeconds, maxLength.value)
+  playhead.value = clamp(focusTime, 0, duration.value)
+  requestScrub(playhead.value, final)
+}
+
+function stepFrame(delta: number) {
+  if (!info.value || locked.value || duration.value <= 0) return
+  const baseFps = animated.value ? opts.fps : Math.min(60, Math.max(6, info.value.sourceFps || 24))
+  const step = Math.max(0.01, Math.round((1 / baseFps) * 1000) / 1000)
+  const target = round2(clamp(playhead.value + delta * step, 0, duration.value))
+  requestScrub(target, true)
+}
+
+function markIn() {
+  if (!info.value || locked.value || duration.value <= 0) return
+  const s = round2(clamp(playhead.value, 0, maxStart.value))
+  if (!animated.value) {
+    opts.start = s
+    requestScrub(s, true)
+    return
+  }
+  const currentEnd = opts.start + opts.seconds
+  const nextLen = currentEnd > s + 0.1
+    ? Math.min(5, round2(currentEnd - s))
+    : Math.min(5, round2(Math.max(0.1, duration.value - s)))
+  opts.start = s
+  opts.seconds = Math.min(nextLen, maxLength.value)
+  requestScrub(s, true)
+}
+
+function markOut() {
+  if (!info.value || locked.value || !animated.value || duration.value <= 0) return
+  const targetEnd = round2(clamp(playhead.value, 0.1, duration.value))
+  if (targetEnd <= opts.start + 0.05) {
+    const newStart = Math.max(0, round2(targetEnd - 0.1))
+    opts.start = newStart
+    opts.seconds = 0.1
+  } else {
+    opts.seconds = round2(clamp(targetEnd - opts.start, 0.1, maxLength.value))
+  }
+  requestScrub(playhead.value, true)
+}
+
+function select(e: Event) {
+  const target = e.target as HTMLInputElement
+  load(target.files?.[0])
+  target.value = ''
+}
+
+async function load(source?: File) {
+  over.value = false
+  if (!source || saving.value) return
+  if (source.size > 64 * 1024 * 1024) { error.value = 'Выберите файл до 64 МиБ.'; return }
+  reset()
+  Object.assign(opts, original)
+  file.value = source
+  status.value = 'Чтение файла'
+  if(!globalThis.mediaWorkerSource){
+    status.value='Загружаем кодеки'
+    const loaded=await new Promise<boolean>(resolve=>{
+      const script=document.createElement('script')
+      script.src='generated/codecs.js'
+      script.onload=()=>{script.remove();resolve(!!globalThis.mediaWorkerSource)}
+      script.onerror=()=>{script.remove();resolve(false)}
+      document.head.append(script)
+    })
+    if(file.value!==source)return
+    if(!loaded){reset();error.value='Не удалось загрузить кодеки. Проверьте соединение и выберите файл еще раз.';return}
+    status.value='Чтение файла'
+  }
+  const url = URL.createObjectURL(new Blob([globalThis.mediaWorkerSource], { type: 'text/javascript' }))
+  try { worker = new Worker(url) }
+  catch { reset(); error.value = 'Не удалось запустить локальный обработчик.'; return }
+  finally { URL.revokeObjectURL(url) }
+  worker.onerror = () => { reset(); error.value = 'Обработчик остановлен. Попробуйте меньший файл.' }
+  worker.onmessage = ({ data }: MessageEvent<Reply>) => {
+    if (data.thumb) {
+      if (data.token === stripToken) {
+        timelineRef.value?.drawThumb(data.thumb)
+      } else {
+        data.thumb.bitmap.close()
+      }
+      return
+    }
+    if (data.filmstripDone) {
+      if (data.token === stripToken) stripBusy.value = false
+      return
+    }
+    if (data.playFrame) {
+      if (data.token === playToken) {
+        playFrames[data.playFrame.index] = data.playFrame.bitmap
+      } else {
+        data.playFrame.bitmap.close()
+      }
+      return
+    }
+    if (data.playReady) {
+      if (data.token === playToken) {
+        playFps = data.playFps || opts.fps
+        if (playFrames.length > 0 && animated.value) {
+          startPlayLoop()
+        } else {
+          playLoading.value = false
+        }
+      }
+      return
+    }
+    if (data.playError) {
+      if (data.token === playToken) {
+        playLoading.value = false
+        playCacheKey = null
+        error.value = data.playError
+      }
+      return
+    }
+
+    if (data.status !== undefined) {
+      status.value = data.status
+    }
+    if (data.failure) {
+      if (data.reqId && data.reqId !== latestPreviewId) return
+      status.value = ''
+      scrubInFlight = false
+      pendingScrubTime = null
+      if (!info.value) reset()
+      error.value = data.failure
+      return
+    }
+    if (data.preview) {
+      if (data.reqId && data.reqId !== latestPreviewId) {
+        data.preview.close()
+        return
+      }
+      status.value = ''
+      scrubInFlight = false
+      if (data.info) {
+        const receivedInfo = data.info
+        const currentWorker = worker
+        info.value = receivedInfo
+        opts.start = 0
+        opts.animated = receivedInfo.duration > 0
+        opts.seconds = Math.min(2, maxLength.value)
+        playhead.value = 0
+        if (receivedInfo.duration > 0) {
+          void nextTick().then(() => {
+            if (worker === currentWorker && info.value && duration.value > 0) {
+              requestFilmstrip()
+            }
+          })
+        }
+      }
+      bitmap?.close()
+      bitmap = data.preview
+      if (!playing.value) {
+        activeFrame = undefined
+        activeNaturalAspect = false
+      }
+      paint()
+      if (pendingScrubTime !== null && !playing.value && !status.value) {
+        const nextTime = pendingScrubTime
+        pendingScrubTime = null
+        sendPreview(nextTime)
+      }
+      return
+    }
+    if (data.result && data.ext && data.count) {
+      status.value = ''
+      const filename = source.name.replace(/\.[^.]+$/, '').slice(0, 110) + '-' + kind.value + '.' + data.ext
+      result.value = { url: URL.createObjectURL(data.result), filename, blob: data.result, count: data.count }
+    }
+  }
+  worker.postMessage({ file: source } satisfies Request)
+}
+
+function convert() {
+  if (locked.value || tooBig.value || !worker || !info.value) return
+  stopPlayback()
+  clear()
+  error.value = ''
+  status.value = 'Подготовка'
+  worker.postMessage({ ...opts, animated: animated.value } satisfies Request)
+}
+
+async function saveCopy() {
+  const output = result.value
+  if (!output || locked.value || saved.value || !site.can('files.upload')) return
+  saving.value = true
+  error.value = ''
+  try {
+    const copy = await uploadFile(new File([output.blob], output.filename, { type: output.blob.type }))
+    if (result.value !== output) return
+    emit('saved', copy.id)
+    saved.value = true
+    site.note('Копия сохранена в файлах')
+  } catch (cause) { error.value = errorText(cause) }
+  finally { saving.value = false }
+}
+</script>
+
+<template>
+  <div class="studio" :class="{ 'is-empty': !file, 'has-timeline': duration > 0 }">
+    <section class="workbench" aria-label="Область редактирования">
+      <input ref="input" type="file" hidden aria-label="Исходный файл" accept=".avif,.webp,.png,.apng,.jpg,.jpeg,.mp4,.mkv,.avi" @change="select">
+      <div v-if="file" class="source-bar spread">
+        <div>
+          <strong class="block truncate" :title="file.name">{{ file.name }}</strong>
+          <small v-if="info">{{ info.width }} × {{ info.height }} · {{ bytes(file.size) }}{{ duration ? ' · ' + duration.toFixed(2) + ' с' : '' }}</small>
+        </div>
+        <button v-if="status" class="secondary" @click="reset">Отменить</button>
+        <button v-else class="secondary" :disabled="saving" @click="input?.click()"><RefreshCw :size="15" />Заменить</button>
+      </div>
+      <div class="artboard" :class="{ over, blank: !file }" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="load($event.dataTransfer?.files[0])">
+        <div class="board">
+          <button v-if="!file" class="drop" @click="input?.click()">
+            <span class="sample-stack" aria-hidden="true"><i></i><i></i><ImagePlus :size="36" /></span>
+            <strong>Выберите фото или видео</strong>
+            <span>Перетащите файл или вставьте из буфера</span>
+            <span class="primary">Выбрать файл</span>
+            <small>PNG, APNG, WebP, AVIF, JPEG<br>MP4, MKV, AVI до 64 МиБ</small>
+          </button>
+          <template v-else>
+            <canvas
+              v-show="!result"
+              ref="canvas"
+              width="384"
+              height="384"
+              tabindex="0"
+              aria-label="Положение кадра. Перемещайте мышью или стрелками"
+              @wheel.prevent="setZoom(opts.zoom * 100 - Math.sign($event.deltaY) * 5)"
+              @pointerdown="startDrag"
+              @pointermove="move"
+              @keydown.left.prevent="pan(opts.panX - .02, opts.panY)"
+              @keydown.right.prevent="pan(opts.panX + .02, opts.panY)"
+              @keydown.up.prevent="pan(opts.panX, opts.panY - .02)"
+              @keydown.down.prevent="pan(opts.panX, opts.panY + .02)"
+            />
+            <img v-if="result" alt="Результат конвертации" :src="result.url">
+            <span v-if="status" role="status" class="working"><LoaderCircle class="animate-spin" />{{ status }}</span>
+          </template>
+        </div>
+        <span v-if="file && !status" class="stamp"><Check v-if="result" :size="15" />{{ result ? 'Результат' : 'Предпросмотр' }}</span>
+        <label v-if="info && !result" class="zoom-value" title="Масштаб кадра. Можно менять колесом мыши">
+          <input type="number" min="100" max="300" step="1" aria-label="Масштаб" :disabled="locked"
+            :value="Math.round(opts.zoom * 100)" @change="changeZoom" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()">
+          %
+        </label>
+      </div>
+      <div v-if="info && (!result || !duration)" class="frame-footer">
+        <small v-if="!result" class="work-hint"><Move :size="15" />Перемещайте кадр мышью или стрелками</small>
+        <FrameTools v-if="!duration" :disabled="locked" :flipped="opts.flip" v-on="frameActions" />
+      </div>
+      <button v-if="result" class="link text-sm" :disabled="saving" @click="clear(); error = ''"><Undo2 :size="16" />Вернуться к редактированию</button>
+      <button v-if="!file && site.user" class="link" @click="site.page = 'files'"><FolderOpen :size="18" />Открыть с диска MediaChat</button>
+      <span class="error" role="alert">{{ error }}</span>
+    </section>
+
+    <Timeline
+      v-if="info && duration > 0"
+      ref="timelineRef"
+      :duration="duration"
+      :start="opts.start"
+      :seconds="opts.seconds"
+      :fps="opts.fps"
+      :source-fps="info.sourceFps"
+      :animated="animated"
+      :playhead="playhead"
+      :playing="playing"
+      :play-loading="playLoading"
+      :disabled="locked"
+      :strip-busy="stripBusy"
+      :truncated="info.truncated"
+      @update:playhead="playhead = $event"
+      @scrub="requestScrub"
+      @trim-change="onTrimChange"
+      @toggle-play="togglePlay"
+      @step="stepFrame"
+      @mark-in="markIn"
+      @mark-out="markOut"
+    >
+      <FrameTools :disabled="locked" :flipped="opts.flip" v-on="frameActions" />
+    </Timeline>
+
+    <fieldset class="settings inspector" :disabled="locked">
+      <div class="tabs">
+        <button v-for="([label, icon], k) in kinds" :key="k" :class="{ active: kind === k }" :aria-pressed="kind === k" @click="kind = k">
+          <component :is="icon" :size="19" />{{ label }}
+        </button>
+      </div>
+      <div v-show="info" class="chat-sample" :class="{ emoji: kind === 'emoji' }">
+        <div>
+          <span>&lt;{{ site.user?.name || 'Игрок' }}&gt;</span> {{ kind === 'emoji' ? 'Класс!' : '' }}
+          <canvas v-show="!result" ref="mini" width="96" height="96" aria-label="Вид в чате" />
+          <img v-if="result" :src="result.url" alt="Результат в чате">
+        </div>
+        <small>В чате</small>
+      </div>
+      <div class="setrow">
+        <strong>Кадр</strong>
+        <div class="options">
+          <button :class="{ active: !opts.fill }" :aria-pressed="!opts.fill" @click="opts.fill = false; opts.panX = opts.panY = 0">Вписать</button>
+          <button :class="{ active: opts.fill }" :aria-pressed="opts.fill" @click="opts.fill = true; opts.panX = opts.panY = 0">Обрезать</button>
+        </div>
+      </div>
+      <template v-if="duration">
+        <div class="spread animline">
+          <strong class="row"><Film :size="18" />Анимация</strong>
+          <button role="switch" aria-label="Анимация" :aria-checked="opts.animated" @click="opts.animated = !opts.animated"></button>
+        </div>
+        <label class="setrow">
+          <strong>Начало</strong>
+          <span class="range"><input v-model.number="opts.start" aria-label="Начало" type="range" min="0" :max="maxStart" step=".01" @change="requestScrub(opts.start, true)">{{ opts.start.toFixed(2) }} с</span>
+        </label>
+        <template v-if="animated">
+          <label class="setrow">
+            <strong>Длительность</strong>
+            <span class="range"><input v-model.number="opts.seconds" aria-label="Длительность" type="range" min=".1" :max="maxLength" step=".01">{{ opts.seconds.toFixed(2) }} с</span>
+          </label>
+          <label class="setrow">
+            <strong>Частота</strong>
+            <span class="range"><input v-model.number="opts.fps" aria-label="Частота" type="range" min="6" max="24">{{ opts.fps }} к/с</span>
+          </label>
+          <small v-if="opts.format === 'avif'">Анимированный AVIF заменяет прозрачность темным фоном. WebP и APNG сохранят прозрачность.</small>
+        </template>
+      </template>
+      <div class="setrow export-format">
+        <strong>Формат</strong>
+        <div class="options">
+          <button v-for="f in formats" :key="f" :aria-pressed="opts.format === f" :class="{ active: opts.format === f }" @click="opts.format = f">{{ f === 'png' && count > 1 ? 'APNG' : f === 'webp' ? 'WebP' : f.toUpperCase() }}</button>
+        </div>
+      </div>
+      <div class="setrow">
+        <strong>Размер</strong>
+        <div class="options">
+          <button v-for="n in sizes" :key="n" :aria-pressed="opts.size === n" :class="{ active: opts.size === n }" @click="opts.size = n">{{ n }} px</button>
+        </div>
+      </div>
+      <label v-if="opts.format !== 'png'" class="setrow">
+        <strong>Качество</strong>
+        <span class="range"><input v-model.number="opts.quality" aria-label="Качество" type="range" min="1" max="100">{{ opts.quality }}%</span>
+      </label>
+      <small v-if="tooBig" class="error">Уменьшите размер, частоту или длительность. Кадры занимают больше 64 МБ.</small>
+      <div v-if="result" class="exported">
+        <a class="primary savefile" :href="result.url" :download="result.filename"><Download :size="18" />Скачать {{ result.filename.split('.').pop()?.toUpperCase() }} · {{ bytes(result.blob.size) }}</a>
+        <button v-if="saved" class="secondary" data-action="open-copy" @click="site.page = 'files'"><FolderOpen :size="18" />Показать копию на диске</button>
+        <button v-else-if="site.can('files.upload')" class="secondary" data-action="save-copy" @click="saveCopy"><CloudUpload :size="18" />{{ saving ? 'Сохранение…' : 'Сохранить копию на диске' }}</button>
+      </div>
+      <button v-else class="primary encode" data-action="encode" :disabled="!info || tooBig" @click="convert">Конвертировать<ArrowRight :size="19" /></button>
+      <small class="work-hint"><ShieldCheck :size="16" />Обработка в браузере{{ site.user ? '. В хранилище попадет только сохраненная копия.' : '. Файл остается на устройстве.' }}</small>
+    </fieldset>
+  </div>
+</template>

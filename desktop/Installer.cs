@@ -1,0 +1,343 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace MediaChat;
+
+internal sealed class GameRunningException : Exception
+{
+    internal GameRunningException(string message) : base(message) { }
+}
+
+internal static class GameProcess
+{
+    internal static string Check(string folder)
+    {
+        try
+        {
+            var root = Paths.Local(folder);
+            foreach (var relative in new[] { ".mediachat-running", @"logs\latest.log" })
+            {
+                var path = Paths.Local(Path.Combine(root, relative), false);
+                if (!Paths.Exists(path)) continue;
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            return "Папка сборки занята или недоступна. Закройте игру. Установка отложена.";
+        }
+    }
+}
+
+internal sealed class Installer
+{
+    private readonly Storage storage;
+    private readonly Api api;
+    private readonly Func<string, string> runningGameCheck;
+    internal Installer(Storage storage, Api api, Func<string, string> runningGameCheck = null)
+    {
+        this.storage = storage;
+        this.api = api;
+        this.runningGameCheck = runningGameCheck ?? GameProcess.Check;
+    }
+
+    internal const string DeletedByUser = "!deleted-by-user";
+    private static readonly Regex SafeName = new(@"\A[^<>:""/\\|?*\p{Cc}]+\z",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex Reserved = new(@"\A(con|prn|aux|nul|com[0-9]|lpt[0-9]) *(\.|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ForbiddenSegment = new(
+        @"(?:\A|/)(?:options\.txt|servers\.dat|usercache\.json|launcher_profiles\.json|logs?|saves|screenshots|journeymap|xaero|auth|token|password|account)(?:/|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex EncodedTraversal = new(@"%2f|%5c|%2e",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly string[] ConfigExtensions = { ".cfg", ".json", ".properties", ".toml", ".txt", ".yaml", ".yml" };
+
+    private static bool ValidName(string name) =>
+        name != null && name.Length <= 200 && name != "." && name != ".." &&
+        !name.StartsWith(".", StringComparison.Ordinal) &&
+        !name.EndsWith(".", StringComparison.Ordinal) && !name.EndsWith(" ", StringComparison.Ordinal) &&
+        SafeName.IsMatch(name) && !Reserved.IsMatch(name);
+
+    internal static string RelativePath(Mod mod, bool isMod)
+    {
+        if (string.IsNullOrEmpty(mod.path))
+        {
+            if (!isMod || !mod.name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("В папке mods разрешены только JAR-файлы.");
+            return "mods/" + mod.name;
+        }
+        var path = mod.path;
+        if (path.Length > 240 || path[0] == '/' || path.IndexOf('\\') >= 0 || path.IndexOf(':') >= 0 ||
+            path.Any(char.IsControl) || path.Contains("%"))
+            throw new InvalidDataException("Некорректный путь в наборе.");
+        var parts = path.Split('/');
+        if (parts.Any(p => p.Length == 0 || p == "." || p == ".." || !ValidName(p)) ||
+            !string.Equals(parts[parts.Length - 1], mod.name, StringComparison.Ordinal))
+            throw new InvalidDataException("Имя файла не совпадает с концом пути в наборе.");
+
+        string extension = Path.GetExtension(mod.name);
+        bool allowed = isMod
+            ? parts[0] == "mods" && parts.Length == 2 && extension.Equals(".jar", StringComparison.OrdinalIgnoreCase)
+            : parts[0] switch
+        {
+            "resourcepacks" or "shaderpacks" =>
+                parts.Length == 2 && extension.Equals(".zip", StringComparison.OrdinalIgnoreCase),
+            "config" or "defaultconfigs" => parts.Length >= 2 &&
+                ConfigExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase),
+            _ => false
+        };
+        if (!allowed) throw new InvalidDataException("Тип файла или папка запрещены для набора.");
+        var normalized = string.Join("/", parts);
+        if (ForbiddenSegment.IsMatch(normalized))
+            throw new InvalidDataException("Файл содержит личные данные или данные мира.");
+        return normalized;
+    }
+
+    private static bool ValidModrinthUrl(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.IndexOf('\\') >= 0 || EncodedTraversal.IsMatch(value))
+            return false;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            !string.Equals(uri.Host, "cdn.modrinth.com", StringComparison.OrdinalIgnoreCase) ||
+            !uri.IsDefaultPort ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+            return false;
+        var rawPath = uri.GetComponents(UriComponents.Path, UriFormat.UriEscaped);
+        if (EncodedTraversal.IsMatch(rawPath) || rawPath.IndexOf('\\') >= 0)
+            return false;
+        var path = Uri.UnescapeDataString(uri.AbsolutePath);
+        return path.StartsWith("/data/", StringComparison.Ordinal) &&
+            !path.Split('/').Any(p => p == "." || p == ".." || p.IndexOf('\\') >= 0 || p.Any(char.IsControl));
+    }
+
+    internal static void Validate(Pack pack)
+    {
+        if (string.IsNullOrWhiteSpace(pack?.version) || pack.version.Length > 128 ||
+            pack.version.Any(char.IsControl) || pack.mods == null || pack.files?.Length > 2048 ||
+            pack.mods.Length + (pack.files?.Length ?? 0) > 2048)
+            throw new InvalidDataException("Сервер вернул некорректное описание набора.");
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total = 0;
+        foreach (var entry in pack.mods.Select(mod => (Mod: mod, IsMod: true))
+            .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false))))
+        {
+            var mod = entry.Mod;
+            if (mod == null || !ValidName(mod.name) ||
+                mod.size <= 0 || mod.size > 512L * 1024 * 1024 || (total += mod.size) > 4L * 1024 * 1024 * 1024 ||
+                !Regex.IsMatch(mod.sha256 ?? "", @"\A[a-fA-F0-9]{64}\z"))
+                throw new InvalidDataException("Неверное имя, ссылка, размер или SHA-256 в наборе.");
+            var path = RelativePath(mod, entry.IsMod);
+            if (!paths.Add(path)) throw new InvalidDataException("Повторяющийся путь в наборе.");
+            if (!string.Equals(mod.url, "/api/pack/files/" + mod.sha256.ToLowerInvariant(), StringComparison.Ordinal))
+                throw new InvalidDataException("Некорректная ссылка на зеркало MediaChat.");
+            if (mod.modrinthUrl != null && !ValidModrinthUrl(mod.modrinthUrl))
+                throw new InvalidDataException("Некорректная ссылка CDN Modrinth.");
+        }
+    }
+
+    private static IEnumerable<(Mod Mod, bool IsMod)> Entries(Pack pack) =>
+        pack.mods.Select(mod => (Mod: mod, IsMod: true))
+            .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false)));
+
+    private sealed class Change
+    {
+        internal Mod Mod;
+        internal string Path;
+        internal string Expected;
+        internal string Before;
+        internal string Staged;
+        internal string Backup;
+        internal bool Applied;
+    }
+
+    private static string Current(string path) => Paths.Exists(path) ? Storage.Digest(path) : null;
+
+    internal static void VerifyStaged(string path, string expected)
+    {
+        if (Current(path) != expected)
+            throw new InvalidDataException("SHA-256 временного файла изменился до установки.");
+    }
+
+    private static void Check(Change change)
+    {
+        if (Current(change.Path) != change.Before)
+            throw new IOException("Файл изменился во время установки. Проверьте " + Path.GetFileName(change.Path));
+    }
+
+    private void EnsureGameClosed(string folder)
+    {
+        var reason = runningGameCheck(folder);
+        if (reason != null) throw new GameRunningException(reason);
+    }
+
+    internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct)
+    {
+        Validate(pack);
+        folder = Paths.Local(folder);
+        EnsureGameClosed(folder);
+        var entries = Entries(pack).ToArray();
+        if (entries.Length == 0) return "Набор пуст. Файлы оставлены без изменений.";
+        var managed = storage.Managed(folder);
+        var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var changes = new List<Change>();
+        int preserved = 0;
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            var mod = entry.Mod;
+            var relative = RelativePath(mod, entry.IsMod);
+            var target = Target(folder, relative);
+            var before = Current(target);
+            bool tracked = managed.TryGetValue(relative, out var saved);
+            if (tracked && saved == DeletedByUser)
+            {
+                next[relative] = saved;
+                preserved++;
+                continue;
+            }
+            if (tracked && before == null)
+            {
+                next[relative] = DeletedByUser;
+                preserved++;
+                continue;
+            }
+            if (tracked && saved != before)
+            {
+                next[relative] = saved;
+                preserved++;
+                continue;
+            }
+            if (!tracked && before != null)
+            {
+                preserved++;
+                continue;
+            }
+            next[relative] = mod.sha256.ToLowerInvariant();
+            if (before != next[relative])
+                changes.Add(new Change { Mod = mod, Path = target, Before = before, Expected = next[relative] });
+        }
+        foreach (var old in managed)
+        {
+            if (next.ContainsKey(old.Key)) continue;
+            if (old.Value == DeletedByUser)
+            {
+                next[old.Key] = DeletedByUser;
+                continue;
+            }
+            var target = Target(folder, old.Key);
+            var current = Current(target);
+            if (current == null)
+            {
+                next[old.Key] = DeletedByUser;
+                continue;
+            }
+            if (current == old.Value)
+                changes.Add(new Change { Path = target, Before = old.Value });
+        }
+        if (changes.Count == 0 && Same(next, managed))
+            return preserved == 0 ? "Установлена актуальная версия " + pack.version + "." :
+                $"Установлена версия {pack.version}. Сохранено личных или удаленных файлов: {preserved}.";
+
+        try
+        {
+            foreach (var change in changes.Where(c => c.Mod != null))
+            {
+                var parent = Path.GetDirectoryName(change.Path);
+                Paths.Local(parent, false);
+                Directory.CreateDirectory(parent);
+                Paths.Local(parent);
+                var temp = Path.Combine(parent, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
+                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
+                {
+                    change.Staged = temp;
+                    await api.Download(change.Mod, token, output, ct).ConfigureAwait(false);
+                    output.Flush(true);
+                }
+                VerifyStaged(temp, change.Expected);
+            }
+            ct.ThrowIfCancellationRequested();
+            EnsureGameClosed(folder);
+            Paths.Local(folder);
+            foreach (var change in changes) Check(change);
+            foreach (var change in changes)
+            {
+                Paths.Local(Path.GetDirectoryName(change.Path));
+                Check(change);
+                if (change.Mod != null) VerifyStaged(change.Staged, change.Expected);
+                if (change.Before == null) File.Move(change.Staged, change.Path);
+                else
+                {
+                    change.Backup = change.Path + ".disabled-" + Guid.NewGuid().ToString("N");
+                    if (change.Mod == null) File.Move(change.Path, change.Backup);
+                    else File.Replace(change.Staged, change.Path, change.Backup);
+                }
+                change.Applied = true;
+                if (change.Backup != null && Current(change.Backup) != change.Before)
+                    throw new IOException("Файл был изменен во время обновления.");
+            }
+            storage.Commit(folder, next);
+        }
+        catch (Exception original)
+        {
+            var failed = false;
+            foreach (var change in changes.Where(c => c.Applied).Reverse())
+            {
+                try
+                {
+                    Paths.Local(Path.GetDirectoryName(change.Path));
+                    if (change.Mod == null) File.Move(change.Backup, change.Path);
+                    else
+                    {
+                        if (Current(change.Path) != change.Expected) { failed = true; continue; }
+                        if (change.Backup == null) File.Delete(change.Path);
+                        else File.Replace(change.Backup, change.Path, null);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { failed = true; }
+            }
+            if (failed) throw new IOException("Не удалось полностью отменить обновление. Проверьте папку mods и резервные файлы .disabled-*.", original);
+            throw;
+        }
+        finally
+        {
+            foreach (var change in changes)
+                if (change.Staged != null && !change.Applied) Clean(change.Staged);
+        }
+        foreach (var change in changes)
+            if (change.Mod != null && change.Backup != null) Clean(change.Backup);
+        return $"Установлена версия {pack.version}. Обновлено файлов: {changes.Count(c => c.Mod != null)}. " +
+            $"Отключено устаревших: {changes.Count(c => c.Mod == null)}." +
+            (preserved > 0 ? $" Сохранено личных или удаленных файлов: {preserved}." : "");
+    }
+
+    private static string Target(string folder, string relative)
+    {
+        var target = Path.GetFullPath(Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar)));
+        var prefix = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Путь файла вышел за пределы сборки.");
+        Paths.Local(Path.GetDirectoryName(target), false);
+        return target;
+    }
+
+    private static bool Same(Dictionary<string, string> left, Dictionary<string, string> right) =>
+        left.Count == right.Count && left.All(p => right.TryGetValue(p.Key, out var value) && value == p.Value);
+
+    private static void Clean(string path)
+    {
+        try
+        {
+            Paths.Local(Path.GetDirectoryName(path), false);
+            if (Paths.Exists(path)) File.Delete(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}

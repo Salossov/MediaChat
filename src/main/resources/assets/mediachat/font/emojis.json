@@ -1,0 +1,16 @@
+{
+  "providers": [
+    {
+      "type": "bitmap",
+      "file": "mediachat:gui/faces.png",
+      "height": 9,
+      "ascent": 8,
+      "chars": [
+        "",
+        "",
+        "",
+        ""
+      ]
+    }
+  ]
+}

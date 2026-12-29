@@ -1,0 +1,74 @@
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS users(
+ id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE NOT NULL, email TEXT UNIQUE COLLATE NOCASE NOT NULL,
+ password TEXT NOT NULL, minecraft TEXT UNIQUE, quota INTEGER NOT NULL DEFAULT 1073741824 CHECK(quota>=0),
+ skin BLOB, cape BLOB, wings BLOB, thin INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS roles(
+ id TEXT PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL,color TEXT NOT NULL,position INTEGER NOT NULL,
+ allow TEXT NOT NULL,deny TEXT NOT NULL,system INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS membership(
+ userId TEXT REFERENCES users(id),roleId TEXT REFERENCES roles(id) ON DELETE CASCADE,PRIMARY KEY(userId,roleId));
+CREATE TABLE IF NOT EXISTS sessions(
+ hash TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id),kind TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS broker_games(
+ gameSession TEXT PRIMARY KEY, desktopSession TEXT NOT NULL, userId TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS game_connections(
+ id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS connections_by_session ON game_connections(session);
+CREATE TABLE IF NOT EXISTS devices(
+ hash TEXT PRIMARY KEY,code TEXT UNIQUE,kind TEXT NOT NULL,userId TEXT REFERENCES users(id),expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tickets(
+ hash TEXT PRIMARY KEY,session TEXT REFERENCES sessions(hash) ON DELETE CASCADE,nonce TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth(
+ state TEXT PRIMARY KEY,browser TEXT NOT NULL,verifier TEXT NOT NULL,session TEXT REFERENCES sessions(hash) ON DELETE CASCADE,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS registrations(hash TEXT PRIMARY KEY,minecraft TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS files(
+ id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,size INTEGER NOT NULL,
+ mime TEXT NOT NULL,createdAt TEXT NOT NULL,share TEXT UNIQUE,parentId TEXT,starred INTEGER NOT NULL DEFAULT 0,trashedAt TEXT,shareName TEXT);
+CREATE INDEX IF NOT EXISTS byOwner ON files(ownerId);
+CREATE TABLE IF NOT EXISTS watermedia_links(
+ id TEXT PRIMARY KEY,fileId TEXT NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
+ ownerId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,createdAt TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS watermediaFile ON watermedia_links(fileId);
+CREATE TABLE IF NOT EXISTS watermedia_tokens(
+ hash TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ session TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE,expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS watermediaTokenExpires ON watermedia_tokens(expires);
+CREATE TABLE IF NOT EXISTS folders(
+ id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,parentId TEXT REFERENCES folders(id),starred INTEGER NOT NULL DEFAULT 0,trashedAt TEXT,createdAt TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS folderOwner ON folders(ownerId);
+CREATE TABLE IF NOT EXISTS drive_grants(
+ id TEXT PRIMARY KEY,targetId TEXT NOT NULL,targetType TEXT NOT NULL CHECK(targetType IN ('file','folder')),
+ userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,role TEXT NOT NULL CHECK(role IN ('editor','viewer')),UNIQUE(targetId,targetType,userId));
+CREATE INDEX IF NOT EXISTS driveGrantTarget ON drive_grants(targetType,targetId);
+CREATE TABLE IF NOT EXISTS drive_stars(
+ targetType TEXT NOT NULL CHECK(targetType IN ('file','folder')),targetId TEXT NOT NULL,
+ userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ PRIMARY KEY(targetType,targetId,userId));
+CREATE INDEX IF NOT EXISTS driveStarUser ON drive_stars(userId,targetType,targetId);
+CREATE TABLE IF NOT EXISTS packs(
+ id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,kind TEXT NOT NULL,official INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS items(
+ id TEXT PRIMARY KEY,packId TEXT REFERENCES packs(id) ON DELETE CASCADE,fileId TEXT REFERENCES files(id) ON DELETE RESTRICT,
+ name TEXT NOT NULL,UNIQUE(packId,name),UNIQUE(packId,fileId));
+CREATE TABLE IF NOT EXISTS collection(
+ userId TEXT REFERENCES users(id),packId TEXT REFERENCES packs(id) ON DELETE CASCADE,PRIMARY KEY(userId,packId));
+CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,ownerId TEXT REFERENCES users(id),text TEXT,createdAt TEXT);
+CREATE TABLE IF NOT EXISTS sanctions(
+ id TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES users(id), issuedBy TEXT NOT NULL REFERENCES users(id),
+ kind TEXT NOT NULL CHECK(kind IN ('ban','mute','warning')), reason TEXT NOT NULL, createdAt TEXT NOT NULL,
+ untilAt TEXT, revoked TEXT, revokedBy TEXT REFERENCES users(id));
+CREATE INDEX IF NOT EXISTS sanctions_subject ON sanctions(subject,revoked,untilAt);
+CREATE TABLE IF NOT EXISTS complaints(
+ id TEXT PRIMARY KEY, author TEXT NOT NULL REFERENCES users(id), subject TEXT NOT NULL REFERENCES users(id),
+ reason TEXT NOT NULL, createdAt TEXT NOT NULL, resolved TEXT, resolution TEXT, resolvedBy TEXT REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS messages(messageId TEXT PRIMARY KEY,author TEXT REFERENCES users(id),text TEXT,createdAt TEXT);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT REFERENCES users(id),operation TEXT,target TEXT,createdAt TEXT);
+CREATE TABLE IF NOT EXISTS identities(
+ userId TEXT PRIMARY KEY REFERENCES users(id),profileId TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS challenges(
+ nonce TEXT PRIMARY KEY,session TEXT REFERENCES sessions(hash) ON DELETE CASCADE,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS admissions(
+ session TEXT PRIMARY KEY REFERENCES sessions(hash) ON DELETE CASCADE,profileId TEXT NOT NULL,expires INTEGER NOT NULL);

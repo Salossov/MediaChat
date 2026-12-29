@@ -1,0 +1,124 @@
+package dev.mediachat.client;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import dev.mediachat.game.GameApi;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+
+final class BrokerBridge {
+    private static final Path CONFIG = net.minecraft.client.Minecraft.getInstance().gameDirectory.toPath()
+            .resolve("config").resolve("mediachat-broker.json");
+
+    private BrokerBridge() { }
+
+    static boolean configured() {
+        return Files.isRegularFile(CONFIG);
+    }
+
+    static CompletableFuture<JsonObject> login() {
+        try {
+            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+            if (config.get("version").getAsInt() != 1 || !GameApi.origin().toString().replaceAll("/$", "")
+                    .equals(config.get("api").getAsString().replaceAll("/$", ""))) {
+                throw new IOException("Broker network configuration does not match this game API");
+            }
+            String server = System.getenv("MEDIA_CHAT_SERVER_ADDRESS");
+            if ((server == null || server.isBlank()) && config.getAsJsonArray("trustedServers").size() == 1)
+                server = config.getAsJsonArray("trustedServers").get(0).getAsString();
+            if (server == null || server.isBlank()) throw new IOException("Choose a trusted MediaChat server first");
+            server = server.strip().toLowerCase(java.util.Locale.ROOT);
+            return request(config, server, nonce()).thenCompose(token -> GameApi.get("/api/me", token).thenApply(user -> {
+                user.addProperty("_gameToken", token);
+                return user;
+            }));
+        } catch (Exception failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    static String trustedServer(SocketAddress remote) {
+        if (!(remote instanceof InetSocketAddress address) || address.isUnresolved()) return null;
+        try {
+            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+            for (var entry : config.getAsJsonArray("trustedServers")) {
+                String server = entry.getAsString();
+                if (GameTicketClient.matchesServer(server, remote)) return server.toLowerCase(java.util.Locale.ROOT);
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    static CompletableFuture<String> requestSession(String server, String challengeNonce) {
+        try {
+            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+            if (config.get("version").getAsInt() != 1 || !GameApi.origin().toString().replaceAll("/$", "")
+                    .equals(config.get("api").getAsString().replaceAll("/$", ""))) {
+                throw new IOException("Broker network configuration does not match this game API");
+            }
+            return request(config, server, challengeNonce);
+        } catch (Exception failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    private static String nonce() {
+        byte[] random = new byte[16];
+        new SecureRandom().nextBytes(random);
+        return HexFormat.of().formatHex(random);
+    }
+
+    private static CompletableFuture<String> request(JsonObject config, String server, String nonce) {
+        try {
+            final String trustedServer = server.strip().toLowerCase(java.util.Locale.ROOT);
+            boolean trusted = config.getAsJsonArray("trustedServers").asList().stream()
+                    .anyMatch(value -> value.getAsString().equalsIgnoreCase(trustedServer));
+            if (!trusted) throw new IOException("Game server is not part of the configured MediaChat network");
+            JsonObject request = new JsonObject();
+            request.addProperty("server", trustedServer);
+            request.addProperty("nonce", nonce);
+            String instanceKey = config.get("instanceKey").getAsString();
+            if (!instanceKey.matches("[a-f0-9]{32}")) throw new IOException("Invalid game instance binding");
+            request.addProperty("instanceKey", instanceKey);
+            String pipe = config.get("pipe").getAsString();
+            if (!pipe.matches("MediaChat\\.Broker\\.[a-f0-9]{32}")) throw new IOException("Invalid local broker name");
+            final String address = "\\\\.\\pipe\\" + pipe;
+            return CompletableFuture.supplyAsync(() -> {
+                try (RandomAccessFile channel = new RandomAccessFile(address, "rw")) {
+                    channel.write((request + "\n").getBytes(StandardCharsets.UTF_8));
+                    String replyText = channel.readLine();
+                    if (replyText == null || replyText.length() > 4096) throw new IOException("Local broker did not respond");
+                    return JsonParser.parseString(new String(replyText.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8)).getAsJsonObject();
+                } catch (IOException failure) {
+                    throw new CompletionException(failure);
+                }
+            }).orTimeout(5, TimeUnit.SECONDS).thenCompose(reply -> {
+                if (!reply.has("ok") || !reply.get("ok").getAsBoolean()
+                        || !config.get("networkId").getAsString().equals(reply.get("networkId").getAsString())) {
+                    return CompletableFuture.failedFuture(new IOException("Local broker rejected the game request"));
+                }
+                JsonObject redeem = new JsonObject();
+                redeem.addProperty("code", reply.get("code").getAsString());
+                redeem.addProperty("nonce", nonce);
+                redeem.addProperty("server", trustedServer);
+                return GameApi.post("/api/broker/redeem", redeem, null).thenApply(result -> {
+                String token = GameApi.string(result.get("token"));
+                if (token.isBlank() || token.length() > 256) throw new IllegalArgumentException("Invalid broker game token");
+                return token;
+                });
+            });
+        } catch (Exception failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+}

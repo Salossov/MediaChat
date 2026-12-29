@@ -1,0 +1,439 @@
+.profile-layout,
+.closet {
+  --night: #101416;
+  --well: #191f23;
+  --accent: #82dfbf;
+  --line: #343e43;
+  --text: #f0f5f4;
+  --dim: #a5b4b1;
+  color: var(--text);
+  width: min(100%, 1100px);
+  margin-inline: auto;
+}
+
+.profile-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(300px, .82fr);
+  gap: clamp(20px, 3vw, 36px);
+  align-items: stretch;
+}
+
+.profile-layout > .stage,
+.closet > .stage {
+  position: relative;
+  min-width: 0;
+  min-height: 480px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--well);
+}
+
+.profile-layout > .stage canvas,
+.closet > .stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: inherit;
+  object-fit: contain;
+  touch-action: pan-y;
+  cursor: grab;
+}
+
+.profile-layout > .stage canvas:active,
+.closet > .stage canvas:active {
+  cursor: grabbing;
+}
+
+.profile-layout > .stage canvas:focus-visible,
+.closet > .stage canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -4px;
+}
+
+.profile-layout .spin,
+.closet .spin {
+  position: absolute;
+  inset: auto 16px 16px;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.profile-layout .spin .icon,
+.closet .spin .icon {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--night);
+}
+
+.profile-layout .spin .icon[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.profile-layout > .info {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.profile-identity {
+  padding: clamp(20px, 3vw, 30px);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--well);
+}
+
+.profile-name-row h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(30px, 4vw, 42px);
+  font-weight: 720;
+  letter-spacing: -.045em;
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+
+.profile-name-row p,
+.profile-details p {
+  margin: 8px 0 0;
+  color: var(--dim);
+}
+
+.profile-quick-actions {
+  display: grid;
+  gap: 9px;
+  margin-top: 24px;
+}
+
+.profile-quick-actions button {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  border-radius: 11px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.profile-quick-actions .primary {
+  color: #10211b;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+}
+
+.profile-quick-actions .secondary {
+  color: var(--text);
+  border: 1px solid var(--line);
+  background: transparent;
+}
+
+.profile-details {
+  display: grid;
+  gap: 10px;
+}
+
+.profile-details .profile-detail {
+  display: flex;
+  min-width: 0;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0;
+  padding: 14px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.profile-details .profile-detail > div {
+  min-width: 0;
+}
+
+.profile-details .profile-detail:nth-child(2) {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.profile-quick-actions {grid-template-columns:repeat(2,minmax(0,1fr))}
+.profile-quick-actions .primary {grid-column:1/-1}
+.profile-layout > .stage canvas {max-height: min(660px,74vh)}
+.profile-layout > .stage .spin,.closet > .stage .spin {margin:0 auto}
+@media(max-width:980px) {
+  .profile-quick-actions {grid-template-columns:minmax(0,1fr)}
+}
+
+.profile-details .profile-detail small {
+  color: var(--dim);
+}
+
+.profile-details .value {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.profile-details .secondary {
+  flex: 0 0 auto;
+  color: var(--text);
+  border-color: var(--line);
+  background: transparent;
+}
+
+.profile-layout .group p,
+.profile-layout .group strong {
+  color: var(--text);
+}
+
+.profile-layout .group p {
+  color: var(--dim);
+}
+
+.profile-layout .group small {
+  color: var(--dim);
+}
+
+.profile-layout .badge {
+  color: var(--accent);
+}
+
+.profile-layout .row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-layout .profile-detail:last-child > div {
+  flex: 1;
+}
+
+.closet {
+  display: grid;
+  grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
+  gap: clamp(20px, 3vw, 36px);
+  align-items: start;
+}
+
+.closet > .stage {
+  position: sticky;
+  top: 20px;
+  min-height: 560px;
+}
+
+.closet > section {
+  min-width: 0;
+  padding: clamp(16px, 2.4vw, 26px);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--well);
+}
+
+.closet .closet-fields {
+  gap: 22px;
+}
+
+.closet .tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--night);
+}
+
+.closet .tabs button {
+  display: flex;
+  min-width: 0;
+  min-height: 42px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--dim);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.closet .tabs button.active {
+  color: var(--accent);
+  border-color: #315a4b;
+  background: #204339;
+}
+
+.closet .gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 9px;
+  max-height: 350px;
+  overflow: auto;
+  padding: 2px 2px 6px;
+}
+
+.closet .gallery > button {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  justify-items: center;
+  gap: 7px;
+  padding: 9px 7px;
+  overflow: hidden;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--night);
+  cursor: pointer;
+}
+
+.closet .gallery > button.picked {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.closet .gallery canvas {
+  width: 58px;
+  height: 58px;
+  object-fit: contain;
+}
+
+.closet .gallery .mark {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  color: var(--accent);
+}
+
+.closet .options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.closet .options button {
+  min-height: 38px;
+  padding: 0 13px;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--night);
+  font: inherit;
+  cursor: pointer;
+}
+
+.closet .options button.active {
+  color: var(--accent);
+  border-color: #315a4b;
+  background: #204339;
+}
+
+.closet .upload {
+  display: flex;
+  min-height: 82px;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  color: var(--text);
+  border: 1px dashed #53615e;
+  border-radius: 12px;
+  background: var(--night);
+  cursor: pointer;
+}
+
+.closet .upload.over {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.closet .upload input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+.closet .upload .hint,
+.closet .hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--dim);
+}
+
+.closet .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-quick-actions button:focus-visible,
+.profile-details button:focus-visible,
+.closet button:focus-visible,
+.closet .upload:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+@media (max-width: 760px) {
+  .profile-layout,
+  .closet {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .profile-layout > .stage {
+    min-height: clamp(300px, 92vw, 430px);
+  }
+
+  .closet > .stage {
+    position: relative;
+    top: auto;
+    min-height: clamp(320px, 95vw, 480px);
+  }
+}
+
+@media (max-width: 420px) {
+  .profile-layout,
+  .closet {
+    gap: 14px;
+  }
+
+  .profile-layout .profile-identity,
+  .closet > section {
+    padding: 15px;
+  }
+
+  .profile-details .profile-detail {
+    padding: 13px 0;
+  }
+
+  .closet .tabs button {
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profile-layout *,
+  .closet * {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+}

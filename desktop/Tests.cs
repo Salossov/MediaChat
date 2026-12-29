@@ -1,0 +1,796 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace MediaChat;
+
+internal static class Tests
+{
+    private const string Origin = "http://127.0.0.1:3210";
+    private const string Token = "test-token-only";
+    private static int checks;
+    private static readonly CancellationToken CT = CancellationToken.None;
+
+    private static void Assert(bool condition, string description)
+    {
+        if (!condition) throw new Exception(description);
+        Interlocked.Increment(ref checks);
+    }
+
+    private static async Task Reject<T>(Func<Task> run) where T : Exception
+    {
+        try { await run(); }
+        catch (T) { Interlocked.Increment(ref checks); return; }
+        throw new Exception("Expected " + typeof(T).Name);
+    }
+
+    private static async Task RejectFileAccess(Func<Task> run)
+    {
+        try { await run(); }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            Interlocked.Increment(ref checks);
+            return;
+        }
+        throw new Exception("Expected a file access failure");
+    }
+
+    private static string Sha(string bytes)
+    {
+        using var sha = SHA256.Create();
+        return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(bytes))).Replace("-", "").ToLowerInvariant();
+    }
+
+    private static Mod Item(string name, string bytes) => new()
+    {
+        name = name, sha256 = Sha(bytes), size = Encoding.UTF8.GetByteCount(bytes), url = "/api/pack/files/" + Sha(bytes)
+    };
+
+    private static Pack Bundle(params Mod[] items) => new() { version = "test", mods = items };
+    private static Pack BundleWith(Mod[] mods, params Mod[] files) => new() { version = "test", mods = mods, files = files };
+
+    private sealed class Fake : HttpMessageHandler
+    {
+        internal readonly Dictionary<string, string> Data = new();
+        internal Pack Manifest;
+        internal Action DuringDownload;
+        internal string Link = Origin + "/?device=ABCD";
+        internal int Polls, Downloads, Reports, Logouts;
+        internal HttpStatusCode Failure;
+        internal string LastReport;
+        internal string Secret = "poll-only";
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            var url = req.RequestUri;
+            Assert(url.GetLeftPart(UriPartial.Authority) == Origin, "origin");
+            var path = url.AbsolutePath;
+            bool anonymous = path.StartsWith("/api/device/", StringComparison.Ordinal);
+            Assert(anonymous ? req.Headers.Authorization == null : req.Headers.Authorization?.ToString() == "Bearer " + Token, "authorization");
+            var post = anonymous || path == "/api/logout" || path == "/api/reports";
+            Assert(req.Method == (post ? HttpMethod.Post : HttpMethod.Get), "method");
+            if (Failure != 0) return new HttpResponseMessage(Failure);
+            var body = post ? await req.Content.ReadAsStringAsync() : null;
+            if (post) Assert(req.Content.Headers.ContentType.MediaType == "application/json", "JSON body");
+            string reply;
+            switch (path)
+            {
+                case "/api/device/start":
+                    Assert(body == "{\"kind\":\"desktop\"}", "device kind");
+                    reply = Encoding.UTF8.GetString(Json.Encode(new Device { code = "ABCD", secret = Secret, expiresIn = 300, verificationUrl = Link }));
+                    break;
+                case "/api/device/poll":
+                    Assert(body == "{\"secret\":\"poll-only\"}", "poll secret");
+                    reply = ++Polls == 1 ? "{\"pending\":true}" : "{\"user\":{\"id\":\"7\",\"name\":\"Игрок\",\"used\":123},\"token\":\"test-token-only\"}";
+                    break;
+                case "/api/me": reply = "{\"id\":\"7\",\"name\":\"Игрок\"}"; break;
+                case "/api/pack": reply = Encoding.UTF8.GetString(Json.Encode(Manifest)); break;
+                case "/api/reports":
+                    Reports++;
+                    LastReport = Json.Decode<Dictionary<string, string>>(Encoding.UTF8.GetBytes(body))["text"];
+                    reply = "{\"ok\":true}";
+                    break;
+                case "/api/logout":
+                    Assert(body == "{}", "logout body");
+                    Logouts++;
+                    reply = "{\"ok\":true}";
+                    break;
+                default:
+                    Downloads++;
+                    DuringDownload?.Invoke();
+                    var hash = path.Substring("/api/pack/files/".Length);
+                    var file = Manifest?.mods?.Concat(Manifest.files ?? Array.Empty<Mod>())
+                        .FirstOrDefault(m => string.Equals(m.sha256, hash, StringComparison.OrdinalIgnoreCase));
+                    reply = Data[file?.name ?? hash];
+                    break;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes(reply)) };
+        }
+    }
+
+    private sealed class Cdn : HttpMessageHandler
+    {
+        internal string Body = "";
+        internal HttpStatusCode Status = HttpStatusCode.OK;
+        internal Exception Fault;
+        internal int Calls;
+        internal bool AuthorizationSent;
+        internal bool CookieSent;
+        internal Uri LastUri;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            LastUri = request.RequestUri;
+            AuthorizationSent = request.Headers.Authorization != null;
+            CookieSent = request.Headers.Contains("Cookie");
+            if (Fault != null) throw Fault;
+            return Task.FromResult(new HttpResponseMessage(Status)
+            {
+                Content = new ByteArrayContent(Encoding.UTF8.GetBytes(Body))
+            });
+        }
+    }
+
+    private static async Task DownloadSources(string root)
+    {
+        var server = new Fake();
+        var cdn = new Cdn { Body = "source bytes" };
+        var mod = Item("source.jar", cdn.Body);
+        mod.modrinthUrl = "https://cdn.modrinth.com/data/project/versions/version/source.jar";
+        server.Manifest = Bundle(mod);
+        server.Data[mod.name] = cdn.Body;
+        using var api = new Api(Origin, server, cdn);
+        using var output = new MemoryStream();
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == cdn.Body && server.Downloads == 0 &&
+            cdn.Calls == 1 && !cdn.AuthorizationSent && !cdn.CookieSent &&
+            cdn.LastUri?.Host == "cdn.modrinth.com", "verified Modrinth download has no MediaChat credentials");
+
+        cdn.Body = "corruptbytes";
+        Assert(cdn.Body.Length == "source bytes".Length, "same-size corrupt body");
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == "source bytes" && server.Downloads == 1 &&
+            cdn.Calls == 2 && !cdn.AuthorizationSent && !cdn.CookieSent, "wrong Modrinth SHA-256 falls back to private mirror");
+
+        cdn.Body = "wrong size";
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == "source bytes" && server.Downloads == 2 &&
+            cdn.Calls == 3 && !cdn.AuthorizationSent, "wrong Modrinth size falls back to private mirror");
+
+        cdn.Status = HttpStatusCode.NotFound;
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == "source bytes" && server.Downloads == 3 &&
+            cdn.Calls == 4 && !cdn.AuthorizationSent, "unavailable Modrinth file falls back to private mirror");
+
+        cdn.Status = HttpStatusCode.Redirect;
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == "source bytes" && server.Downloads == 4 &&
+            cdn.Calls == 5 && !cdn.AuthorizationSent, "redirected Modrinth response falls back to private mirror");
+
+        cdn.Fault = new HttpRequestException("simulated network error");
+        await api.Download(mod, Token, output, CT);
+        Assert(Encoding.UTF8.GetString(output.ToArray()) == "source bytes" && server.Downloads == 5 &&
+            cdn.Calls == 6 && !cdn.AuthorizationSent, "Modrinth network error falls back to private mirror");
+
+        server.Failure = HttpStatusCode.BadGateway;
+        await Reject<IOException>(() => api.Download(mod, Token, output, CT));
+        server.Failure = 0;
+
+        cdn.Fault = null;
+        cdn.Status = HttpStatusCode.OK;
+        cdn.Body = "badhashbytes";
+        var folder = Directory.CreateDirectory(Path.Combine(root, "fallback-game")).FullName;
+        var store = new Storage(Path.Combine(root, "fallback-state"), Origin);
+        var installer = new Installer(store, api, _ => null);
+        await installer.Install(folder, server.Manifest, Token, CT);
+        var installed = Path.Combine(folder, "mods", "source.jar");
+        Assert(File.ReadAllText(installed) == "source bytes" && server.Downloads == 6 &&
+            cdn.Calls == 8 && !cdn.AuthorizationSent && Directory.GetFiles(Path.Combine(folder, "mods")).Length == 1,
+            "installer falls back from Modrinth bad hash to mirror and cleans staging");
+    }
+
+    private static async Task Auth()
+    {
+        var fake = new Fake();
+        using var api = new Api(Origin, fake);
+        var clock = Stopwatch.StartNew();
+        var result = await api.SignIn((url, code) => Assert(url.AbsoluteUri == fake.Link && !url.AbsoluteUri.Contains(fake.Secret) && code == "ABCD", "open link"), CT);
+        Assert(result.token == Token && result.user.name == "Игрок" && fake.Polls == 2 && clock.ElapsedMilliseconds >= 3900, "delayed pending poll");
+        Assert((await api.Me(Token, CT)).id == "7", "me");
+        fake.Link = "https://example.invalid/?device=ABCD";
+        await Reject<InvalidDataException>(() => api.SignIn((_, _) => throw new Exception("browser opened"), CT));
+        fake.Link = Origin + "/?device=ABCD&secret=poll-only";
+        await Reject<InvalidDataException>(() => api.SignIn((_, _) => throw new Exception("secret exposed"), CT));
+        fake.Link = Origin + "/?device=ABCD";
+        using var stop = new CancellationTokenSource();
+        await Reject<OperationCanceledException>(() => api.SignIn((_, _) => stop.Cancel(), stop.Token));
+        fake.Failure = HttpStatusCode.Redirect;
+        await Reject<ApiError>(() => api.Manifest(Token, CT));
+        fake.Failure = HttpStatusCode.Gone;
+        await Reject<ApiError>(() => api.SignIn((_, _) => throw new Exception(), CT));
+        fake.Failure = 0;
+        await api.Logout(Token, CT);
+        Assert(fake.Logouts == 1, "logout");
+    }
+
+    private static async Task Validate()
+    {
+        foreach (var name in new[] { "../bad.jar", @"..\bad.jar", "a.exe", "bad.jar.", "CON.jar", "nul .fix.jar", "c:ads.jar", "COM1.JAR", "LPT2.jar", "a\n.jar", ".jar", "mod.jar:other.jar" })
+        {
+            await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(Item(name, "A")))));
+        }
+        foreach (var url in new[] { "https://bad.invalid/x", "//host/x", "/api/other", "/api/pack/files/../other", "/api/pack/files/%2e%2E/s", "/api/pack/files/%2f", "/api/pack/files/a?b=1" })
+        {
+            var bad = Item("bad.jar", "A");
+            bad.url = url;
+            await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(bad))));
+        }
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(Item("A.jar", "a"), Item("a.JAR", "a")))));
+        var excessive = Item("huge.jar", "a");
+        excessive.size = long.MaxValue;
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(excessive))));
+        var malformed = Item("broken.jar", "a");
+        malformed.sha256 = "abc";
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(malformed))));
+        var nested = Item("controls.toml", "safe");
+        nested.path = "config/sub/controls.toml";
+        Installer.Validate(BundleWith(new[] { Item("core.jar", "core") }, nested));
+        var defaults = Item("server.toml", "safe");
+        defaults.path = "defaultconfigs/server.toml";
+        Installer.Validate(BundleWith(new[] { Item("core.jar", "core") }, defaults));
+        var configInMods = Item("settings.toml", "safe");
+        configInMods.path = "config/settings.toml";
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(configInMods))));
+        var modInFiles = Item("extra.jar", "safe");
+        modInFiles.path = "mods/extra.jar";
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(BundleWith(new[] { Item("core.jar", "core") }, modInFiles))));
+        foreach (var badPath in new[] {
+                     "mods/sub/a.jar", "config/../outside.toml", "config/%2e%2e/x.toml",
+                     "resourcepacks/sub/pack.zip", "shaderpacks/pack.jar", "other/file.toml",
+                     "config/a.conf", "config/a.ini", "config/a.json5",
+                     "config/nul/a.toml", "config/com1/a.toml", "config/lpt2/a.toml",
+                     "config/options.txt", "config/servers.dat", "config/usercache.json",
+                     "config/launcher_profiles.json", "config/log/debug.txt", "config/logs/debug.txt",
+                     "config/saves/data.json", "config/screenshots/a.txt", "config/journeymap/cfg.json",
+                     "config/xaero/cfg.json", "config/auth/cfg.json", "config/token/cfg.json",
+                     "config/password/cfg.json", "config/account/cfg.json",
+                     "defaultconfigs/auth/secret.json", "defaultconfigs/options.txt" })
+        {
+            var bad = Item(Path.GetFileName(badPath), "x");
+            bad.path = badPath;
+            await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(BundleWith(Array.Empty<Mod>(), bad))));
+        }
+        foreach (var okPath in new[] {
+                     "config/a.toml", "config/a.json", "config/a.cfg", "config/a.properties",
+                     "config/a.yml", "config/a.yaml", "config/a.txt",
+                     "config/logging.toml", "config/mod_auth.toml", "config/my_options.txt",
+                     "defaultconfigs/server.toml", "resourcepacks/common.zip", "shaderpacks/glow.zip" })
+        {
+            var ok = Item(Path.GetFileName(okPath), "safe");
+            ok.path = okPath;
+            Installer.Validate(BundleWith(new[] { Item("MediaChat.jar", "core") }, ok));
+        }
+        var mismatched = Item("other.toml", "safe");
+        mismatched.path = "config/settings.toml";
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(mismatched))));
+        foreach (var url in new[] {
+                     "http://cdn.modrinth.com/data/a",
+                     "https://cdn.modrinth.com.evil.invalid/data/a",
+                     "https://cdn.modrinth.com/data/a?token=secret",
+                     "https://cdn.modrinth.com/data/a#frag",
+                     "https://user@cdn.modrinth.com/data/a",
+                     "https://cdn.modrinth.com:8443/data/a",
+                     "https://cdn.modrinth.com/data/%2e%2e/a",
+                     "https://cdn.modrinth.com/data/a%2fb",
+                     "https://cdn.modrinth.com/data/a%5cb",
+                     "https://cdn.modrinth.com/other/a" })
+        {
+            var bad = Item("a.jar", "a");
+            bad.modrinthUrl = url;
+            await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(bad))));
+        }
+        await Reject<InvalidDataException>(() => Task.Run(() => new Api("http://example.invalid")));
+        Installer.Validate(Bundle(Item("[MC] мод 1.0+build.jar", "a")));
+    }
+
+    private static async Task Files(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "game")).FullName;
+        var state = Path.Combine(root, "state");
+        var store = new Storage(state, Origin);
+        store.Remember(new Session { Token = Token, Folder = folder, Automatic = true });
+        Assert(store.Load().Token == Token && store.Load().Automatic && store.Load().Folder == folder, "DPAPI roundtrip");
+        Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(Directory.GetFiles(state).Single())).Contains(Token), "encrypted on disk");
+        Assert(new Storage(state, "https://example.invalid").Load() == null, "origin isolation");
+        store.Forget();
+        Assert(store.Load() == null, "cleared");
+
+        var fake = new Fake();
+        using var api = new Api(Origin, fake);
+        var installer = new Installer(store, api, _ => null);
+        var mods = Path.Combine(folder, "mods");
+        string FileAt(string name) => Path.Combine(mods, name);
+        Task Apply(params Mod[] items)
+        {
+            fake.Manifest = Bundle(items);
+            return installer.Install(folder, fake.Manifest, Token, CT);
+        }
+        Task ApplyPack(Pack pack)
+        {
+            fake.Manifest = pack;
+            return installer.Install(folder, pack, Token, CT);
+        }
+        fake.Data["a.jar"] = "old";
+        fake.Manifest = Bundle(Item("a.jar", "old"));
+        await installer.Install(folder, await api.Manifest(Token, CT), Token, CT);
+        Assert(File.ReadAllText(FileAt("a.jar")) == "old", "install");
+        await Apply(Item("a.jar", "old"));
+        Assert(fake.Downloads == 1, "up to date");
+        var configPath = Path.Combine(folder, "config", "sub", "controls.toml");
+        var packPath = Path.Combine(folder, "resourcepacks", "common.zip");
+        fake.Data["controls.toml"] = "server settings";
+        fake.Data["common.zip"] = "zip bytes";
+        var config = Item("controls.toml", "server settings");
+        config.path = "config/sub/controls.toml";
+        var resourcePack = Item("common.zip", "zip bytes");
+        resourcePack.path = "resourcepacks/common.zip";
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack));
+        Assert(File.ReadAllText(configPath) == "server settings" && File.ReadAllText(packPath) == "zip bytes", "nested config and resource pack install");
+        File.WriteAllText(configPath, "player settings");
+        fake.Data["controls.toml"] = "new server settings";
+        config = Item("controls.toml", "new server settings");
+        config.path = "config/sub/controls.toml";
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack));
+        Assert(File.ReadAllText(configPath) == "player settings", "player config edits preserved");
+        File.Delete(packPath);
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack));
+        Assert(!File.Exists(packPath), "deleted tracked file is not silently restored");
+        var delCfg = Item("deleted.toml", "v1");
+        delCfg.path = "config/deleted.toml";
+        fake.Data["deleted.toml"] = "v1";
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack, delCfg));
+        var delCfgPath = Path.Combine(folder, "config", "deleted.toml");
+        Assert(File.ReadAllText(delCfgPath) == "v1", "tracked config installed");
+        File.Delete(delCfgPath);
+        fake.Data["deleted.toml"] = "v2";
+        delCfg = Item("deleted.toml", "v2");
+        delCfg.path = "config/deleted.toml";
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack, delCfg));
+        Assert(!File.Exists(delCfgPath), "deleted tracked config stays deleted after update");
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack, delCfg));
+        Assert(!File.Exists(delCfgPath), "deleted tracked config stays deleted across repeated installs");
+        await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, resourcePack));
+        Assert(File.ReadAllText(configPath) == "player settings", "modified tracked config preserved on removal");
+        File.WriteAllText(FileAt("own.jar"), "mine");
+        fake.Data["a.jar"] = "new";
+        await Apply(Item("a.jar", "new"), Item("own.jar", "mine"));
+        Assert(File.ReadAllText(FileAt("a.jar")) == "new" && File.ReadAllText(FileAt("own.jar")) == "mine", "never adopt user file");
+        fake.Data["b.jar"] = "bad";
+        await Reject<InvalidDataException>(() => Apply(Item("a.jar", "new"), Item("b.jar", "abc")));
+        await Reject<InvalidDataException>(() => Apply(Item("a.jar", "new"), Item("b.jar", "long")));
+        await Reject<InvalidDataException>(() => Apply(Item("a.jar", "new"), Item("b.jar", "x")));
+        Assert(File.ReadAllText(FileAt("a.jar")) == "new" && Directory.GetFiles(mods).Length == 2, "staging cleanup");
+        fake.Data["a.jar"] = "v2";
+        fake.DuringDownload = () => File.WriteAllText(FileAt("a.jar"), "user edit");
+        await Reject<IOException>(() => Apply(Item("a.jar", "v2")));
+        fake.DuringDownload = null;
+        Assert(File.ReadAllText(FileAt("a.jar")) == "user edit", "race and modified file protected");
+        var staged = Path.Combine(root, "staged.jar");
+        File.WriteAllText(staged, "edited after download");
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.VerifyStaged(staged, Sha("v2"))));
+        File.WriteAllText(FileAt("a.jar"), "new");
+        fake.Data["b.jar"] = "abc";
+        await Apply(Item("a.jar", "v2"), Item("b.jar", "abc"));
+        Assert(File.ReadAllText(FileAt("a.jar")) == "v2" && File.ReadAllText(FileAt("b.jar")) == "abc", "atomic update");
+        using (var locked = File.Open(Directory.GetFiles(state, "*.mods").Single(), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            fake.Data["a.jar"] = "v3";
+            await RejectFileAccess(() => Apply(Item("a.jar", "v3")));
+        }
+        Assert(File.ReadAllText(FileAt("a.jar")) == "v2" && File.ReadAllText(FileAt("b.jar")) == "abc", "rollback after ledger failure");
+        await Apply();
+        Assert(File.Exists(FileAt("b.jar")), "empty pack preserved");
+        fake.Data["a.jar"] = "new";
+        await Apply(Item("a.jar", "new"));
+        Assert(!File.Exists(FileAt("b.jar")) && File.ReadAllText(Directory.GetFiles(mods, "b.jar.disabled-*").Single()) == "abc", "obsolete disabled");
+        File.WriteAllText(FileAt("a.jar"), "my version");
+        await Apply(Item("b.jar", "abc"));
+        Assert(File.ReadAllText(FileAt("a.jar")) == "my version" && File.ReadAllText(FileAt("own.jar")) == "mine", "foreign files preserved");
+        Assert(!store.Managed(folder).ContainsKey("a.jar"), "release modified obsolete file");
+        Assert(store.Managed(Path.Combine(root, "other")).Count == 0, "profile isolation");
+        await Reject<IOException>(() => Task.Run(() => Paths.Local(@"\\host\share\game")));
+    }
+
+    private static void Find(string root)
+    {
+        var roaming = Path.Combine(root, "roaming");
+        string Make(string name) => Directory.CreateDirectory(Path.Combine(roaming, name)).FullName;
+        var official = Make(".minecraft");
+        var extra = Make("extra");
+        Make(@"PrismLauncher\instances\A\.minecraft");
+        Make(@"PrismLauncher\instances\B\minecraft");
+        Make(@"ModrinthApp\profiles\C");
+        Make(@"com.modrinth.theseus\profiles\D");
+        Make(@"unrelated\profiles\excluded");
+        File.WriteAllBytes(Path.Combine(official, "launcher_profiles.json"), Json.Encode(new Launcher
+        {
+            profiles = new Dictionary<string, GameProfile>
+            {
+                ["demo"] = new GameProfile { name = "игра", gameDir = extra },
+                ["vanilla"] = new GameProfile { name = "default" }
+            }
+        }));
+        File.WriteAllText(Path.Combine(official, "launcher_profiles_microsoft_store.json"), "{bad");
+        var found = Profiles.Find(roaming);
+        Assert(found.Count == 6 && found.Any(p => p.Folder == extra) && found.All(p => !p.Folder.Contains("excluded")), "scoped profiles");
+    }
+
+    private static async Task Report(string root)
+    {
+        var logs = Directory.CreateDirectory(Path.Combine(root, "logs")).FullName;
+        var file = Path.Combine(logs, "latest.log");
+        File.WriteAllText(file, "[11:22:33] [Render thread/ERROR] [mod]: OutOfMemoryError secret@invalid.test Bearer ey123 C:\\Users\\Alice 10.1.1.1\n" +
+            "[11:22:34] [Client/INFO] [chat]: hello\n[11:22:35] [Server thread/WARN] [mod]: /login password");
+        var clean = Diagnostics.Log(root);
+        Assert(clean.Contains("нехватка памяти") && clean.Contains("WARN") && !clean.Contains("@") && !clean.Contains("password") &&
+            !clean.Contains("hello") && !clean.Contains("Alice") && !clean.Contains("ey123") && !clean.Contains("10.1.1.1"), "strict log filter");
+        var directoryNamedLog = Path.Combine(root, "directory-case");
+        Directory.CreateDirectory(Path.Combine(directoryNamedLog, "logs", "latest.log"));
+        Assert(Diagnostics.Log(directoryNamedLog).Contains("не найден"), "latest.log directory is not opened as a file");
+        var fake = new Fake();
+        using var api = new Api(Origin, fake);
+        var report = await Diagnostics.Collect(null, false, CT);
+        Assert(report.Contains("ЦП") && report.Contains("МиБ") && !report.Contains("latest.log") && fake.Reports == 0, "local only");
+        var edited = "Изменено вручную\r\n\"test\"";
+        await api.Report(Token, edited, CT);
+        Assert(fake.Reports == 1 && fake.LastReport == edited, "send exactly preview");
+        await Reject<InvalidDataException>(() => api.Report(Token, new string('я', 65537), CT));
+        Assert(Window.ReportValidationError(" ") != null && Window.ReportValidationError(new string('я', 65536)) == null &&
+            Window.ReportValidationError(new string('я', 65537)) != null, "preview validates nonempty UTF-8 byte limit");
+    }
+
+    private static void GameGuardAndAutoUpdate(string root)
+    {
+        var game = Directory.CreateDirectory(Path.Combine(root, "active-game")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(root, "other-game")).FullName;
+        Directory.CreateDirectory(Path.Combine(game, "logs"));
+        foreach (var path in new[] { ".mediachat-running", @"logs\latest.log" })
+        {
+            using (var running = new FileStream(Path.Combine(game, path), FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+            {
+                Assert(GameProcess.Check(game) != null, "active instance defers update");
+                Assert(GameProcess.Check(other) == null, "another instance is not blocked");
+            }
+            Assert(GameProcess.Check(game) == null, "stale marker does not block");
+        }
+
+        var longTray = Window.FormatTrayText("MediaChat: " + new string('я', 100) + "\r\nline2");
+        Assert(longTray.Length == 63 && longTray.EndsWith("...") && !longTray.Contains("\r") && !longTray.Contains("\n"),
+            "tray text normalized and capped at 63 chars");
+
+        Exception failure = null;
+        var thread = new Thread(() =>
+        {
+            using var context = new ApplicationContext();
+            using var host = new Form();
+            context.MainForm = host;
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            async void RunTest()
+            {
+                try { await RunGameGuardAndAutoUpdateAsync(root); }
+                catch (Exception ex) { failure = ex; }
+                finally { context.ExitThread(); }
+            }
+            host.Shown += (_, _) =>
+            {
+                host.Hide();
+                RunTest();
+            };
+            Application.Run(context);
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        if (!thread.Join(TimeSpan.FromSeconds(30)))
+            throw new TimeoutException("GameGuardAndAutoUpdate test timed out.");
+        if (failure != null) throw failure;
+    }
+
+    private static async Task RunGameGuardAndAutoUpdateAsync(string root)
+    {
+        var instanceA = Directory.CreateDirectory(Path.Combine(root, "auto-instance-a")).FullName;
+        var instanceB = Directory.CreateDirectory(Path.Combine(root, "auto-instance-b")).FullName;
+        var state = Path.Combine(root, "auto-state");
+        var store = new Storage(state, Origin);
+        store.Remember(new Session { Token = Token, Folder = instanceA, Automatic = true });
+
+        var fake = new Fake();
+        fake.Data["mod.jar"] = "v1";
+        fake.Manifest = Bundle(Item("mod.jar", "v1"));
+        using var api = new Api(Origin, fake);
+
+        var blockBefore = new Installer(store, api, _ => "Запущен процесс javaw (Minecraft/Java).");
+        await Reject<GameRunningException>(() => blockBefore.Install(instanceA, fake.Manifest, Token, CT));
+        Assert(fake.Downloads == 0 && !Directory.Exists(Path.Combine(instanceA, "mods")) &&
+            store.Managed(instanceA).Count == 0, "blocked before download leaves files and ledger untouched");
+
+        bool runningNow = false;
+        var blockDuring = new Installer(store, api, _ => runningNow ? "Запущен процесс javaw (Minecraft/Java)." : null);
+        fake.DuringDownload = () => { runningNow = true; };
+        await Reject<GameRunningException>(() => blockDuring.Install(instanceA, fake.Manifest, Token, CT));
+        fake.DuringDownload = null;
+        Assert(!File.Exists(Path.Combine(instanceA, "mods", "mod.jar")) &&
+            Directory.GetFiles(Path.Combine(instanceA, "mods")).Length == 0 &&
+            store.Managed(instanceA).Count == 0, "blocked mid-download cleans staging without modifying instance");
+
+        string gameState = "Запущен процесс javaw (Minecraft/Java). Установка отложена до закрытия игры.";
+        using var window = new Window(api, store, _ => gameState);
+        Assert((await window.Initialize(CT)).Contains("Периодическое"), "auto-update session initialized");
+        window.ProfileBox.SelectedIndex = window.ProfileBox.Items.Add(new Profile("Other", instanceB));
+        fake.Downloads = 0;
+
+        await window.RunAsync("Проверяем обновления...", ct => window.UpdatePack(true, ct), true);
+        Assert(window.IsUpdateDeferred && window.UpdateIntervalMs == Window.DeferredRetryIntervalMs &&
+            window.TrayStatus.Length <= 63 && window.TrayStatus.Contains("отложено") &&
+            fake.Downloads == 0 && store.Load().Automatic &&
+            !File.Exists(Path.Combine(instanceA, "mods", "mod.jar")) &&
+            !File.Exists(Path.Combine(instanceB, "mods", "mod.jar")),
+            "deferred auto-update sets tray status, schedules retry, keeps auto enabled and touches no files");
+
+        await Reject<GameRunningException>(() => window.UpdatePack(false, CT));
+        Assert(store.Load().Folder == instanceA && store.Load().Automatic, "manual deferral preserves saved session");
+
+        gameState = null;
+        await window.RunAsync("Проверяем обновления...", ct => window.UpdatePack(true, ct), true);
+        Assert(!window.IsUpdateDeferred && window.UpdateIntervalMs == Window.RegularUpdateIntervalMs &&
+            window.TrayStatus.Length <= 63 && !window.TrayStatus.Contains("отложено") &&
+            File.ReadAllText(Path.Combine(instanceA, "mods", "mod.jar")) == "v1" &&
+            !Directory.Exists(Path.Combine(instanceB, "mods")),
+            "auto-update applies to once-chosen instance after game closes");
+    }
+
+    private static void WindowDefaults(string root)
+    {
+        Exception failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                var fake = new Fake();
+                using var api = new Api(Origin, fake);
+                var state = Path.Combine(root, "ui");
+                using var window = new Window(api, new Storage(state, Origin), _ => null);
+                window.PerformLayout();
+                var layout = (TableLayoutPanel)window.Controls[0];
+                layout.PerformLayout();
+                var buttons = layout.Controls.OfType<FlowLayoutPanel>().SelectMany(row => row.Controls.OfType<Button>()).ToList();
+                Assert(!window.Visible && !Directory.Exists(state) && fake.Polls == 0 && fake.Downloads == 0, "offline UI creation");
+                Assert(!layout.Controls.OfType<CheckBox>().Single().Enabled && !layout.Controls.OfType<CheckBox>().Single().Checked, "no automatic updates");
+                Assert(layout.Controls.OfType<ComboBox>().Single().Items.Count == 0, "no launcher search on startup");
+                Assert(!buttons.Single(b => b.Text == "Установить или обновить").Enabled, "install requires sign-in and selection");
+                Assert(buttons.Single(b => b.Text == "Диагностика").Enabled, "local diagnostics available");
+                Assert(window.AppUpdateButton.Enabled, "app update button available");
+                Assert(SelfUpdateTrust.PinnedKeys.Length == 1 && window.AppVersionLabel.Text.Contains("подписанные обновления включены"), "release key embedded and update label shown");
+                Assert(window.MetricsStatusLabel.Text.Contains("выключены"), "metrics status label shown disabled");
+                Assert(window.Icon != null && window.Icon.Width > 0, "tray icon");
+            }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        if (!thread.Join(TimeSpan.FromSeconds(10)))
+            throw new TimeoutException("WindowDefaults test timed out.");
+        if (failure != null) throw failure;
+    }
+
+    private sealed class MetricsFake : HttpMessageHandler
+    {
+        internal string LastBody;
+        internal string LastAuth;
+        internal string LastPath;
+        internal string ConfigReply = "{\"enabled\":true,\"intervalSeconds\":60}";
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            LastPath = req.RequestUri.AbsolutePath;
+            LastAuth = req.Headers.Authorization?.ToString();
+            LastBody = req.Content != null ? await req.Content.ReadAsStringAsync().ConfigureAwait(false) : null;
+            var reply = LastPath == "/api/metrics/config" ? ConfigReply : "{\"ok\":true}";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(Encoding.UTF8.GetBytes(reply))
+            };
+        }
+    }
+
+    private sealed class UpdateFake : HttpMessageHandler
+    {
+        internal int Requests;
+        internal byte[] ManifestBytes;
+        internal byte[] ArtifactBytes;
+        internal string ArtifactPath;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            Requests++;
+            var path = req.RequestUri.AbsolutePath;
+            if (path == "/api/updater/manifest" && ManifestBytes != null)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(ManifestBytes) });
+            if (path == ArtifactPath && ArtifactBytes != null)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(ArtifactBytes) });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private static async Task MetricsAndSelfUpdateUi(string root)
+    {
+        var managed = Directory.CreateDirectory(Path.Combine(root, "managed-metrics")).FullName;
+        var unmanaged = Directory.CreateDirectory(Path.Combine(root, "unmanaged-metrics")).FullName;
+        Directory.CreateDirectory(Path.Combine(managed, "logs"));
+        File.WriteAllText(Path.Combine(managed, "logs", "latest.log"),
+            "[12:00:01] [Render thread/ERROR] [mod]: OutOfMemoryError secret@invalid.test C:\\Users\\Alice\n" +
+            "[12:00:02] [Render thread/ERROR] [mod]: java.lang.ClassNotFoundException: com.example.Token\n" +
+            "[12:00:03] [Render thread/ERROR] [mixin]: Mixin apply failed for secret.mixins.json\n" +
+            "[12:00:04] [Netty/WARN] [net]: ConnectException 192.168.1.5:25565\n" +
+            "[12:00:05] [Server/ERROR] [cmd]: /login mypassword123\n");
+        var cats = Diagnostics.LogCategories(managed);
+        Assert(cats.SequenceEqual(new[] { "memory", "class_missing", "mixin", "network", "other" }),
+            "categorized log extraction emits allowlisted categories only");
+        Assert(cats.All(c => MetricsContract.AllowedErrorCategories.Contains(c)), "categories strictly allowlisted");
+
+        var tracker = new DesktopMetricsTracker();
+        tracker.Refresh(managed, true, false);
+        Assert(tracker.ManagedFolder == null && !tracker.Enabled, "unmanaged folder is rejected by tracker");
+        tracker.Refresh(managed, true, true);
+        Assert(tracker.InspectManagedLogCategories(managed).Length == 5, "managed folder categories read");
+        await Reject<InvalidOperationException>(() => Task.Run(() => tracker.InspectManagedLogCategories(unmanaged)));
+
+        await Reject<ArgumentException>(() => Task.Run(() => new MetricsClient("http://example.invalid")));
+        var metricsFake = new MetricsFake();
+        using var metrics = new MetricsClient(Origin, metricsFake);
+        var cfg = await metrics.Configuration(Token, CT);
+        Assert(cfg.enabled && cfg.intervalSeconds == 60 && metricsFake.LastAuth == "Bearer " + Token, "metrics config fetched with bearer header");
+        metricsFake.ConfigReply = "{\"enabled\":true,\"intervalSeconds\":5}";
+        await Reject<InvalidDataException>(() => metrics.Configuration(Token, CT));
+
+        var sample = new MetricsSample
+        {
+            version = "0.3.0+build.1",
+            session = "12345678-1234-1234-1234-1234567890ab",
+            values = new Dictionary<string, double> { ["fps"] = 120.5, ["jvmUsedMb"] = 512 },
+            errors = new[] { "mixin", "network" }
+        };
+        await metrics.Submit(Token, sample, CT);
+        Assert(metricsFake.LastAuth == "Bearer " + Token && !metricsFake.LastBody.Contains(Token) &&
+            metricsFake.LastPath == "/api/metrics/sample", "metrics sample sends token only in header");
+
+        await Reject<ArgumentException>(() => metrics.Submit("bad token", sample, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = "bad version!", session = sample.session, values = sample.values }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = "not-a-uuid", values = sample.values }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = sample.session, values = new Dictionary<string, double>() }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = sample.session, values = new Dictionary<string, double> { ["player"] = 1 } }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = sample.session, values = new Dictionary<string, double> { ["fps"] = double.NaN } }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = sample.session, values = sample.values, errors = new[] { "raw_stack_trace" } }, CT));
+        await Reject<ArgumentException>(() => metrics.Submit(Token, new MetricsSample { version = sample.version, session = sample.session, values = sample.values, errors = Enumerable.Repeat("other", 21).ToArray() }, CT));
+
+        Exception uiFailure = null;
+        var uiThread = new Thread(() =>
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using var context = new ApplicationContext();
+            using var host = new Form();
+            context.MainForm = host;
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            async void RunTest()
+            {
+                try { await RunSelfUpdateUiAsync(root); }
+                catch (Exception ex) { uiFailure = ex; }
+                finally { context.ExitThread(); }
+            }
+            host.Shown += (_, _) =>
+            {
+                host.Hide();
+                RunTest();
+            };
+            Application.Run(context);
+        });
+        uiThread.SetApartmentState(ApartmentState.STA);
+        uiThread.IsBackground = true;
+        uiThread.Start();
+        if (!uiThread.Join(TimeSpan.FromSeconds(15)))
+            throw new TimeoutException("MetricsAndSelfUpdateUi timed out.");
+        if (uiFailure != null) throw uiFailure;
+    }
+
+    private static async Task RunSelfUpdateUiAsync(string root)
+    {
+        var updateFake = new UpdateFake();
+        using var api = new Api(Origin, new Fake());
+        var now = new DateTimeOffset(2026, 12, 29, 10, 0, 0, TimeSpan.Zero);
+        using (var disabledUpdater = new SelfUpdateManager(Origin, Path.Combine(root, "ui-upd-disabled"), new Version(0, 3, 0, 0), "stable", Array.Empty<SelfUpdateKey>(), updateFake, () => now))
+        using (var win = new Window(api, new Storage(Path.Combine(root, "ui-upd-state"), Origin), _ => null, disabledUpdater))
+        {
+            var msg = await win.CheckSelfUpdateAsync(false, CT);
+            Assert(win.LastSelfUpdateStatus == SelfUpdateStatus.Disabled && updateFake.Requests == 0 && msg.Contains("отключено"),
+                "UI self-update fails closed without network requests when no keys pinned");
+        }
+
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var p = ecdsa.ExportParameters(false);
+        var x = SelfUpdateCodec.Base64UrlEncode(p.Q.X);
+        var y = SelfUpdateCodec.Base64UrlEncode(p.Q.Y);
+        var keyId = SelfUpdateVerifier.ComputeKeyId(x, y);
+        var pinned = new[] { new SelfUpdateKey(keyId, x, y) };
+        var artifact = Encoding.UTF8.GetBytes("MZ-SIGNED-TEST-UPDATE-0.4.0.0");
+        var sha = SelfUpdateCodec.Sha256Hex(artifact);
+        var meta = new SelfUpdateMetadata
+        {
+            channel = "stable", version = "0.4.0.0", minVersion = "0.3.0.0",
+            fileName = SelfUpdateVerifier.ExpectedFileName, size = artifact.Length, sha256 = sha,
+            url = "/api/updater/files/" + sha,
+            publishedAt = now.AddMinutes(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            expiresAt = now.AddDays(7).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            notes = "Исправлены ошибки"
+        };
+        var sig = ecdsa.SignData(SelfUpdateVerifier.CanonicalPayload(meta, keyId), HashAlgorithmName.SHA256);
+        var env = new SelfUpdateEnvelope
+        {
+            format = SelfUpdateVerifier.FormatId, keyId = keyId,
+            algorithm = SelfUpdateVerifier.AlgorithmId, signature = SelfUpdateCodec.Base64UrlEncode(sig),
+            metadata = meta
+        };
+        updateFake.ManifestBytes = Json.Encode(env);
+        updateFake.ArtifactPath = meta.url;
+        updateFake.ArtifactBytes = artifact;
+
+        string launchedExe = null, launchedArgs = null;
+        using var signedUpdater = new SelfUpdateManager(Origin, Path.Combine(root, "ui-upd-signed"), new Version(0, 3, 0, 0), "stable", pinned, updateFake, () => now);
+        using var signedWin = new Window(api, new Storage(Path.Combine(root, "ui-upd-signed-state"), Origin), _ => null, signedUpdater,
+            (exe, args) => { launchedExe = exe; launchedArgs = args; return true; },
+            (_, _) => true);
+        var bgMsg = await signedWin.CheckSelfUpdateAsync(true, CT);
+        Assert(signedWin.LastSelfUpdateStatus == SelfUpdateStatus.Staged && bgMsg.Contains("0.4.0.0") && launchedExe == null,
+            "background self-update stages without closing window");
+        var fgMsg = await signedWin.CheckSelfUpdateAsync(false, CT);
+        Assert(signedWin.LastSelfUpdateStatus == SelfUpdateStatus.Staged && fgMsg.Contains("0.4.0.0") &&
+            launchedExe != null && File.Exists(launchedExe) && launchedArgs != null && launchedArgs.StartsWith(SelfUpdateApplier.ApplyArg + " "),
+            "manual self-update prepares helper copy and launches apply plan");
+        Assert(signedWin.AppVersionLabel.Text.Contains("подписанные обновления включены"),
+            "trusted self-update status reflected in label");
+    }
+
+    public static async Task<int> Main()
+    {
+        string basePath = AppDomain.CurrentDomain.BaseDirectory;
+        string root = Directory.CreateDirectory(Path.Combine(basePath, "test-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            Find(root);
+            WindowDefaults(root);
+            GameGuardAndAutoUpdate(root);
+            await Task.WhenAll(Auth(), Validate(), Files(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root));
+            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI)");
+            return 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        finally
+        {
+            if (Path.GetDirectoryName(root).Equals(basePath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) && Path.GetFileName(root).StartsWith("test-", StringComparison.Ordinal))
+                Directory.Delete(root, true);
+        }
+    }
+}

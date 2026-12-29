@@ -1,0 +1,397 @@
+import {afterEach,beforeEach,describe,expect,it} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import sharp from 'sharp'
+import {hash,now,Problem,secret,Store,type Params,type Routes} from './core'
+import {community} from './community'
+import {chat} from './chat'
+import {media} from './files'
+import {looks} from './looks'
+import {closeEvents,events,MAX_CLIENTS_PER_USER,MAX_HISTORY,publishChatEvent} from './events'
+
+type SseEvent={id:string,event:string,data:Record<string,unknown>}
+
+class SseReader{
+  private reader:ReadableStreamDefaultReader<Uint8Array>
+  private decoder=new TextDecoder()
+  private buffer=''
+  private queue:SseEvent[]=[]
+  private waiters:Array<{resolve:(e:SseEvent)=>void,reject:(err:Error)=>void}>=[]
+  private closeWaiters:Array<()=>void>=[]
+  private closed=false
+  private failError:Error|null=null
+  constructor(response:Response){
+    if(!response.body)throw new Error('Missing SSE body')
+    this.reader=response.body.getReader()
+    void this.pump()
+  }
+  private async pump(){
+    try{
+      while(true){
+        const chunk=await this.reader.read()
+        if(chunk.done)break
+        if(chunk.value){
+          this.buffer+=this.decoder.decode(chunk.value,{stream:true})
+          this.parseBuffer()
+        }
+      }
+    }catch(error){
+      this.failError=error instanceof Error?error:new Error(String(error))
+    }finally{
+      this.closed=true
+      while(this.waiters.length>0){
+        this.waiters.shift()!.reject(this.failError??new Error('SSE stream closed unexpectedly'))
+      }
+      while(this.closeWaiters.length>0){
+        this.closeWaiters.shift()!()
+      }
+    }
+  }
+  private parseBuffer(){
+    while(true){
+      const sep=this.buffer.indexOf('\n\n')
+      if(sep<0)return
+      const block=this.buffer.slice(0,sep)
+      this.buffer=this.buffer.slice(sep+2)
+      let id='',event='message'
+      const dataLines:string[]=[]
+      for(const line of block.split('\n')){
+        if(!line||line.startsWith(':'))continue
+        const colon=line.indexOf(':')
+        const field=colon<0?line:line.slice(0,colon)
+        const value=colon<0?'':line.slice(colon+1).replace(/^ /,'')
+        if(field==='id')id=value
+        else if(field==='event')event=value
+        else if(field==='data')dataLines.push(value)
+      }
+      if(dataLines.length>0){
+        const parsed={id,event,data:JSON.parse(dataLines.join('\n')) as Record<string,unknown>}
+        const waiter=this.waiters.shift()
+        if(waiter)waiter.resolve(parsed)
+        else this.queue.push(parsed)
+      }
+    }
+  }
+  next(timeoutMs=1500,label=''):Promise<SseEvent>{
+    if(this.queue.length>0)return Promise.resolve(this.queue.shift()!)
+    if(this.closed)return Promise.reject(this.failError??new Error('SSE stream closed unexpectedly '+label))
+    return new Promise<SseEvent>((resolve,reject)=>{
+      const waiter={
+        resolve:(event:SseEvent)=>{clearTimeout(timer);resolve(event)},
+        reject:(err:Error)=>{clearTimeout(timer);reject(err)}
+      }
+      const timer=setTimeout(()=>{
+        const idx=this.waiters.indexOf(waiter)
+        if(idx>=0)this.waiters.splice(idx,1)
+        reject(new Error('Timed out waiting for SSE event '+label))
+      },timeoutMs)
+      this.waiters.push(waiter)
+    })
+  }
+  async expectNone(waitMs=80){
+    if(this.queue.length>0)throw new Error('Unexpected queued SSE event: '+JSON.stringify(this.queue[0]))
+    await Bun.sleep(waitMs)
+    if(this.queue.length>0)throw new Error('Unexpected SSE event: '+JSON.stringify(this.queue[0]))
+  }
+  waitClosed(timeoutMs=1500):Promise<void>{
+    if(this.closed)return Promise.resolve()
+    return new Promise<void>((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        const idx=this.closeWaiters.indexOf(done)
+        if(idx>=0)this.closeWaiters.splice(idx,1)
+        reject(new Error('Timed out waiting for SSE stream close'))
+      },timeoutMs)
+      const done=()=>{clearTimeout(timer);resolve()}
+      this.closeWaiters.push(done)
+    })
+  }
+  async close(){
+    await this.reader.cancel().catch(()=>{})
+  }
+}
+
+const ids={
+  alice:'11111111-1111-4111-8111-111111111111',
+  aliceProfile:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  bob:'22222222-2222-4222-8222-222222222222',
+  bobProfile:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  carol:'33333333-3333-4333-8333-333333333333',
+  dave:'44444444-4444-4444-8444-444444444444',
+  eve:'55555555-5555-4555-8555-555555555555'
+}
+const tokens={
+  aliceWeb:'alice-web-token',
+  aliceGame:'alice-game-token',
+  bobWeb:'bob-web-token',
+  bobGame:'bob-game-token',
+  carolWeb:'carol-web-token',
+  carolGame:'carol-game-token',
+  daveGame:'dave-game-token',
+  eveGame:'eve-game-token'
+}
+
+let dir=''
+let origin=''
+let db:Store
+let handlers:Map<string,(req:Request,params:Params)=>unknown>
+let readers:SseReader[]=[]
+
+async function makePngDataUrl(height:number,r:number,g:number,b:number){
+  const buf=await sharp({create:{width:64,height,channels:4,background:{r,g,b,alpha:1}}}).png().toBuffer()
+  return 'data:image/png;base64,'+buf.toString('base64')
+}
+async function call(method:string,path:string,req:Request,params:Params={}){
+  const handler=handlers.get(method+' '+path)
+  if(!handler)throw new Error('Missing handler '+method+' '+path)
+  return await handler(req,params)
+}
+async function openEvents(token:string,opts?:{lastEventId?:string,since?:string,signal?:AbortSignal}){
+  const headers:Record<string,string>={Authorization:'Bearer '+token}
+  if(opts?.lastEventId)headers['Last-Event-ID']=opts.lastEventId
+  const query=opts?.since?'?since='+encodeURIComponent(opts.since):''
+  const res=await call('GET','/api/game/events',new Request(origin+'/api/game/events'+query,{headers,signal:opts?.signal})) as Response
+  expect(res.status).toBe(200)
+  expect(res.headers.get('content-type')).toContain('text/event-stream')
+  const reader=new SseReader(res)
+  readers.push(reader)
+  return reader
+}
+async function expectProblem(run:()=>unknown,status:number){
+  try{await run();throw new Error('Expected Problem '+status)}
+  catch(error){expect(error).toBeInstanceOf(Problem);expect((error as Problem).status).toBe(status)}
+}
+function gamePost(token:string,path:string,body:unknown){
+  return call('POST',path,new Request(origin+path,{
+    method:'POST',
+    headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  }))
+}
+
+beforeEach(()=>{
+  readers=[]
+  dir=mkdtempSync(join(tmpdir(),'mediachat-events-'))
+  origin='http://127.0.0.1:39999'
+  db=new Store({
+    dir:join(dir,'db'),
+    origin,
+    serverKey:secret(),
+    mods:join(dir,'mods'),
+    exe:join(dir,'unused.exe')
+  })
+  handlers=new Map()
+  const route:Routes=(method,path,fn)=>handlers.set(method+' '+path,fn)
+  community(db,route)
+  chat(db,route)
+  media(db,route)
+  looks(db,route)
+  events(db,route)
+
+  db.run('INSERT INTO users(id,name,email,password,minecraft) VALUES(?,?,?,?,?)',ids.alice,'Alice','alice@example.test','pw',ids.aliceProfile.replaceAll('-',''))
+  db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',ids.bob,'Bob','bob@example.test','pw')
+  db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',ids.carol,'Carol','carol@example.test','pw')
+  db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',ids.dave,'Dave','dave@example.test','pw')
+  db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',ids.eve,'Eve','eve@example.test','pw')
+
+  db.run('INSERT INTO identities(userId,profileId,kind,createdAt) VALUES(?,?,?,?)',ids.alice,ids.aliceProfile,'licensed',now())
+  db.run('INSERT INTO identities(userId,profileId,kind,createdAt) VALUES(?,?,?,?)',ids.bob,ids.bobProfile,'guest',now())
+
+  for(const id of [ids.alice,ids.bob,ids.carol,ids.dave]){
+    db.run("INSERT INTO membership(userId,roleId) VALUES(?,'everyone')",id)
+  }
+
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.aliceWeb),ids.alice,'web',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.aliceGame),ids.alice,'game',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.bobWeb),ids.bob,'web',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.bobGame),ids.bob,'game',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.carolWeb),ids.carol,'web',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.carolGame),ids.carol,'game',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.daveGame),ids.dave,'game',Date.now()+60_000)
+  db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(tokens.eveGame),ids.eve,'game',Date.now()+60_000)
+})
+
+afterEach(async()=>{
+  for(const r of readers)await r.close()
+  readers=[]
+  closeEvents(db)
+  db.db.close()
+  Bun.gc(true)
+  await Bun.sleep(20)
+  rmSync(dir,{recursive:true,force:true,maxRetries:4,retryDelay:50})
+})
+
+describe('game event stream',()=>{
+  it('enforces game session and game.join authorization',async()=>{
+    await expectProblem(()=>call('GET','/api/game/events',new Request(origin+'/api/game/events')),401)
+    await expectProblem(()=>call('GET','/api/game/events',new Request(origin+'/api/game/events',{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    })),403)
+    await expectProblem(()=>call('GET','/api/game/events',new Request(origin+'/api/game/events',{
+      headers:{Authorization:'Bearer '+tokens.eveGame}
+    })),403)
+  })
+
+  it('pushes instant look invalidations without leaking private metadata',async()=>{
+    const aliceStream=await openEvents(tokens.aliceGame)
+    const bobStream=await openEvents(tokens.bobGame)
+    const aliceReady=await aliceStream.next()
+    const bobReady=await bobStream.next()
+    expect(aliceReady.event).toBe('ready')
+    expect(aliceReady.data.resync).toBe(true)
+    expect(bobReady.event).toBe('ready')
+
+    const skin=await makePngDataUrl(64,20,120,220)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin,cape:null,wings:null,thin:true})
+    }))
+
+    const bobEvt=await bobStream.next()
+    const aliceEvt=await aliceStream.next()
+    expect(bobEvt.event).toBe('look')
+    expect(bobEvt.data).toMatchObject({type:'look',profileId:ids.bobProfile,revision:1,self:true})
+    expect(aliceEvt.event).toBe('look')
+    expect(aliceEvt.data).toMatchObject({type:'look',profileId:ids.bobProfile,revision:1})
+    expect(aliceEvt.data.self).toBeUndefined()
+    expect(aliceEvt.data.userId).toBeUndefined()
+    expect(aliceEvt.data.email).toBeUndefined()
+    expect(aliceEvt.data.name).toBeUndefined()
+    expect(aliceEvt.data.skin).toBeUndefined()
+    expect(aliceEvt.data.thin).toBeUndefined()
+
+    const carolStream=await openEvents(tokens.carolGame)
+    await carolStream.next()
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.carolWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:null,wings:null,thin:false})
+    }))
+    const carolEvt=await carolStream.next()
+    expect(carolEvt.data).toMatchObject({type:'look',profileId:null,revision:1,self:true})
+    await aliceStream.expectNone()
+  })
+
+  it('isolates chat invalidations by channel authorization and omits message metadata',async()=>{
+    const aliceStream=await openEvents(tokens.aliceGame)
+    const bobStream=await openEvents(tokens.bobGame)
+    const daveStream=await openEvents(tokens.daveGame)
+    await aliceStream.next()
+    await bobStream.next()
+    await daveStream.next()
+
+    await gamePost(tokens.aliceGame,'/api/chat/send',{channelId:'global',clientId:'g-1',text:'Secret-free text'})
+    await gamePost(tokens.aliceGame,'/api/chat/send',{channelId:'global',clientId:'g-1',text:'Secret-free text'})
+    const aGlobal=await aliceStream.next()
+    const bGlobal=await bobStream.next()
+    const dGlobal=await daveStream.next()
+    expect(aGlobal.event).toBe('chat')
+    expect(aGlobal.data).toMatchObject({type:'chat',action:'message',channelId:'global'})
+    expect(aGlobal.data.text).toBeUndefined()
+    expect(aGlobal.data.senderId).toBeUndefined()
+    expect(aGlobal.data.senderName).toBeUndefined()
+    expect(bGlobal.data.channelId).toBe('global')
+    expect(dGlobal.data.channelId).toBe('global')
+    await aliceStream.expectNone()
+
+    const groupRes=await gamePost(tokens.aliceGame,'/api/chat/group',{
+      title:'Private Club',access:'invite',fullHistory:true,members:[ids.bob]
+    }) as {channel:{id:string}}
+    const groupId=groupRes.channel.id
+    const aliceEvt=await aliceStream.next(1500,'group-create-alice')
+    expect(aliceEvt.data).toMatchObject({type:'chat',action:'channel',channelId:groupId})
+    expect((await bobStream.next()).data).toMatchObject({type:'chat',action:'channel',channelId:groupId})
+    await daveStream.expectNone()
+
+    const sent=await gamePost(tokens.bobGame,'/api/chat/send',{channelId:groupId,clientId:'grp-1',text:'Hidden'}) as {message:{id:string}}
+    expect((await aliceStream.next()).data).toMatchObject({type:'chat',action:'message',channelId:groupId})
+    expect((await bobStream.next()).data).toMatchObject({type:'chat',action:'message',channelId:groupId})
+    await daveStream.expectNone()
+
+    await gamePost(tokens.aliceGame,'/api/chat/react',{messageId:sent.message.id,emoji:':heart:'})
+    expect((await aliceStream.next()).data).toMatchObject({type:'chat',action:'reaction',channelId:groupId})
+    expect((await bobStream.next()).data).toMatchObject({type:'chat',action:'reaction',channelId:groupId})
+    await daveStream.expectNone()
+
+    const openGroup=await gamePost(tokens.aliceGame,'/api/chat/group',{
+      title:'Public Hall',access:'open',fullHistory:true,members:[]
+    }) as {channel:{id:string}}
+    expect((await aliceStream.next()).data).toMatchObject({type:'chat',action:'channel',channelId:openGroup.channel.id})
+    await daveStream.expectNone()
+    await gamePost(tokens.daveGame,'/api/chat/join',{channelId:openGroup.channel.id})
+    expect((await daveStream.next()).data).toMatchObject({type:'chat',action:'channel',channelId:openGroup.channel.id})
+    await bobStream.expectNone()
+
+    const dm=await gamePost(tokens.aliceGame,'/api/chat/dm',{userId:ids.bob}) as {channel:{id:string}}
+    const dmId=dm.channel.id
+    expect((await aliceStream.next()).data).toMatchObject({type:'chat',action:'channel',channelId:dmId})
+    expect((await bobStream.next()).data).toMatchObject({type:'chat',action:'channel',channelId:dmId})
+    await daveStream.expectNone()
+
+    await gamePost(tokens.aliceGame,'/api/chat/send',{channelId:dmId,clientId:'dm-1',text:'Before block'})
+    expect((await aliceStream.next()).data).toMatchObject({type:'chat',action:'message',channelId:dmId})
+    expect((await bobStream.next()).data).toMatchObject({type:'chat',action:'message',channelId:dmId})
+
+    db.run('INSERT INTO community_blocks(fromId,toId,createdAt) VALUES(?,?,?)',ids.bob,ids.alice,now())
+    publishChatEvent(db,dmId,'dm','message')
+    await aliceStream.expectNone()
+    await bobStream.expectNone()
+  })
+
+  it('replays missed authorized events on reconnect and forces resync on gap or wrong epoch',async()=>{
+    const first=await openEvents(tokens.aliceGame)
+    const ready=await first.next()
+    const epoch=String(ready.data.epoch)
+    await first.close()
+
+    await gamePost(tokens.bobGame,'/api/chat/send',{channelId:'server',clientId:'r-1',text:'While offline'})
+    const privateGroup=await gamePost(tokens.bobGame,'/api/chat/group',{
+      title:'Bob Only',access:'invite',fullHistory:true,members:[]
+    }) as {channel:{id:string}}
+    await gamePost(tokens.bobGame,'/api/chat/send',{channelId:privateGroup.channel.id,clientId:'r-2',text:'Secret'})
+
+    const reconnected=await openEvents(tokens.aliceGame,{lastEventId:ready.id})
+    const replayReady=await reconnected.next()
+    expect(replayReady.data.resync).toBe(false)
+    const replayed=await reconnected.next()
+    expect(replayed.data).toMatchObject({type:'chat',action:'message',channelId:'server'})
+    await reconnected.expectNone()
+    await reconnected.close()
+
+    const sinceStream=await openEvents(tokens.aliceGame,{since:ready.id})
+    expect((await sinceStream.next()).data.resync).toBe(false)
+    expect((await sinceStream.next()).data).toMatchObject({type:'chat',action:'message',channelId:'server'})
+    await sinceStream.close()
+
+    const wrongEpoch=await openEvents(tokens.aliceGame,{lastEventId:'0000000000000000:0'})
+    expect((await wrongEpoch.next()).data.resync).toBe(true)
+    await wrongEpoch.expectNone()
+    await wrongEpoch.close()
+
+    for(let i=0;i<MAX_HISTORY+5;i++){
+      publishChatEvent(db,'global','global','reaction')
+    }
+    const gapped=await openEvents(tokens.aliceGame,{lastEventId:epoch+':0'})
+    expect((await gapped.next()).data.resync).toBe(true)
+    await gapped.expectNone()
+  })
+
+  it('bounds concurrent connections per user and closes revoked sessions',async()=>{
+    const opened:SseReader[]=[]
+    for(let i=0;i<MAX_CLIENTS_PER_USER;i++){
+      const r=await openEvents(tokens.aliceGame)
+      await r.next()
+      opened.push(r)
+    }
+    await expectProblem(()=>openEvents(tokens.aliceGame),429)
+
+    await opened.pop()!.close()
+    const replacement=await openEvents(tokens.aliceGame)
+    await replacement.next()
+
+    db.run('DELETE FROM sessions WHERE hash=?',hash(tokens.aliceGame))
+    publishChatEvent(db,'global','global','message')
+    await replacement.waitClosed()
+  })
+})

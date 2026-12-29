@@ -1,0 +1,72 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.151'
+}
+
+group = 'dev.mediachat'
+version = '0.1.0-preview'
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            ivy {
+                url = 'https://cdn.modrinth.com/data/B1CBVXHX/versions/Wb3n7vF2'
+                patternLayout { artifact '[module]-[revision]-all.[ext]' }
+                metadataSources { artifact() }
+            }
+        }
+        filter { includeGroup 'com.lowdragmc.ldlib2' }
+    }
+    exclusiveContent {
+        forRepository {
+            ivy {
+                url = 'https://cdn.modrinth.com/data/G922NeHS/versions/qvK4FaDU'
+                patternLayout { artifact '[module]-[revision].[ext]' }
+                metadataSources { artifact() }
+            }
+        }
+        filter { includeGroup 'org.watermedia' }
+    }
+}
+
+configurations { ldlibBundle }
+
+def layoutLibraries = tasks.register('unpackLayoutLibraries', Sync) {
+    from({ zipTree(configurations.ldlibBundle.singleFile) }) {
+        include 'META-INF/jarjar/taffy-*.jar', 'META-INF/jarjar/yoga-*.jar'
+    }
+    into layout.buildDirectory.dir('ldlib')
+}
+
+dependencies {
+    def ldlib = 'com.lowdragmc.ldlib2:ldlib2-neoforge-1.21.1:2.2.53'
+    ldlibBundle ldlib
+    implementation ldlib
+    jarJar ldlib
+    compileOnly files(layoutLibraries.map { it.destinationDir }).asFileTree.matching { include '**/*.jar' }
+    compileOnly 'org.watermedia:watermedia:3.0.3'
+}
+
+tasks.named('compileJava') { dependsOn layoutLibraries }
+
+def chatEmojiTest = tasks.register('chatEmojiTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = files(sourceSets.main.output, sourceSets.test.output)
+    mainClass = 'dev.mediachat.client.ChatEmojiTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    jvmArgs '-Djava.awt.headless=true'
+}
+tasks.named('check') { dependsOn chatEmojiTest }
+
+neoForge {
+    version = '21.1.268'
+    mods { mediachat { sourceSet sourceSets.main } }
+    runs {
+        client {
+            client()
+            programArguments.addAll '--width', '1280', '--height', '800'
+        }
+    }
+}

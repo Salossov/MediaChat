@@ -1,0 +1,81 @@
+:root{
+  --night:#101416;--well:#191f23;--line:#343e43;--text:#f0f5f4;--dim:#a5b4b1;
+  --accent:#82dfbf;--key:#68cdaa;--ok:#82dfbf;--active:#204339;--surface:#21292d;--ink:#0b3027;
+  font-family:"Instrument Sans","Segoe UI Variable Text","Segoe UI",sans-serif;
+  color-scheme:dark
+}
+h1,h2,h3,.brand,.shell .ts-title{font-family:"Instrument Sans","Segoe UI Variable Display","Segoe UI",sans-serif}
+.brand svg path:first-child{fill:#4caa90}
+.brand svg path:nth-child(2){fill:var(--accent)}
+.brand svg path:last-child{fill:#142925}
+.shell{max-width:1460px;padding-inline:clamp(20px,3vw,40px)}
+.shell .top{min-height:74px;border-color:var(--line)}
+.shell .brand{font-size:23px}
+.shell .top nav{gap:clamp(18px,2.4vw,36px)}
+.shell .top nav button{font-size:15px;font-weight:500;letter-spacing:normal}
+.shell nav button.active{color:var(--accent)}
+.shell main{min-width:0;padding:28px 0 16px}
+.shell:not([data-view=files],[data-view=converter]) main{width:min(100%,1100px);margin-inline:auto}
+.shell .ts-title,.profile-heading h1{font-size:30px;font-weight:620;letter-spacing:-.03em}
+.shell .ts-title{margin-bottom:20px}
+.shell .identity{padding-left:12px}
+.shell footer{padding:18px 0 22px}
+.profile-heading{margin-bottom:24px}
+.profile-tabs{min-width:min(100%,420px)}
+.profile-quick-actions .secondary{padding-inline:7px;gap:6px;box-shadow:none}
+.auth form p button.link{min-height:32px}
+@media(min-width:961px){
+  .studio.has-timeline{
+    grid-template-areas:"scene inspector" "timeline inspector";
+    grid-template-rows:minmax(0,1fr) auto;
+    gap:12px;
+  }
+  .studio.has-timeline .workbench,.studio.has-timeline .inspector{gap:9px;padding:12px}
+  .studio.has-timeline .inspector .chat-sample:not(.emoji) :is(img,canvas){width:50px}
+  .studio.has-timeline .artboard{min-height:240px;padding:12px}
+  .studio.has-timeline .artboard .board{width:min(100%,clamp(240px,calc(100vh - 484px),412px))}
+  .studio.has-timeline .inspector .setrow,.studio.has-timeline .work-hint{font-size:13px}
+  .studio.has-timeline .inspector .animline,.studio.has-timeline .inspector .export-format{padding-top:9px}
+  .studio.has-timeline .inspector .tabs button{min-height:36px}
+  .studio.has-timeline .inspector .options button{min-height:30px}
+  .shell[data-view=converter]:has(.has-timeline) main{padding-top:15px}
+  .shell[data-view=converter]:has(.has-timeline) .ts-title{font-size:24px;margin-bottom:14px}
+}
+.tabs,.options{background:#1b2226;border-radius:10px}
+.tabs button,.options button{color:var(--dim);border-radius:7px}
+.tabs button.active,.options button.active,.transform-tools button[aria-pressed=true]{color:var(--accent);background:var(--active)}
+.primary,.secondary,.subtle,.savefile{border-radius:9px}
+.primary{color:var(--ink);background:var(--accent)}
+.primary:hover:enabled,.savefile:hover{background:#acf1d7;color:var(--ink)}
+.secondary,.input{background:#1b2226;box-shadow:inset 0 0 0 1px var(--line);color:var(--text)}
+.secondary:hover:enabled,.icon:hover,.subtle:hover:enabled,.tabs button:hover,.options button:hover,.pack-list button:hover,.demo:hover{background:#293337}
+.tabs button.active:hover,.options button.active:hover{background:#285146}
+button:focus-visible,canvas:focus-visible,label.upload:focus-within,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.input:focus-within{box-shadow:inset 0 0 0 2px var(--accent)}
+input::placeholder,.range{color:var(--dim)}
+dialog{background:var(--well);border-color:#44514f}
+#toast{background:#ddf6ee;color:var(--ink);border-radius:9px;box-shadow:0 6px 16px #0004}
+.gallery button{background:var(--well)}
+.gallery button.picked,.pack-list button.active{background:var(--active);color:var(--accent)}
+.auth .demo,.switcher,.stage .spin{background:#101416cb}
+.auth .landscape::after{background:linear-gradient(90deg,#0e1416 2%,#0e1416f5 24%,#0e141690 50%,transparent 86%)}
+@media(min-width:960px){
+  .online-shell .top{padding:0;flex-wrap:nowrap}
+  .online-shell .top nav{order:initial;width:auto}
+}
+@media(max-width:959px){
+  .shell .top{flex-wrap:wrap;padding-top:14px;gap:6px 12px}
+  .shell .top nav{order:3;justify-content:space-between;width:100%;min-height:44px}
+  .shell .top nav button{font-size:14px}
+  .shell main{padding-top:20px}
+}
+@media(max-width:680px){
+  .shell{padding-inline:15px}
+  .shell .top nav{gap:8px;min-height:42px}
+  .shell .top nav button{font-size:13px}
+  .shell .brand{font-size:20px}
+  .shell .ts-title,.profile-heading h1{font-size:25px}
+  .profile-heading{margin-bottom:16px}
+  .auth .landscape::after{background:linear-gradient(0deg,#101416 28%,#101416ed 62%,#10141630)}
+}
+@media(max-width:365px){.shell .top nav button{font-size:12px}}

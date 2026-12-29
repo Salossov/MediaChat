@@ -1,0 +1,1 @@
+<template><svg width="19" height="19" aria-hidden="true" viewBox="0 0 19 19"><path fill="#f35325" d="M0 0h9v9H0z"/><path fill="#81bc06" d="M10 0h9v9h-9z"/><path fill="#05a6f0" d="M0 10h9v9H0z"/><path fill="#ffba08" d="M10 10h9v9h-9z"/></svg></template>

@@ -1,0 +1,43 @@
+name: MediaChat
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: mediachat-windows
+    timeout-minutes: 75
+    steps:
+      - uses: https://github.com/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test Windows, NeoForge, site and API
+        shell: pwsh
+        run: ./ops/ci-windows.ps1
+      - name: PostgreSQL 19 and Linux containers on Docker Desktop
+        shell: pwsh
+        run: ./ops/ci-docker.ps1
+      - uses: https://github.com/actions/upload-artifact@v3
+        with:
+          name: mediachat
+          if-no-files-found: error
+          path: |
+            build/MediaChat.exe
+            build/libs/mediachat-0.1.0-preview.jar
+            build/MediaChat-network-preview-win-x64.zip
+            build/MediaChat-docker.zip
+      - name: Sign the tested EXE
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          MEDIA_CHAT_SIGNING_KEY: ${{ secrets.MEDIA_CHAT_SIGNING_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./ops/sign-release.ps1 -Tag $env:RELEASE_TAG
+      - uses: https://github.com/actions/upload-artifact@v3
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: desktop-update
+          path: build/releases/
+          if-no-files-found: error
