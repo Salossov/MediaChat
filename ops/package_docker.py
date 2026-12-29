@@ -1,25 +1,17 @@
-"""Package only deployable sources and the binaries from this CI build."""
+"""Deployment configuration for the prebuilt release images."""
+import os
+import re
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parents[1]
-files = [
-    "compose.yaml", "Dockerfile", ".dockerignore", "ops/init_env.py", "ops/backup.py",
-    "desktop/updater-public.json",
-    "build/MediaChat.exe", "build/libs/mediachat-0.1.0-preview.jar",
-    "backend/bun.lock", "backend/package.json", "backend/schema.sql", "backend/tsconfig.json",
-    "web/index.html", "web/build.mjs", "web/media-worker.ts", "web/style.css",
-    "web/package.json", "web/package-lock.json", "web/tsconfig.json", "web/tsconfig.worker.json",
-]
-for folder, patterns in {
-    "backend": ["*.ts"], "web/src": ["*.vue", "*.ts", "*.css", "OFL.txt"], "web/assets": ["*.png"],
-}.items():
-    for pattern in patterns:
-        for path in sorted((root / folder).glob(pattern)):
-            if not path.name.endswith(".test.ts"):
-                files.append(path.relative_to(root).as_posix())
+files = ["compose.yaml", "ops/init_env.py"]
+image = os.environ.get("MEDIA_CHAT_IMAGE", "mediachat-local").lower()
+if not re.fullmatch(r"(?:[a-z0-9.-]+(?::[0-9]+)?/)?[a-z0-9][a-z0-9._/-]*", image):
+    raise ValueError("Invalid image name")
 target = root / "build/MediaChat-docker.zip"
 with ZipFile(target, "w", ZIP_DEFLATED) as out:
+    out.writestr("image.txt", image + "\n")
     for name in files:
         path = root / name
         if path.resolve() != path or not path.is_file():

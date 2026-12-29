@@ -35,6 +35,8 @@ jobs:
           python-version: '3.13'
       - name: Build and test Windows, NeoForge, site and API
         shell: pwsh
+        env:
+          MEDIA_CHAT_IMAGE: ghcr.io/${{ github.repository }}
         run: ./ops/ci-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
@@ -65,6 +67,22 @@ jobs:
       - name: PostgreSQL 19 and Compose backup and restore
         shell: pwsh
         run: ./ops/ci-docker.ps1
+      - name: Export the two tested images
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = (Get-Content -Raw build/tested-images.json | ConvertFrom-Json).tag
+          docker image save -o build/tested-images.tar "mediachat-local:$tag" "mediachat-local:backup-$tag"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: tested-images
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            build/tested-images.tar
+            build/tested-images.json
 
   sign:
     needs: linux
@@ -89,3 +107,28 @@ jobs:
           name: desktop-update
           path: build/releases/
           if-no-files-found: error
+
+  publish:
+    needs: sign
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    concurrency: mediachat-ghcr
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-images
+          path: build
+      - run: docker image load -i build/tested-images.tar
+      - name: Publish verified release to GHCR
+        shell: pwsh
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./ops/publish-images.ps1 -Repository "ghcr.io/$env:GITHUB_REPOSITORY" -Tag $env:GITHUB_REF_NAME

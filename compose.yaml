@@ -6,22 +6,20 @@ services:
       POSTGRES_DB: mediachat
       POSTGRES_USER: mediachat
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    ports:
-      - "127.0.0.1:${MEDIA_CHAT_POSTGRES_PORT:-5432}:5432"
     volumes:
-      - postgres-data:/var/lib/postgresql
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/postgres
+        target: /var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mediachat -d mediachat"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U mediachat -d mediachat"]
       interval: 5s
       timeout: 3s
       retries: 12
       start_period: 10s
 
   mediachat:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: runtime
+    image: ${MEDIA_CHAT_IMAGE:?Set MEDIA_CHAT_IMAGE in .env}:${MEDIA_CHAT_TAG:-stable}
+    user: "${MEDIA_CHAT_OWNER:-1000:1000}"
     restart: unless-stopped
     depends_on:
       postgres:
@@ -42,27 +40,35 @@ services:
     ports:
       - "127.0.0.1:${MEDIA_CHAT_PUBLISHED_PORT:-3210}:3210"
     volumes:
-      - mediachat-data:/var/lib/mediachat
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/mediachat
+        target: /var/lib/mediachat
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r=await fetch('http://127.0.0.1:3210/api/health',{headers:{Host:new URL(process.env.MEDIA_CHAT_URL).host}});if(!r.ok||!(await r.json()).ok)process.exit(1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
   backup:
     profiles: ["tools"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: backup
+    tmpfs:
+      - /var/lib/postgresql
+    image: ${MEDIA_CHAT_IMAGE:?Set MEDIA_CHAT_IMAGE in .env}:backup-${MEDIA_CHAT_TAG:-stable}
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      MEDIA_CHAT_RESTORE_OWNER: "${MEDIA_CHAT_OWNER:-1000:1000}"
       MEDIA_CHAT_DB_DRIVER: postgres
       MEDIA_CHAT_DATABASE_URL: postgresql://mediachat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mediachat
       MEDIA_CHAT_URL: ${MEDIA_CHAT_URL:-http://127.0.0.1:3210}
       MEDIA_CHAT_TRUSTED_GAME_SERVERS: ${MEDIA_CHAT_TRUSTED_GAME_SERVERS:-}
       MEDIA_CHAT_NEW_WORLD: ${MEDIA_CHAT_NEW_WORLD:-false}
     volumes:
-      - mediachat-data:/data
-      - ./backups:/backups
-
-volumes:
-  postgres-data:
-  mediachat-data:
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/mediachat
+        target: /data
+      - type: bind
+        source: ${MEDIA_CHAT_BACKUPS:-./backups}
+        target: /backups

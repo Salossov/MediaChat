@@ -20,6 +20,7 @@ backend/node_modules/
 backend/.env
 data/
 backups/
+/storage/
 .env
 .env.*
 !.env.example

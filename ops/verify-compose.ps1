@@ -1,12 +1,18 @@
-param([string]$ReleasePath)
+param([string]$ReleasePath, [string]$Image='mediachat-local', [string]$Tag='stable', [switch]$Pull)
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path $PSScriptRoot
 $project = 'mediachatcheck' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $restoreProject = $project + 'restore'
 $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
 $env:MEDIA_CHAT_SERVER_KEY = [guid]::NewGuid().ToString('N')
 $env:MEDIA_CHAT_PUBLISHED_PORT = '0'
-$env:MEDIA_CHAT_POSTGRES_PORT = '0'
+$env:MEDIA_CHAT_IMAGE = $Image
+$env:MEDIA_CHAT_TAG = $Tag
+$env:MEDIA_CHAT_OWNER = '1000:1000'
+$testRoot = Join-Path $root "build/$project"
+$env:MEDIA_CHAT_BACKUPS = "./build/$project/backups"
+$env:COMPOSE_FILE = Join-Path $root 'compose.yaml'
 $env:MEDIA_CHAT_URL = 'http://127.0.0.1:3210'
 $env:MEDIA_CHAT_NEW_WORLD = 'false'
 $env:MEDIA_CHAT_TRUSTED_GAME_SERVERS = '127.0.0.1:25565'
@@ -15,10 +21,25 @@ $env:MICROSOFT_CLIENT_ID = ''
 $env:MICROSOFT_CLIENT_SECRET = ''
 $archive = "/backups/$project.tar.gz"
 function Invoke-CheckCompose([string]$name, [string[]]$arguments) {
+    $env:MEDIA_CHAT_STORAGE = "./build/$project/$name"
     & docker compose --env-file $emptyEnv --project-name $name --profile tools @arguments
     if ($LASTEXITCODE) { throw "Compose failed for $name" }
 }
 function Test-NetworkService([string]$name, [bool]$register) {
+    $app = Invoke-CheckCompose $name @('ps','-q','mediachat')
+    $pg = Invoke-CheckCompose $name @('ps','-q','postgres')
+    if (!$app -or !$pg -or $pg -eq $app) {throw 'Expected separate application and PostgreSQL containers'}
+    foreach ($container in $app,$pg) {
+        $mounts = docker inspect --format '{{json .Mounts}}' $container | ConvertFrom-Json
+        $target = if ($container -eq $app) {'/var/lib/mediachat'} else {'/var/lib/postgresql'}
+        if (@($mounts | Where-Object Type -eq 'volume').Count -or
+            !($mounts | Where-Object { $_.Type -eq 'bind' -and $_.Destination -eq $target })) {
+            throw "Expected bind mount at $target and no Docker volumes"
+        }
+    }
+    if ((docker inspect --format '{{.Image}}' $app) -ne (docker image inspect --format '{{.Id}}' "${Image}:$Tag")) {
+        throw 'Unexpected runtime image'
+    }
     $addr = Invoke-CheckCompose $name @('port','mediachat','3210')
     $url = "http://$addr"
     $headers = @{ Host = '127.0.0.1:3210' }
@@ -68,25 +89,46 @@ function Test-NetworkService([string]$name, [bool]$register) {
 Push-Location $root
 try {
     $body = @{name='Fixture'; email='fixture@example.test'; password=[guid]::NewGuid().ToString('N')} | ConvertTo-Json
-    $emptyEnv = Join-Path $root "build/$project.env"
+    New-Item -ItemType Directory -Path $testRoot | Out-Null
+    foreach ($folder in 'backups',"$project/mediachat","$project/postgres","$restoreProject/mediachat","$restoreProject/postgres") {
+        New-Item -ItemType Directory -Path (Join-Path $testRoot $folder) | Out-Null
+    }
+    if ($IsLinux) {
+        $uid = id -u
+        $gid = id -g
+        if ($uid -ne '0' -and $gid -ne '0') { $env:MEDIA_CHAT_OWNER = "${uid}:$gid" }
+        else { chown 1000:1000 "$testRoot/$project/mediachat" "$testRoot/$restoreProject/mediachat" }
+    }
+    $emptyEnv = Join-Path $testRoot 'check.env'
     New-Item -Path $emptyEnv -ItemType File | Out-Null
-    Invoke-CheckCompose $project @('up','--build','--wait','--wait-timeout','90','mediachat')
+    if ($Pull) { Invoke-CheckCompose $project @('pull') }
+    Invoke-CheckCompose $project @('up','--no-build','--wait','--wait-timeout','90','mediachat')
     if ($ReleasePath) {
         Invoke-CheckCompose $project @('cp',"$ReleasePath/.",'mediachat:/tmp/mediachat-release')
         Invoke-CheckCompose $project @('exec','-T','mediachat','bun','run','install-update.ts','/tmp/mediachat-release')
     }
     Test-NetworkService $project $true
+    Invoke-CheckCompose $project @('down')
+    Invoke-CheckCompose $project @('up','--no-build','--wait','--wait-timeout','90','mediachat')
+    Test-NetworkService $project $false
+    Write-Output 'Bind mount persistence after recreation passed'
     Invoke-CheckCompose $project @('stop','mediachat')
-    Invoke-CheckCompose $project @('run','--build','--rm','backup','backup','--driver','postgres','--data-dir','/data','--output',$archive)
+    Invoke-CheckCompose $project @('run','--rm','backup','backup','--driver','postgres','--data-dir','/data','--output',$archive)
     Invoke-CheckCompose $restoreProject @('up','--wait','--wait-timeout','90','postgres')
-    Invoke-CheckCompose $restoreProject @('run','--build','--rm','backup','restore','--driver','postgres','--data-dir','/data','--archive',$archive)
-    Invoke-CheckCompose $restoreProject @('up','--build','--wait','--wait-timeout','90','mediachat')
+    Invoke-CheckCompose $restoreProject @('run','--rm','backup','restore','--driver','postgres','--data-dir','/data','--archive',$archive)
+    Invoke-CheckCompose $restoreProject @('up','--no-build','--wait','--wait-timeout','90','mediachat')
     Test-NetworkService $restoreProject $false
 } finally {
     foreach ($name in $project,$restoreProject) {
-        & docker compose --env-file $emptyEnv --project-name $name --profile tools down --volumes --rmi local
+        Invoke-CheckCompose $name @('down')
     }
-    Remove-Item -LiteralPath $emptyEnv -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $root "backups/$project.tar.gz") -ErrorAction SilentlyContinue
+    $absolute = (Resolve-Path -LiteralPath $testRoot).Path
+    if ($absolute -ne (Join-Path $root "build/$project") -or $project -notmatch '^mediachatcheck[a-f0-9]{12}$') {
+        throw 'Unexpected test directory'
+    }
+    if ($IsLinux -and (id -u) -ne '0') {
+        docker run --rm --tmpfs /var/lib/postgresql --mount "type=bind,source=$absolute,target=/check" --entrypoint chown postgres:19-alpine -R "$($uid):$gid" /check
+    }
+    Remove-Item -LiteralPath $absolute -Recurse -Force
     Pop-Location
 }

@@ -24,7 +24,6 @@ COPY build/MediaChat.exe /app/build/MediaChat.exe
 COPY build/libs/mediachat-0.1.0-preview.jar /app/build/libs/mediachat-0.1.0-preview.jar
 RUN mkdir -p /var/lib/mediachat && chown -R bun:bun /var/lib/mediachat
 EXPOSE 3210
-VOLUME ["/var/lib/mediachat"]
 USER bun
 CMD ["bun", "run", "index.ts"]
 

@@ -6,7 +6,7 @@ Set-Location (Split-Path $PSScriptRoot)
 if ((docker info --format '{{.OSType}}') -ne 'linux') { throw 'Switch Docker to Linux containers.' }
 $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
 $name = 'mediachat-ci-' + [guid]::NewGuid().ToString('N')
-$id = docker run --rm -d --name $name -p 127.0.0.1::5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=mc_test postgres:19-alpine
+$id = docker run --rm -d --tmpfs /var/lib/postgresql --name $name -p 127.0.0.1::5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=mc_test postgres:19-alpine
 try {
     $ready = $false
     for ($i=0; $i -lt 50; $i++) {
@@ -28,4 +28,12 @@ try {
     $env:MEDIA_CHAT_TEST_DATABASE_URL = $null
     docker stop $id | Out-Null
 }
-& ./ops/verify-compose.ps1 -ReleasePath $ReleasePath
+$revision = git rev-parse HEAD
+$tag = 'ci-' + [guid]::NewGuid().ToString('N')
+$image = 'mediachat-local'
+& ./ops/build-images.ps1 -Image $image -Tag $tag
+$runtime = docker image inspect --format '{{.Id}}' "${image}:$tag"
+$backup = docker image inspect --format '{{.Id}}' "${image}:backup-$tag"
+& ./ops/verify-compose.ps1 -ReleasePath $ReleasePath -Image $image -Tag $tag
+@{revision=$revision; tag=$tag; runtime=$runtime; backup=$backup} |
+    ConvertTo-Json | Set-Content -Encoding utf8NoBOM build/tested-images.json

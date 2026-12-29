@@ -1,4 +1,14 @@
 .git
+docs/
+chat-designs.html
+**/*.md
+**/*.markdown
+**/*.mdx
+**/*.doc
+**/*.docx
+**/*.pdf
+**/*.odt
+**/*.rtf
 .tmp/
 .taste-skill/
 .worktree/
@@ -15,6 +25,7 @@
 **/__pycache__/
 .gradle/
 backups/
+storage/
 .gitignore
 .env
 .env.*
