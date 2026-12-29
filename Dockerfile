@@ -5,17 +5,37 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
+FROM alpine:3.24 AS avif-build
+RUN apk add --no-cache build-base dav1d-dev nasm pkgconf xz
+WORKDIR /src
+RUN wget -q https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz && \
+    echo "d022bc5c703219fa686f9b9a1cba8679dedf4a17fb6cbe585405a036375531fbf98b94ed6695c7876979b06c4f50c86ac45e5df98eadc6d2d4303483e3c1f3bb  ffmpeg-8.1.4.tar.xz" | sha512sum -c - && \
+    tar -xf ffmpeg-8.1.4.tar.xz --strip-components=1
+RUN ./configure --prefix=/opt/avif --disable-everything --disable-autodetect --disable-network \
+    --disable-doc --disable-debug --disable-ffplay --disable-static --enable-shared --enable-small \
+    --enable-libdav1d --enable-decoder=libdav1d --enable-parser=av1 --enable-demuxer=mov \
+    --enable-protocol=pipe --enable-encoder=rawvideo --enable-muxer=rawvideo \
+    --enable-filter=scale,format,null,buffer,buffersink && \
+    make -j4 && make install-progs install-libs && cp COPYING.LGPLv2.1 /opt/avif/
+
+FROM oven/bun:1-alpine AS deps
+WORKDIR /app/backend
+COPY backend/package.json backend/bun.lock ./
+RUN bun install --production --frozen-lockfile && \
+    rm -rf node_modules/typescript node_modules/bun-types node_modules/@types node_modules/undici-types \
+        node_modules/@img/sharp-linux-* node_modules/@img/sharp-libvips-linux-*
+
 FROM oven/bun:1-alpine AS runtime
-RUN apk add --no-cache ffmpeg
+RUN apk add --no-cache libdav1d
+COPY --from=avif-build /opt/avif/ /usr/local/
 ENV NODE_ENV=production \
     MEDIA_CHAT_DB_DRIVER=postgres \
     MEDIA_CHAT_DATA=/var/lib/mediachat \
     MEDIA_CHAT_PORT=3210 \
     MEDIA_CHAT_BIND=0.0.0.0
 WORKDIR /app/backend
-COPY backend/package.json backend/bun.lock ./
-RUN bun install --production --frozen-lockfile
-COPY backend/ ./
+COPY --from=deps /app/backend/node_modules/ ./node_modules/
+COPY backend/*.ts backend/schema.sql backend/package.json ./
 COPY desktop/updater-public.json /app/desktop/updater-public.json
 COPY desktop/version.txt /app/desktop/version.txt
 COPY --from=web-build /src/web/index.html /app/web/index.html

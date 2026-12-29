@@ -47,3 +47,4 @@ web/generated/
 backend/.test-fixture/
 backend/.write-probe/
 backend/__pycache__/
+backend/*.test.ts

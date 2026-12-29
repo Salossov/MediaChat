@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 SAFE_CONFIG_KEYS = (
@@ -184,6 +184,9 @@ def restore(archive_path: Path, data_dir: Path, driver: str, database_url: str |
 
 
 def main() -> int:
+    if password_path := os.getenv("MEDIA_CHAT_DB_PASSWORD_FILE"):
+        password = quote(Path(password_path).read_text(encoding="utf-8"), safe="")
+        os.environ["MEDIA_CHAT_DATABASE_URL"] = f"postgresql://mediachat:{password}@postgres:5432/mediachat"
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     make = commands.add_parser("backup")

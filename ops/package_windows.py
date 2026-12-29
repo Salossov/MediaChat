@@ -30,7 +30,7 @@ def files():
     ):
         yield ROOT / name
     for path in sorted((ROOT / "backend").glob("*.ts")):
-        if not path.name.endswith(".test.ts"):
+        if not path.name.endswith(".test.ts") and path.name != "container-init.ts":
             yield path
     for package in RUNTIME:
         folder = ROOT / "backend/node_modules" / package

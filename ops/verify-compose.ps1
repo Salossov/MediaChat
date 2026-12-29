@@ -4,8 +4,8 @@ $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path $PSScriptRoot
 $project = 'mediachatcheck' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $restoreProject = $project + 'restore'
-$env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
-$env:MEDIA_CHAT_SERVER_KEY = [guid]::NewGuid().ToString('N')
+$env:POSTGRES_PASSWORD = $null
+$env:MEDIA_CHAT_SERVER_KEY = $null
 $env:MEDIA_CHAT_PUBLISHED_PORT = '0'
 $env:MEDIA_CHAT_IMAGE = $Image
 $env:MEDIA_CHAT_TAG = $Tag
@@ -17,6 +17,7 @@ $env:MEDIA_CHAT_URL = 'http://127.0.0.1:3210'
 $env:MEDIA_CHAT_NEW_WORLD = 'false'
 $env:MEDIA_CHAT_TRUSTED_GAME_SERVERS = '127.0.0.1:25565'
 $env:MEDIA_CHAT_UPDATER_PUBLIC_KEY = ''
+$env:MEDIA_CHAT_UPDATER_SOURCE = 'local'
 $env:MICROSOFT_CLIENT_ID = ''
 $env:MICROSOFT_CLIENT_SECRET = ''
 $archive = "/backups/$project.tar.gz"
@@ -90,19 +91,21 @@ Push-Location $root
 try {
     $body = @{name='Fixture'; email='fixture@example.test'; password=[guid]::NewGuid().ToString('N')} | ConvertTo-Json
     New-Item -ItemType Directory -Path $testRoot | Out-Null
-    foreach ($folder in 'backups',"$project/mediachat","$project/postgres","$restoreProject/mediachat","$restoreProject/postgres") {
-        New-Item -ItemType Directory -Path (Join-Path $testRoot $folder) | Out-Null
-    }
     if ($IsLinux) {
         $uid = id -u
         $gid = id -g
         if ($uid -ne '0' -and $gid -ne '0') { $env:MEDIA_CHAT_OWNER = "${uid}:$gid" }
-        else { chown 1000:1000 "$testRoot/$project/mediachat" "$testRoot/$restoreProject/mediachat" }
     }
     $emptyEnv = Join-Path $testRoot 'check.env'
     New-Item -Path $emptyEnv -ItemType File | Out-Null
     if ($Pull) { Invoke-CheckCompose $project @('pull') }
     Invoke-CheckCompose $project @('up','--no-build','--wait','--wait-timeout','90','mediachat')
+    $secrets = "$testRoot/$project/secrets"
+    $password = Get-Content -Raw "$secrets/db/password"
+    $key = Get-Content -Raw "$secrets/server-key"
+    if ($password -cnotmatch '^[0-9a-f]{64}$' -or $key -cnotmatch '^[0-9a-f]{64}$' -or $password -ceq $key) {
+        throw 'Missing or invalid generated secrets'
+    }
     if ($ReleasePath) {
         Invoke-CheckCompose $project @('cp',"$ReleasePath/.",'mediachat:/tmp/mediachat-release')
         Invoke-CheckCompose $project @('exec','-T','mediachat','bun','run','install-update.ts','/tmp/mediachat-release')
@@ -110,11 +113,22 @@ try {
     Test-NetworkService $project $true
     Invoke-CheckCompose $project @('down')
     Invoke-CheckCompose $project @('up','--no-build','--wait','--wait-timeout','90','mediachat')
+    if ((Get-Content -Raw "$secrets/db/password") -cne $password -or (Get-Content -Raw "$secrets/server-key") -cne $key) {
+        throw 'Recreating containers changed generated credentials'
+    }
     Test-NetworkService $project $false
     Write-Output 'Bind mount persistence after recreation passed'
     Invoke-CheckCompose $project @('stop','mediachat')
     Invoke-CheckCompose $project @('run','--rm','backup','backup','--driver','postgres','--data-dir','/data','--output',$archive)
+    $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
+    $env:MEDIA_CHAT_SERVER_KEY = $key
     Invoke-CheckCompose $restoreProject @('up','--wait','--wait-timeout','90','postgres')
+    $restored = "$testRoot/$restoreProject/secrets"
+    if ((Get-Content -Raw "$restored/db/password") -cne $env:POSTGRES_PASSWORD -or (Get-Content -Raw "$restored/server-key") -cne $key) {
+        throw 'Existing .env credentials were not retained'
+    }
+    $env:POSTGRES_PASSWORD = $null
+    $env:MEDIA_CHAT_SERVER_KEY = $null
     Invoke-CheckCompose $restoreProject @('run','--rm','backup','restore','--driver','postgres','--data-dir','/data','--archive',$archive)
     Invoke-CheckCompose $restoreProject @('up','--no-build','--wait','--wait-timeout','90','mediachat')
     Test-NetworkService $restoreProject $false

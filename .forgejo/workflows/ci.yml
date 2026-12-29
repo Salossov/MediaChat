@@ -32,7 +32,7 @@ jobs:
             build/MediaChat.exe
             build/libs/mediachat.jar
             build/MediaChat-network-preview-win-x64.zip
-            build/MediaChat-docker.zip
+            build/compose.yaml
       - name: Sign the tested EXE
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh

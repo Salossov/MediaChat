@@ -1,12 +1,49 @@
+x-runtime: &runtime ${MEDIA_CHAT_IMAGE:-ghcr.io/salossov/mediachat}:${MEDIA_CHAT_TAG:-stable}
+x-app-data: &app-data
+  type: bind
+  source: ${MEDIA_CHAT_STORAGE:-./storage}/mediachat
+  target: /var/lib/mediachat
+x-secrets: &secrets
+  type: bind
+  source: ${MEDIA_CHAT_STORAGE:-./storage}/secrets
+  target: /run/mediachat
+x-db-secret: &db-secret
+  type: bind
+  source: ${MEDIA_CHAT_STORAGE:-./storage}/secrets/db
+  target: /run/mediachat/db
+  read_only: true
+
 services:
+  init:
+    image: *runtime
+    user: "0:0"
+    network_mode: none
+    restart: "no"
+    command: ["bun", "run", "container-init.ts"]
+    environment:
+      MEDIA_CHAT_OWNER: ${MEDIA_CHAT_OWNER:-1000:1000}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      MEDIA_CHAT_SERVER_KEY: ${MEDIA_CHAT_SERVER_KEY:-}
+    volumes:
+      - *secrets
+      - *app-data
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/postgres
+        target: /existing-db
+        read_only: true
+
   postgres:
     image: postgres:19-alpine
     restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
     environment:
       POSTGRES_DB: mediachat
       POSTGRES_USER: mediachat
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/mediachat/db/password
     volumes:
+      - *db-secret
       - type: bind
         source: ${MEDIA_CHAT_STORAGE:-./storage}/postgres
         target: /var/lib/postgresql
@@ -18,7 +55,7 @@ services:
       start_period: 10s
 
   mediachat:
-    image: ${MEDIA_CHAT_IMAGE:?Set MEDIA_CHAT_IMAGE in .env}:${MEDIA_CHAT_TAG:-stable}
+    image: *runtime
     user: "${MEDIA_CHAT_OWNER:-1000:1000}"
     restart: unless-stopped
     depends_on:
@@ -26,14 +63,14 @@ services:
         condition: service_healthy
     environment:
       MEDIA_CHAT_DB_DRIVER: postgres
-      MEDIA_CHAT_DATABASE_URL: postgresql://mediachat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mediachat
+      MEDIA_CHAT_DB_PASSWORD_FILE: /run/mediachat/db/password
       MEDIA_CHAT_DATA: /var/lib/mediachat
       MEDIA_CHAT_PORT: 3210
       MEDIA_CHAT_BIND: 0.0.0.0
       MEDIA_CHAT_URL: ${MEDIA_CHAT_URL:-http://127.0.0.1:3210}
-      MEDIA_CHAT_SERVER_KEY: ${MEDIA_CHAT_SERVER_KEY:?Set MEDIA_CHAT_SERVER_KEY in .env}
+      MEDIA_CHAT_SERVER_KEY_FILE: /run/mediachat/server-key
       MEDIA_CHAT_NEW_WORLD: ${MEDIA_CHAT_NEW_WORLD:-false}
-      MEDIA_CHAT_TRUSTED_GAME_SERVERS: ${MEDIA_CHAT_TRUSTED_GAME_SERVERS:-}
+      MEDIA_CHAT_TRUSTED_GAME_SERVERS: ${MEDIA_CHAT_TRUSTED_GAME_SERVERS:-127.0.0.1:25565}
       MEDIA_CHAT_UPDATER_PUBLIC_KEY: ${MEDIA_CHAT_UPDATER_PUBLIC_KEY:-}
       MEDIA_CHAT_UPDATER_SOURCE: ${MEDIA_CHAT_UPDATER_SOURCE:-github}
       MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
@@ -41,9 +78,9 @@ services:
     ports:
       - "127.0.0.1:${MEDIA_CHAT_PUBLISHED_PORT:-3210}:3210"
     volumes:
-      - type: bind
-        source: ${MEDIA_CHAT_STORAGE:-./storage}/mediachat
-        target: /var/lib/mediachat
+      - *app-data
+      - <<: *secrets
+        read_only: true
     healthcheck:
       test: ["CMD", "bun", "-e", "const r=await fetch('http://127.0.0.1:3210/api/health',{headers:{Host:new URL(process.env.MEDIA_CHAT_URL).host}});if(!r.ok||!(await r.json()).ok)process.exit(1)"]
       interval: 10s
@@ -55,18 +92,19 @@ services:
     profiles: ["tools"]
     tmpfs:
       - /var/lib/postgresql
-    image: ${MEDIA_CHAT_IMAGE:?Set MEDIA_CHAT_IMAGE in .env}:backup-${MEDIA_CHAT_TAG:-stable}
+    image: ${MEDIA_CHAT_IMAGE:-ghcr.io/salossov/mediachat}:backup-${MEDIA_CHAT_TAG:-stable}
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       MEDIA_CHAT_RESTORE_OWNER: "${MEDIA_CHAT_OWNER:-1000:1000}"
       MEDIA_CHAT_DB_DRIVER: postgres
-      MEDIA_CHAT_DATABASE_URL: postgresql://mediachat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mediachat
+      MEDIA_CHAT_DB_PASSWORD_FILE: /run/mediachat/db/password
       MEDIA_CHAT_URL: ${MEDIA_CHAT_URL:-http://127.0.0.1:3210}
-      MEDIA_CHAT_TRUSTED_GAME_SERVERS: ${MEDIA_CHAT_TRUSTED_GAME_SERVERS:-}
+      MEDIA_CHAT_TRUSTED_GAME_SERVERS: ${MEDIA_CHAT_TRUSTED_GAME_SERVERS:-127.0.0.1:25565}
       MEDIA_CHAT_NEW_WORLD: ${MEDIA_CHAT_NEW_WORLD:-false}
     volumes:
+      - *db-secret
       - type: bind
         source: ${MEDIA_CHAT_STORAGE:-./storage}/mediachat
         target: /data
