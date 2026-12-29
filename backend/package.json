@@ -1,5 +1,6 @@
 {
  "name": "mediachat-service",
+ "license": "MIT",
  "private": true,
  "type": "module",
  "scripts": {

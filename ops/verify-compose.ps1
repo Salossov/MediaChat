@@ -56,6 +56,8 @@ function Test-NetworkService([string]$name, [bool]$register) {
     }
     $html = Invoke-WebRequest $url -Headers $headers
     if ($html.Content -notmatch 'MediaChat') {throw 'Missing site'}
+    $broker = Invoke-RestMethod "$url/api/broker/config" -Headers $headers
+    if ($broker.api -cne $env:MEDIA_CHAT_URL) {throw 'Broker origin differs from the public site'}
     if ($ReleasePath) {
         $manifest = Invoke-RestMethod "$url/api/updater/manifest" -Headers $headers
         $expected = Get-Content -Raw (Join-Path $ReleasePath 'manifest.json') | ConvertFrom-Json
@@ -132,6 +134,21 @@ try {
     Invoke-CheckCompose $restoreProject @('run','--rm','backup','restore','--driver','postgres','--data-dir','/data','--archive',$archive)
     Invoke-CheckCompose $restoreProject @('up','--no-build','--wait','--wait-timeout','90','mediachat')
     Test-NetworkService $restoreProject $false
+    $env:MEDIA_CHAT_URL = 'https://media.example.test'
+    Invoke-CheckCompose $restoreProject @('up','--no-build','--wait','--wait-timeout','90','mediachat')
+    $url = 'http://' + (Invoke-CheckCompose $restoreProject @('port','mediachat','3210'))
+    $public = @{Host=([uri]$env:MEDIA_CHAT_URL).Host; Origin=$env:MEDIA_CHAT_URL; 'X-Forwarded-Proto'='https'}
+    $site = Invoke-WebRequest "$url/" -Headers $public
+    $broker = Invoke-RestMethod "$url/api/broker/config" -Headers $public
+    if ($site.Content -notmatch 'MediaChat' -or $broker.api -cne $env:MEDIA_CHAT_URL) {throw 'Public site and API must share the same origin'}
+    foreach ($kind in 'desktop','game') {
+        $device = Invoke-RestMethod "$url/api/device/start" -Headers $public -Method Post -ContentType 'application/json' -Body (@{kind=$kind} | ConvertTo-Json)
+        if (!$device.code -or $device.verificationUrl -cne "$env:MEDIA_CHAT_URL/?device=$($device.code)") {throw "Unexpected $kind verification URL"}
+    }
+    $public.Origin = 'https://other.example.test'
+    $denied = Invoke-WebRequest "$url/api/device/start" -Headers $public -Method Post -ContentType 'application/json' -Body '{"kind":"desktop"}' -SkipHttpErrorCheck
+    if ($denied.StatusCode -ne 403) {throw 'Cross-origin POST accepted'}
+    Write-Output 'Shared HTTPS origin for site, broker, desktop and game passed'
 } finally {
     foreach ($name in $project,$restoreProject) {
         Invoke-CheckCompose $name @('down')

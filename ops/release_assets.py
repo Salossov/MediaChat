@@ -26,7 +26,7 @@ with ZipFile(jar) as archive:
 out = build / "github-release"
 out.mkdir()
 checksums = []
-for path in [exe, jar, manifest, build / "compose.yaml", build / "MediaChat-network-preview-win-x64.zip"]:
+for path in [exe, jar, manifest, root / "LICENSE", build / "compose.yaml", build / "MediaChat-network-preview-win-x64.zip"]:
     shutil.copyfile(path, out / path.name)
     with path.open("rb") as f:
         checksums.append(hashlib.file_digest(f, "sha256").hexdigest() + "  " + path.name)

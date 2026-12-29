@@ -22,7 +22,7 @@ sharp strtok3 token-types uint8array-extras
 
 def files():
     for name in (
-        "Start-MediaChat.cmd", "Start-MediaChat.ps1", "build/MediaChat.exe",
+        "LICENSE", "Start-MediaChat.cmd", "Start-MediaChat.ps1", "build/MediaChat.exe",
         "build/libs/mediachat.jar", "web/index.html", "web/src/OFL.txt",
         "web/generated/site/app.js", "web/generated/site/app.css", "web/generated/codecs.js",
         "backend/schema.sql", "backend/package.json", "backend/tsconfig.json",

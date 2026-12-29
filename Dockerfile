@@ -36,6 +36,7 @@ ENV NODE_ENV=production \
 WORKDIR /app/backend
 COPY --from=deps /app/backend/node_modules/ ./node_modules/
 COPY backend/*.ts backend/schema.sql backend/package.json ./
+COPY LICENSE /app/LICENSE
 COPY desktop/updater-public.json /app/desktop/updater-public.json
 COPY desktop/version.txt /app/desktop/version.txt
 COPY --from=web-build /src/web/index.html /app/web/index.html
@@ -52,5 +53,6 @@ FROM postgres:19-alpine AS backup
 RUN apk add --no-cache python3
 ENV MEDIA_CHAT_RESTORE_OWNER=1000:1000
 WORKDIR /opt/mediachat
+COPY LICENSE ./
 COPY ops/backup.py ./backup.py
 ENTRYPOINT ["python3", "backup.py"]

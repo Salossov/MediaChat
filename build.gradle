@@ -5,7 +5,10 @@ plugins {
 
 group = 'dev.mediachat'
 version = file('desktop/version.txt').text.trim()
-tasks.named('jar') { archiveFileName = 'mediachat.jar' }
+tasks.named('jar') {
+    archiveFileName = 'mediachat.jar'
+    from('LICENSE') { into 'META-INF' }
+}
 tasks.named('processResources') {
     inputs.property 'releaseVersion', project.version
     filesMatching('META-INF/neoforge.mods.toml') { expand releaseVersion: project.version }

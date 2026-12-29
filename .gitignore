@@ -2,6 +2,7 @@
 /docs/
 /chat-designs.html
 *.[mM][dD]
+!/README.md
 *.markdown
 *.mdx
 *.doc
