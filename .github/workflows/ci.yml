@@ -44,7 +44,7 @@ jobs:
           if-no-files-found: error
           path: |
             build/MediaChat.exe
-            build/libs/mediachat-0.1.0-preview.jar
+            build/libs/mediachat.jar
             build/MediaChat-network-preview-win-x64.zip
             build/MediaChat-docker.zip
 
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
       packages: write
     concurrency: mediachat-ghcr
     steps:
@@ -126,9 +126,33 @@ jobs:
           name: tested-images
           path: build
       - run: docker image load -i build/tested-images.tar
+      - uses: actions/download-artifact@v4
+        with:
+          name: mediachat
+          path: build
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-update
+          path: build/signed
+      - name: Prepare verified release files
+        run: python3 ops/release_assets.py "$GITHUB_REF_NAME"
       - name: Publish verified release to GHCR
         shell: pwsh
         env:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./ops/publish-images.ps1 -Repository "ghcr.io/$env:GITHUB_REPOSITORY" -Tag $env:GITHUB_REF_NAME
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --json isDraft > build/release-state.json; then
+            jq -e '.isDraft == true' build/release-state.json
+          else
+            gh release create "$tag" --verify-tag --draft --title "MediaChat $tag" \
+              --notes "Windows, NeoForge 1.21.1, Docker Compose. GHCR: ghcr.io/${GITHUB_REPOSITORY,,}:$tag and :backup-$tag."
+          fi
+          gh release upload "$tag" build/github-release/* --clobber
+          gh release edit "$tag" --draft=false --latest

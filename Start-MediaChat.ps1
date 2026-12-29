@@ -56,7 +56,7 @@ $webIndexHtml = Join-Path -Path $rootDir -ChildPath 'web\index.html'
 $webAppCss = Join-Path -Path $rootDir -ChildPath 'web\generated\site\app.css'
 $webCodecsJs = Join-Path -Path $rootDir -ChildPath 'web\generated\codecs.js'
 $desktopExe = Join-Path -Path $rootDir -ChildPath 'build\MediaChat.exe'
-$modJar = Join-Path -Path $rootDir -ChildPath 'build\libs\mediachat-0.1.0-preview.jar'
+$modJar = Join-Path -Path $rootDir -ChildPath 'build\libs\mediachat.jar'
 
 Write-Host 'MediaChat - локальный запуск сайта и бэкенда' -ForegroundColor Cyan
 Write-Host ("Корень проекта: {0}" -f $rootDir)
@@ -192,9 +192,9 @@ if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
 }
 
 if (Test-Path -LiteralPath $modJar -PathType Leaf) {
-    Write-StatusLine -Tag 'OK' -Text 'build/libs/mediachat-0.1.0-preview.jar: найден' -Color Green
+    Write-StatusLine -Tag 'OK' -Text 'build/libs/mediachat.jar: найден' -Color Green
 } else {
-    Write-StatusLine -Tag 'ОПЦ' -Text 'build/libs/mediachat-0.1.0-preview.jar: не найден (в сборке модов не будет встроенного MediaChat.jar).' -Color Yellow
+    Write-StatusLine -Tag 'ОПЦ' -Text 'build/libs/mediachat.jar: не найден (в сборке модов не будет встроенного MediaChat.jar).' -Color Yellow
     Write-Host '       Сборка мода из корня проекта (нужен JDK 21):' -ForegroundColor Yellow
     Write-Host '         .\gradlew.bat build' -ForegroundColor Yellow
 }
@@ -219,7 +219,7 @@ Write-Host 'Важно:' -ForegroundColor White
 Write-Host ("  - Локальный адрес http://127.0.0.1:{0} доступен только на этом ПК (сервер слушает 127.0.0.1)." -f $port)
 Write-Host '  - Первый зарегистрированный аккаунт автоматически получает роль "Владелец".'
 Write-Host ("  - Дополнительные JAR модов копируйте прямо в {0} (без подпапок)." -f $modsDir)
-Write-Host '    Файл MediaChat.jar в этом каталоге заменит встроенный build/libs/mediachat-0.1.0-preview.jar.'
+Write-Host '    Файл MediaChat.jar в этом каталоге заменит встроенный build/libs/mediachat.jar.'
 Write-Host '  - Скрипт не генерирует и не выводит секреты (MEDIA_CHAT_SERVER_KEY, MICROSOFT_CLIENT_SECRET),'
 Write-Host '    не запускает браузер или Minecraft и ничего не устанавливает глобально.'
 Write-Host ''

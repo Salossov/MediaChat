@@ -10,7 +10,7 @@ config="mediachat.mixins.json"
 
 [[mods]]
 modId="mediachat"
-version="0.1.0-preview"
+version="${releaseVersion}"
 displayName="MediaChat"
 description="MediaChat network client and server. Open chat with your chat key on a trusted network."
 

@@ -17,11 +17,12 @@ COPY backend/package.json backend/bun.lock ./
 RUN bun install --production --frozen-lockfile
 COPY backend/ ./
 COPY desktop/updater-public.json /app/desktop/updater-public.json
+COPY desktop/version.txt /app/desktop/version.txt
 COPY --from=web-build /src/web/index.html /app/web/index.html
 COPY --from=web-build /src/web/generated/ /app/web/generated/
 COPY --from=web-build /src/web/src/OFL.txt /app/web/src/OFL.txt
 COPY build/MediaChat.exe /app/build/MediaChat.exe
-COPY build/libs/mediachat-0.1.0-preview.jar /app/build/libs/mediachat-0.1.0-preview.jar
+COPY build/libs/mediachat.jar /app/build/libs/mediachat.jar
 RUN mkdir -p /var/lib/mediachat && chown -R bun:bun /var/lib/mediachat
 EXPOSE 3210
 USER bun

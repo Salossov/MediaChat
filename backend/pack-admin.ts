@@ -595,7 +595,7 @@ function findServerMediaChatJar(s:Store){
       if(entry.isFile()&&entry.name.toLowerCase()==='mediachat.jar')return join(s.config.mods,entry.name)
     }
   }
-  const bundled=join(import.meta.dir,'..','build','libs','mediachat-0.1.0-preview.jar')
+  const bundled=join(import.meta.dir,'..','build','libs','mediachat.jar')
   return existsSync(bundled)?bundled:null
 }
 function published(s:Store,userId?:string){

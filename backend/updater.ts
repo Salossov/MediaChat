@@ -1,7 +1,7 @@
-import {createHash,createPublicKey,verify,type KeyObject} from 'node:crypto'
-import {createReadStream,lstatSync,readFileSync,realpathSync,statSync} from 'node:fs'
+import {createHash,createPublicKey,randomUUID,verify,type KeyObject} from 'node:crypto'
+import {createReadStream,existsSync,lstatSync,mkdirSync,readFileSync,realpathSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
 import {join,resolve,sep} from 'node:path'
-import {check,Store,type Routes} from './core'
+import {check,releaseVersion,Store,type Routes} from './core'
 import {stream} from './files'
 
 export const updaterFormat='mediachat-desktop-update-v1'
@@ -153,11 +153,90 @@ export function readRegularFile(path:string,maxBytes:number){
   return readFileSync(path)
 }
 
-export function updater(s:Store,route:Routes){
+function compareVersion(a:string,b:string){
+  const left=a.split('.').map(Number),right=b.split('.').map(Number)
+  for(let i=0;i<4;i++){
+    const diff=(left[i]||0)-(right[i]||0)
+    if(diff)return diff
+  }
+  return 0
+}
+
+function install(file:string,content:Buffer){
+  const tmp=file+'.'+randomUUID()+'.tmp'
+  try{
+    writeFileSync(tmp,content,{flag:'wx'})
+    renameSync(tmp,file)
+  }finally{if(existsSync(tmp))unlinkSync(tmp)}
+}
+
+export function installUpdate(dir:string,key:PinnedKey,channel:string,raw:Buffer,bytes:Buffer){
+  const {metadata:meta}=verifyEnvelope(raw,key,channel,Date.now())
+  check(bytes.length===meta.size&&createHash('sha256').update(bytes).digest('hex')===meta.sha256,
+    'Release EXE does not match signed manifest',503)
+  const files=join(dir,'files'),manifest=join(dir,'manifest.json')
+  mkdirSync(files,{recursive:true})
+  check(lstatSync(files).isDirectory()&&lstatSync(dir).isDirectory(),'Invalid update directory',503)
+  if(existsSync(manifest)){
+    const old=JSON.parse(readRegularFile(manifest,maxManifestBytes).toString('utf8')).metadata
+    const diff=compareVersion(meta.version,old.version)
+    check(diff>=0&&(diff!==0||old.sha256===meta.sha256)&&Date.parse(meta.publishedAt)>=Date.parse(old.publishedAt),
+      'Refusing an older or conflicting release',503)
+  }
+  install(join(files,meta.sha256+'.exe'),bytes)
+  install(manifest,raw)
+}
+
+type Download=(url:string,limit:number)=>Promise<Buffer>
+async function download(url:string,limit:number){
+  const response=await fetch(url,{signal:AbortSignal.timeout(12000),headers:{'User-Agent':'MediaChat/'+releaseVersion}})
+  if(!response.ok||!response.body||Number(response.headers.get('content-length'))>limit){
+    await response.body?.cancel()
+    throw Error('Release download failed: '+response.status)
+  }
+  const chunks:Uint8Array[]=[]
+  let total=0
+  for await(const chunk of response.body){
+    total+=chunk.byteLength
+    check(total<=limit,'Release download exceeds size limit',503)
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks,total)
+}
+
+export function updater(s:Store,route:Routes,fetchAsset:Download=download){
   const baseDir=resolve(process.env.MEDIA_CHAT_UPDATER_DIR||join(s.config.dir,'updater'))
   const channel=(process.env.MEDIA_CHAT_UPDATER_CHANNEL||'stable').trim()
   const rawPublicKey=process.env.MEDIA_CHAT_UPDATER_PUBLIC_KEY
   const hashCache=new Map<string,{key:string,sha256:string}>()
+  const github=channel==='stable'&&!process.env.MEDIA_CHAT_UPDATER_DIR&&process.env.MEDIA_CHAT_UPDATER_SOURCE!=='local'
+  let pending:Promise<void>|undefined,nextCheck=0
+
+  async function sync(){
+    const pinned=loadPinnedKey(rawPublicKey)
+    check(pinned,'Доверенный ключ обновлений не настроен.',503)
+    const releases='https://github.com/Salossov/MediaChat/releases/'
+    const raw=await fetchAsset(releases+'latest/download/manifest.json',maxManifestBytes)
+    const {metadata:meta}=verifyEnvelope(raw,pinned,channel,Date.now())
+    check(compareVersion(meta.version,releaseVersion)>=0,'Release predates this server',503)
+    const manifest=join(baseDir,'manifest.json')
+    if(existsSync(manifest)&&readRegularFile(manifest,maxManifestBytes).equals(raw)){
+      const path=join(baseDir,'files',meta.sha256+'.exe')
+      if(existsSync(path)&&createHash('sha256').update(readRegularFile(path,meta.size)).digest('hex')===meta.sha256)return
+    }
+    const bytes=await fetchAsset(releases+'download/v'+meta.version+'/'+updaterFileName,meta.size)
+    installUpdate(baseDir,pinned,channel,raw,bytes)
+  }
+
+  function refresh(){
+    if(pending)return pending
+    if(!github||Date.now()<nextCheck)return
+    pending=sync().then(()=>{nextCheck=Date.now()+5*60_000},error=>{
+      nextCheck=Date.now()+60_000
+      console.warn('MediaChat release sync:',error instanceof Error?error.message:'failed')
+    }).finally(()=>{pending=undefined})
+    return pending
+  }
 
   function loadVerified():UpdaterEnvelope{
     const pinned=loadPinnedKey(rawPublicKey)
@@ -168,9 +247,9 @@ export function updater(s:Store,route:Routes){
     return verifyEnvelope(raw,pinned,channel,Date.now())
   }
 
-  route('GET','/api/updater/manifest',()=>loadVerified())
+  route('GET','/api/updater/manifest',()=>refresh()?.then(loadVerified)??loadVerified())
 
-  route('GET','/api/updater/files/:digest',async(req,{digest})=>{
+  async function serve(req:Request,digest:string){
     check(hex64Pattern.test(digest),'Некорректный идентификатор файла обновления.',400)
     const envelope=loadVerified()
     check(envelope.metadata.sha256===digest,'Файл обновления недоступен или заменен.',404)
@@ -195,5 +274,14 @@ export function updater(s:Store,route:Routes){
     }
     check(sha256===envelope.metadata.sha256,'SHA-256 файла обновления не совпадает с метаданными.',503)
     return stream(req,realFile,updaterFileName,'application/octet-stream')
+  }
+  route('GET','/api/updater/files/:digest',(req,{digest})=>serve(req,digest))
+  route('GET','/download/MediaChat.exe',async req=>{
+    await refresh()
+    if(existsSync(join(baseDir,'manifest.json'))){
+      const {metadata}=loadVerified()
+      if(compareVersion(metadata.version,releaseVersion)>=0)return serve(req,metadata.sha256)
+    }
+    return stream(req,s.config.exe,updaterFileName,'application/octet-stream')
   })
 }

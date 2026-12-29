@@ -42,7 +42,7 @@ build/*
 !build/MediaChat.exe
 !build/libs/
 build/libs/*
-!build/libs/mediachat-0.1.0-preview.jar
+!build/libs/mediachat.jar
 web/generated/
 backend/.test-fixture/
 backend/.write-probe/

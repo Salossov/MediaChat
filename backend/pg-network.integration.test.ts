@@ -7,6 +7,7 @@ import {createService} from './service'
 import {totp} from './security'
 import {closeEvents} from './events'
 import {PostgresStoreDb,postgresSql} from './postgres'
+import {releaseVersion} from './core'
 
 const testUrl=process.env.MEDIA_CHAT_TEST_DATABASE_URL
 
@@ -127,7 +128,7 @@ if(testUrl){
       expect(service.db.db).toBeInstanceOf(PostgresStoreDb)
       const health=await req(service,'/api/health')
       expect(health.status).toBe(200)
-      expect(await health.json()).toEqual({ok:true,version:'0.3'})
+      expect(await health.json()).toEqual({ok:true,version:releaseVersion})
 
       const cfg=await req(service,'/api/config')
       expect(cfg.status).toBe(200)
@@ -882,7 +883,7 @@ if(testUrl){
       try{
         const h=await fetch(tcpOrigin+'/api/health')
         expect(h.status).toBe(200)
-        expect(await h.json()).toEqual({ok:true,version:'0.3'})
+        expect(await h.json()).toEqual({ok:true,version:releaseVersion})
 
         const up=await fetch(tcpOrigin+'/api/files',{
           method:'POST',

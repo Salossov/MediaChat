@@ -1,6 +1,6 @@
 import {join,resolve} from 'node:path'
 import {createService} from './service'
-import {root} from './core'
+import {root,releaseVersion} from './core'
 
 const port=Number(process.env.MEDIA_CHAT_PORT||3210)
 const origin=new URL(process.env.MEDIA_CHAT_URL||'http://127.0.0.1:'+port).origin
@@ -13,7 +13,7 @@ const {app,db}=createService({
   mods:join(dir,'mods'),exe:join(root,'build','MediaChat.exe')
 })
 app.listen({hostname:process.env.MEDIA_CHAT_BIND||'127.0.0.1',port})
-console.log('MediaChat 0.3',origin)
+console.log('MediaChat',releaseVersion,origin)
 for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,async()=>{
   await app.stop()
   db.db.close()

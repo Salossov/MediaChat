@@ -197,18 +197,24 @@ internal sealed class Window : Form
         cancel.Click += (_, _) => active?.Cancel();
         hide.Click += (_, _) => Hide();
         close.Click += (_, _) => Exit();
-        updates.Tick += (_, _) =>
+        updates.Tick += async (_, _) =>
         {
             if (active != null) return;
+            if (!updateDeferred && this.selfUpdater.HasTrustedKeys)
+                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), true);
             if (session?.Automatic == true && session.Folder != null)
                 Run("Проверяем обновления...", ct => UpdatePack(true, ct), true);
-            else if (this.selfUpdater.HasTrustedKeys)
-                Run("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), true);
         };
         RefreshAppVersionLabel();
         RefreshMetricsStatus();
         RefreshActions();
-        Shown += (_, _) => { tray.Visible = true; Run("Проверяем сеанс...", Initialize); };
+        Shown += async (_, _) =>
+        {
+            tray.Visible = true;
+            await RunAsync("Проверяем сеанс...", Initialize);
+            if (this.selfUpdater.HasTrustedKeys)
+                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), true);
+        };
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
         FormClosing += (_, e) =>
         {

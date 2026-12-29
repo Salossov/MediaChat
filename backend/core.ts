@@ -5,6 +5,7 @@ import {join,resolve} from 'node:path'
 import {PostgresStoreDb} from './postgres'
 
 export const root=resolve(import.meta.dir,'..')
+export const releaseVersion=readFileSync(join(root,'desktop','version.txt'),'utf8').trim()
 export const now=()=>new Date().toISOString()
 export const uuid=()=>crypto.randomUUID()
 export const secret=()=>randomBytes(32).toString('base64url')

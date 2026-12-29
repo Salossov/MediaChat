@@ -1,6 +1,6 @@
 import {Elysia} from 'elysia'
 import {join} from 'node:path'
-import {Problem,Store,root,type Config,type Routes} from './core'
+import {Problem,Store,root,releaseVersion,type Config,type Routes} from './core'
 import {administration} from './roles'
 import {auth} from './auth'
 import {media} from './files'
@@ -78,7 +78,7 @@ export function createService(config:Config){
       return file.size?new Response(file,{headers:{'Content-Type':type+'; charset=utf-8'}}):error('Соберите сайт через npm run build --prefix web.',503)
     })
   }
-  route('GET','/api/health',()=>({ok:true,version:'0.3'}))
+  route('GET','/api/health',()=>({ok:true,version:releaseVersion}))
   auth(db,route)
   broker(db,route)
   metrics(db,route)

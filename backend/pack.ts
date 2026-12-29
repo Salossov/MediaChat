@@ -6,12 +6,12 @@ import {stream} from './files'
 import {publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
 
 export function pack(s:Store,route:Routes){
-  const {mods,exe}=s.config
+  const {mods}=s.config
   mkdirSync(mods,{recursive:true})
   const cache=new Map<string,{key:string,sha256:string}>()
   async function manifest(){
     const paths=new Map<string,string>()
-    const bundled=join(root,'build','libs','mediachat-0.1.0-preview.jar')
+    const bundled=join(root,'build','libs','mediachat.jar')
     if(existsSync(bundled))paths.set('MediaChat.jar',bundled)
     for(const entry of readdirSync(mods,{withFileTypes:true})){
       if(entry.isFile()&&/\.jar$/i.test(entry.name)){
@@ -64,6 +64,5 @@ export function pack(s:Store,route:Routes){
     check(entry,'Версия сборки изменилась. Обновите список.',404)
     return stream(req,entry.path,entry.name,'application/java-archive')
   })
-  route('GET','/download/MediaChat.exe',req=>stream(req,exe,'MediaChat.exe','application/octet-stream'))
   registerPackAdmin(s,route)
 }

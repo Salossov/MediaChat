@@ -11,6 +11,7 @@ const dirs:string[]=[]
 const priorDir=process.env.MEDIA_CHAT_UPDATER_DIR
 const priorKey=process.env.MEDIA_CHAT_UPDATER_PUBLIC_KEY
 const priorChannel=process.env.MEDIA_CHAT_UPDATER_CHANNEL
+const priorSource=process.env.MEDIA_CHAT_UPDATER_SOURCE
 
 afterEach(async()=>{
   for(const store of stores.splice(0))store.db.close()
@@ -23,6 +24,8 @@ afterEach(async()=>{
   else process.env.MEDIA_CHAT_UPDATER_PUBLIC_KEY=priorKey
   if(priorChannel===undefined)delete process.env.MEDIA_CHAT_UPDATER_CHANNEL
   else process.env.MEDIA_CHAT_UPDATER_CHANNEL=priorChannel
+  if(priorSource===undefined)delete process.env.MEDIA_CHAT_UPDATER_SOURCE
+  else process.env.MEDIA_CHAT_UPDATER_SOURCE=priorSource
 })
 
 function makeKey(){
@@ -42,12 +45,16 @@ function signEnvelope(key:ReturnType<typeof makeKey>,metadata:UpdaterMetadata):U
   return {format:updaterFormat,keyId:key.keyId,algorithm:updaterAlgorithm,signature,metadata}
 }
 
-function setup(options:{pubKey?:string,channel?:string}={}){
+function setup(options:{pubKey?:string,channel?:string,download?:Parameters<typeof updater>[2]}={}){
   const dir=mkdtempSync(join(tmpdir(),'mc-updater-'))
   dirs.push(dir)
   const updaterDir=join(dir,'updater')
   mkdirSync(join(updaterDir,'files'),{recursive:true})
-  process.env.MEDIA_CHAT_UPDATER_DIR=updaterDir
+  if(options.download){
+    delete process.env.MEDIA_CHAT_UPDATER_DIR
+    process.env.MEDIA_CHAT_UPDATER_SOURCE='github'
+  }
+  else process.env.MEDIA_CHAT_UPDATER_DIR=updaterDir
   if(options.pubKey===undefined)delete process.env.MEDIA_CHAT_UPDATER_PUBLIC_KEY
   else process.env.MEDIA_CHAT_UPDATER_PUBLIC_KEY=options.pubKey
   if(options.channel===undefined)delete process.env.MEDIA_CHAT_UPDATER_CHANNEL
@@ -56,7 +63,7 @@ function setup(options:{pubKey?:string,channel?:string}={}){
   stores.push(store)
   const routes=new Map<string,(req:Request,params:Record<string,string>)=>unknown>()
   const route:Routes=(method,path,fn)=>routes.set(method+' '+path,fn)
-  updater(store,route)
+  updater(store,route,options.download)
   const call=(method:string,path:string,params:Record<string,string>={},headers:Record<string,string>={})=>{
     const handler=routes.get(method+' '+path)
     if(!handler)throw new Error('Missing '+method+' '+path)
@@ -113,6 +120,51 @@ test('updater serves verified signed manifest and matching artifact',async()=>{
   expect(response.headers.get('content-disposition')).toContain('MediaChat.exe')
   expect(response.headers.get('x-content-type-options')).toBe('nosniff')
 })
+
+test('stable clients share a single verified GitHub release with the site',async()=>{
+  const key=makeKey(),bytes=Buffer.from('MZ-release')
+  const meta=validMetadata(bytes,{version:'12.4.1.0'})
+  const raw=Buffer.from(JSON.stringify(signEnvelope(key,meta)))
+  const urls:string[]=[]
+  const {call}=setup({pubKey:JSON.stringify(key.jwk),download:async(url,limit)=>{
+    urls.push(url)
+    if(url.endsWith('manifest.json'))return raw
+    expect(limit).toBe(bytes.length)
+    return bytes
+  }})
+  const manifests=await Promise.all(Array.from({length:6},()=>call('GET','/api/updater/manifest'))) as UpdaterEnvelope[]
+  expect(manifests.every(m=>m.metadata.version===meta.version)).toBe(true)
+  for(const path of ['/download/MediaChat.exe','/api/updater/files/:digest']){
+    const response=await call('GET',path,{digest:meta.sha256}) as Response
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes)
+  }
+  expect(urls).toEqual(['https://github.com/Salossov/MediaChat/releases/latest/download/manifest.json',
+    'https://github.com/Salossov/MediaChat/releases/download/v12.4.1.0/MediaChat.exe'])
+})
+
+for(const failure of ['network','signature','binary','rollback','conflict']){
+  test('release cache survives '+failure,async()=>{
+    const key=makeKey(),prior=Buffer.from('last known good')
+    const meta=validMetadata(prior,{version:'12.4.0.0'})
+    const bytes=Buffer.from('candidate'),newMeta=validMetadata(bytes,{
+      version:failure==='rollback'?'12.3.0.0':failure==='conflict'?meta.version:'12.5.0.0'})
+    const raw=Buffer.from(JSON.stringify(signEnvelope(failure==='signature'?makeKey():key,newMeta)))
+    let attempts=0
+    const {call,updaterDir}=setup({pubKey:JSON.stringify(key.jwk),download:async url=>{
+      attempts++
+      if(failure==='network')throw Error('offline')
+      if(url.endsWith('manifest.json'))return raw
+      return failure==='binary'?Buffer.from('corrupted'):bytes
+    }})
+    writeFileSync(join(updaterDir,'manifest.json'),JSON.stringify(signEnvelope(key,meta)))
+    writeFileSync(join(updaterDir,'files',meta.sha256+'.exe'),prior)
+    const result=await call('GET','/api/updater/manifest') as UpdaterEnvelope
+    expect(result.metadata.sha256).toBe(meta.sha256)
+    const file=await call('GET','/download/MediaChat.exe') as Response
+    expect(Buffer.from(await file.arrayBuffer())).toEqual(prior)
+    expect(attempts).toBe(['network','signature'].includes(failure)?1:2)
+  })
+}
 
 test('updater accepts valid P256 SPKI PEM and rejects non-P256 PEM',async()=>{
   const key=makeKey()

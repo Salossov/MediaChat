@@ -30,7 +30,7 @@ jobs:
           if-no-files-found: error
           path: |
             build/MediaChat.exe
-            build/libs/mediachat-0.1.0-preview.jar
+            build/libs/mediachat.jar
             build/MediaChat-network-preview-win-x64.zip
             build/MediaChat-docker.zip
       - name: Sign the tested EXE

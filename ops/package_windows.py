@@ -23,10 +23,10 @@ sharp strtok3 token-types uint8array-extras
 def files():
     for name in (
         "Start-MediaChat.cmd", "Start-MediaChat.ps1", "build/MediaChat.exe",
-        "build/libs/mediachat-0.1.0-preview.jar", "web/index.html", "web/src/OFL.txt",
+        "build/libs/mediachat.jar", "web/index.html", "web/src/OFL.txt",
         "web/generated/site/app.js", "web/generated/site/app.css", "web/generated/codecs.js",
         "backend/schema.sql", "backend/package.json", "backend/tsconfig.json",
-        "backend/bun.lock", "desktop/updater-public.json", "ops/backup.py",
+        "backend/bun.lock", "desktop/updater-public.json", "desktop/version.txt", "ops/backup.py",
     ):
         yield ROOT / name
     for path in sorted((ROOT / "backend").glob("*.ts")):
