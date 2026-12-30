@@ -201,6 +201,27 @@ describe('pack routes',()=>{
     await problem(()=>call('GET','/api/pack/files/:digest',request(),{digest:'MediaChat.jar'}),404)
   })
 
+  it('updates the separate MediaChat mod while the published build keeps its original files',async()=>{
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    await release('1.0')
+    const snapshot=await optionalManifest()
+    const latest=neoJar('mediachat',[],[],'version="2.0"')
+    writeFileSync(join(store.config.mods,'mediachat.jar'),latest)
+    writeFileSync(join(store.config.mods,'Unpublished.jar'),'other mod')
+    const path='/api/pack/mediachat'
+    const manifest=await call('GET',path) as OptionalManifest
+    expect(manifest.version).toBe('2.0')
+    expect(manifest.mods.map(({name,sha256,version})=>({name,sha256,version}))).toEqual([
+      {name:'MediaChat.jar',sha256:sha(latest,'sha256'),version:'2.0'},
+    ])
+    expect(await optionalManifest()).toEqual(snapshot)
+    const download='/api/pack/files/:digest'
+    const response=await call('GET',download,request(),{digest:manifest.mods[0].sha256}) as Response
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(latest)
+    await problem(()=>call('GET',path,webRequest()),403)
+    await problem(()=>call('GET',download,request(),{digest:sha('other mod','sha256')}),404)
+  })
+
   it('changes the manifest version when a mod is added, updated, or removed',async()=>{
     const version=async()=>((await call('GET','/api/pack')) as {version:string}).version
     const initial=await version()

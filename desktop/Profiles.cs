@@ -121,6 +121,10 @@ internal sealed class LauncherOption
 internal static class Profiles
 {
     private const string Prism = "prismlauncher.exe";
+    private const string ElyPrism = "elyprismlauncher.exe";
+    private const string Pinecone = "pineconemc.exe";
+    private const string Freesm = "freesmlauncher.exe";
+    private const string ElyDirectory = "ElyPrismLauncher";
     private const string MultiMC = "MultiMC.exe";
     private const string Minecraft = "MinecraftLauncher.exe";
     private const string Modrinth = "Modrinth App.exe";
@@ -133,6 +137,10 @@ internal static class Profiles
     private static readonly (string Name, string Directory, string File)[] KnownLaunchers =
     {
         ("Prism Launcher", "PrismLauncher", Prism),
+        ("Ely Prism Launcher", ElyDirectory, ElyPrism),
+        ("PineconeMC", ElyDirectory, Pinecone),
+        ("PineconeMC", "PineconeMC", Pinecone),
+        ("Freesm Launcher", "FreesmLauncher", Freesm),
         ("MultiMC", "MultiMC", MultiMC),
         ("Minecraft Launcher", "Minecraft Launcher", Minecraft),
         ("Modrinth App", "Modrinth App", Modrinth),
@@ -154,13 +162,20 @@ internal static class Profiles
         return Paths.LocalFile(launcherExe);
     }
 
+    internal static bool IsPrismExecutable(string name) =>
+        IgnoreCase.Equals(name, Prism) || IgnoreCase.Equals(name, ElyPrism) ||
+        IgnoreCase.Equals(name, Pinecone) || IgnoreCase.Equals(name, Freesm);
+
+    internal static bool SupportsInstances(string name) =>
+        IsPrismExecutable(name) || IgnoreCase.Equals(name, MultiMC);
+
     internal static ProcessStartInfo StartInfo(Profile profile, string launcherExe = null)
     {
         var manual = !string.IsNullOrWhiteSpace(launcherExe);
         var exe = ValidateLauncher(manual ? launcherExe : profile?.LauncherExe);
         var start = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) };
         var name = Path.GetFileName(exe);
-        var supportsInstances = IgnoreCase.Equals(name, Prism) || IgnoreCase.Equals(name, MultiMC);
+        var supportsInstances = SupportsInstances(name);
         if (!manual && !supportsInstances && !IgnoreCase.Equals(name, Minecraft) &&
             !IgnoreCase.Equals(name, Modrinth) && !IgnoreCase.Equals(name, ModrinthLegacy))
             throw new IOException("Выберите файл лаунчера вручную.");
@@ -190,8 +205,8 @@ internal static class Profiles
 
     internal static ProcessStartInfo ImportPrism(LauncherOption launcher, string zipPath)
     {
-        if (launcher?.SupportsImport != true || !IgnoreCase.Equals(Path.GetFileName(launcher.ExecutablePath), Prism))
-            throw new IOException("Импорт ZIP доступен для Prism Launcher.");
+        if (launcher?.SupportsImport != true || !IsPrismExecutable(Path.GetFileName(launcher.ExecutablePath)))
+            throw new IOException("Этот лаунчер не поддерживает импорт ZIP напрямую.");
         var exe = ValidateLauncher(launcher.ExecutablePath);
         var root = Paths.Local(launcher.Root, false);
         var zip = Paths.LocalFile(zipPath);
@@ -238,15 +253,8 @@ internal static class Profiles
             var exe = ValidateLauncher(candidate);
             if (executables.Contains(exe)) return;
             var exeDirectory = Path.GetDirectoryName(exe);
-            var prism = IgnoreCase.Equals(expectedName, Prism);
-            var root = exeDirectory;
-            if (prism)
-            {
-                var portable = File.Exists(Path.Combine(exeDirectory, "portable.txt")) ||
-                    Directory.Exists(Path.Combine(exeDirectory, "instances")) ||
-                    File.Exists(Path.Combine(exeDirectory, "prismlauncher.cfg"));
-                if (!portable) root = Path.Combine(roaming, directory);
-            }
+            var prism = IsPrismExecutable(expectedName);
+            var root = prism ? PrismDataRoot(roaming, exeDirectory, directory, expectedName) : exeDirectory;
             launchers.Add(new LauncherOption(title, exe, Paths.Local(root, false), prism));
             executables.Add(exe);
         });
@@ -307,8 +315,32 @@ internal static class Profiles
         return Paths.Local(value, false);
     }
 
-    private static string LauncherConfig(string root, string launcher) =>
-        Path.Combine(root, IgnoreCase.Equals(launcher, Prism) ? "prismlauncher.cfg" : "multimc.cfg");
+    private static string PrismDataRoot(string roaming, string executableDir, string installDir, string launcher)
+    {
+        var userData = Path.Combine(executableDir, "UserData");
+        if (Directory.Exists(userData)) return userData;
+        if (File.Exists(Path.Combine(executableDir, "portable.txt")) ||
+            Directory.Exists(Path.Combine(executableDir, "instances")) ||
+            File.Exists(LauncherConfig(executableDir, launcher)))
+            return executableDir;
+        return Path.Combine(roaming, IgnoreCase.Equals(launcher, Pinecone) ? ElyDirectory : installDir);
+    }
+
+    private static string LauncherConfig(string root, string launcher)
+    {
+        var primary = Path.Combine(root, Path.GetFileNameWithoutExtension(launcher) + ".cfg");
+        if (IgnoreCase.Equals(launcher, Pinecone) && !File.Exists(primary))
+        {
+            var previous = Path.Combine(root, "elyprismlauncher.cfg");
+            if (File.Exists(previous)) return previous;
+        }
+        if ((IgnoreCase.Equals(launcher, Pinecone) || IgnoreCase.Equals(launcher, ElyPrism)) && !File.Exists(primary))
+        {
+            var prism = Path.Combine(root, "prismlauncher.cfg");
+            if (File.Exists(prism)) return prism;
+        }
+        return primary;
+    }
 
     private static string InstanceIconsDirectory(string root, string launcher)
     {
@@ -438,20 +470,31 @@ internal static class Profiles
             }
         });
 
-        void LauncherInstances(string directory, string title, string file)
+        void LauncherInstances(string directory, string title, string file, string alternateInstallDir = null)
         {
             if (only != null)
             {
                 if (IgnoreCase.Equals(chosenName, file))
-                    Try(() => Instances(InstanceDirectory(only.Root, file), title, chosen, file, only.Root));
+                    Try(() => Instances(InstanceDirectory(only.Root, file), only.Name, chosen, file, only.Root));
                 return;
             }
-            var exe = Installed(directory, file);
+            var exe = Installed(directory, file) ?? (alternateInstallDir == null ? null : Installed(alternateInstallDir, file));
+            if (IsPrismExecutable(file) && !IgnoreCase.Equals(file, Prism))
+            {
+                if (exe == null || chosenName != null && IsPrismExecutable(chosenName) && !IgnoreCase.Equals(chosenName, file))
+                    return;
+                var root = PrismDataRoot(roaming, Path.GetDirectoryName(exe), directory, file);
+                Try(() => Instances(InstanceDirectory(root, file), title, exe, file, root));
+                return;
+            }
             Instances(Path.Combine(roaming, directory, "instances"), title, exe, file);
             if (exe != null) Instances(Path.Combine(Path.GetDirectoryName(exe), "instances"), title, exe, file);
         }
 
         LauncherInstances("PrismLauncher", "Prism Launcher", Prism);
+        LauncherInstances(ElyDirectory, "PineconeMC", Pinecone, "PineconeMC");
+        LauncherInstances(ElyDirectory, "Ely Prism Launcher", ElyPrism);
+        LauncherInstances("FreesmLauncher", "Freesm Launcher", Freesm);
         LauncherInstances("MultiMC", "MultiMC", MultiMC);
         if (only == null || IgnoreCase.Equals(chosenName, Modrinth) || IgnoreCase.Equals(chosenName, ModrinthLegacy))
         {
@@ -676,8 +719,7 @@ internal static class LoaderCompatibility
 
         var leaf = Path.GetFileName(folder);
         var parent = Path.GetDirectoryName(folder);
-        var isInstanceLauncher = string.Equals(profile.InstanceLauncher, "prismlauncher.exe", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(profile.InstanceLauncher, "MultiMC.exe", StringComparison.OrdinalIgnoreCase);
+        var isInstanceLauncher = Profiles.SupportsInstances(profile.InstanceLauncher);
 
         if (!string.IsNullOrEmpty(parent) && (isInstanceLauncher ||
             string.Equals(leaf, ".minecraft", StringComparison.OrdinalIgnoreCase) ||

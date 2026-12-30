@@ -26,7 +26,7 @@ internal static class LauncherFormats
     {
         var name = Path.GetFileName(launcher?.ExecutablePath);
         if (string.IsNullOrEmpty(name)) return LauncherArchiveFormat.None;
-        if (string.Equals(name, "prismlauncher.exe", StringComparison.OrdinalIgnoreCase))
+        if (Profiles.IsPrismExecutable(name))
             return LauncherArchiveFormat.PrismZip;
         if (string.Equals(name, "MultiMC.exe", StringComparison.OrdinalIgnoreCase))
             return LauncherArchiveFormat.MultiMcZip;

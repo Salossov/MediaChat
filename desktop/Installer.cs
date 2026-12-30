@@ -69,6 +69,7 @@ internal sealed class Installer
     }
 
     internal const string DeletedByUser = "!deleted-by-user";
+    internal const string MediaChatModPath = "mods/MediaChat.jar";
     internal const int MaxPackEntries = 16384;
     private const long MaxFileBytes = 512L * 1024 * 1024;
     private const long MaxTotalPackBytes = 4L * 1024 * 1024 * 1024;
@@ -81,6 +82,9 @@ internal sealed class Installer
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex ForbiddenPrefix = new(
         @"\A(?:config/jei/world|config/spark/tmp-client|kubejs/(?:local|exported))(?:/|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyGeneratedFile = new(
+        @"\Aconfig/(?:jei/world/local/[^/]+/lookuphistory\.json|spark/tmp(?:-client)?/about\.txt)\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex EncodedTraversal = new(@"%2f|%5c|%2e",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -131,8 +135,53 @@ internal sealed class Installer
         if (!allowed) throw new InvalidDataException("Тип файла или папка запрещены для набора.");
         var normalized = string.Join("/", parts);
         if (ForbiddenSegment.IsMatch(normalized) || ForbiddenPrefix.IsMatch(normalized))
-            throw new InvalidDataException("Файл содержит личные данные, кэш или данные мира.");
+            throw new InvalidDataException($"Файл «{normalized}» содержит личные данные, кэш или данные мира.");
         return normalized;
+    }
+
+    // Older releases included generated JEI history and Spark cache files.
+    // Discard those entries before any download or archive creation.
+    internal static Pack PreparePublishedPack(Pack pack)
+    {
+        if (pack?.files != null)
+            pack.files = pack.files.Where(file => !IsLegacyGeneratedFile(file)).ToArray();
+        Validate(pack);
+        return pack;
+    }
+
+    internal static bool IsMediaChatModPath(string relative) =>
+        string.Equals(relative, MediaChatModPath, StringComparison.OrdinalIgnoreCase);
+
+    internal static Pack PrepareMediaChatPack(Pack pack)
+    {
+        Validate(pack);
+        if (pack.mods.Length > 1 || (pack.files?.Length ?? 0) != 0 || (pack.optionalGroups?.Length ?? 0) != 0)
+            throw new InvalidDataException("Манифест мода MediaChat должен содержать только mods/MediaChat.jar.");
+        if (pack.mods.Length == 1 && !IsMediaChatModPath(RelativePath(pack.mods[0], true)))
+            throw new InvalidDataException("Манифест мода MediaChat должен содержать только mods/MediaChat.jar.");
+        return pack;
+    }
+
+    internal static Pack ExtractMediaChatPack(Pack pack)
+    {
+        Validate(pack);
+        var mod = pack.mods.FirstOrDefault(m => IsMediaChatModPath(RelativePath(m, true)));
+        return mod == null ? null : new Pack
+        {
+            version = pack.version,
+            neoForgeVersion = pack.neoForgeVersion,
+            mods = new[] { mod },
+            files = Array.Empty<Mod>(),
+            optionalGroups = Array.Empty<OptionalModGroup>()
+        };
+    }
+
+    private static bool IsLegacyGeneratedFile(Mod file)
+    {
+        var path = file?.path;
+        return !string.IsNullOrEmpty(path) && path.Length <= 240 &&
+            LegacyGeneratedFile.IsMatch(path) && path.Split('/').All(ValidName) &&
+            string.Equals(Path.GetFileName(path), file.name, StringComparison.Ordinal);
     }
 
     private static bool ValidModrinthUrl(string value)
@@ -253,16 +302,27 @@ internal sealed class Installer
     }
 
     internal static bool HasPendingChanges(string folder, Pack pack, IReadOnlyDictionary<string, string> managed,
-        bool livePacksOnly = false)
+        bool livePacksOnly = false, IReadOnlyDictionary<string, string> independentManaged = null)
     {
         Validate(pack);
         if (!HasEntries(pack)) return false;
-        var plan = Plan(Paths.Local(folder), pack, managed, livePacksOnly, CancellationToken.None);
+        var plan = Plan(Paths.Local(folder), pack, managed, livePacksOnly, CancellationToken.None, independentManaged);
         return plan.Changes.Count != 0 || !Same(plan.Ledger, managed);
     }
 
+    internal static bool HasPendingMediaChatChanges(string folder, Pack pack,
+        IReadOnlyDictionary<string, string> mediaChatManaged,
+        IReadOnlyDictionary<string, string> packManaged = null)
+    {
+        PrepareMediaChatPack(pack);
+        if (pack.mods.Length == 0) return false;
+        var plan = PlanMediaChat(Paths.Local(folder), pack, mediaChatManaged, packManaged, CancellationToken.None);
+        return plan.Changes.Count != 0 || !Same(plan.Ledger, mediaChatManaged);
+    }
+
     private static (Dictionary<string, string> Ledger, List<Change> Changes, int Preserved) Plan(string folder,
-        Pack pack, IReadOnlyDictionary<string, string> managed, bool livePacksOnly, CancellationToken ct)
+        Pack pack, IReadOnlyDictionary<string, string> managed, bool livePacksOnly, CancellationToken ct,
+        IReadOnlyDictionary<string, string> independentManaged = null)
     {
         var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var changes = new List<Change>();
@@ -276,6 +336,12 @@ internal sealed class Installer
             var mod = entry.Mod;
             var relative = RelativePath(mod, entry.IsMod);
             if (livePacksOnly && (!IsLivePackPath(relative) || next.ContainsKey(relative))) continue;
+            if (IsMediaChatModPath(relative) &&
+                (managed.ContainsKey(relative) || independentManaged?.ContainsKey(relative) == true))
+            {
+                if (managed.TryGetValue(relative, out var kept)) next[relative] = kept;
+                continue;
+            }
             var target = Target(folder, relative);
             var before = Current(target);
             bool tracked = managed.TryGetValue(relative, out var saved);
@@ -310,6 +376,11 @@ internal sealed class Installer
         {
             ct.ThrowIfCancellationRequested();
             if (next.ContainsKey(old.Key)) continue;
+            if (IsMediaChatModPath(old.Key))
+            {
+                next[old.Key] = old.Value;
+                continue;
+            }
             if (old.Value == DeletedByUser)
             {
                 next[old.Key] = DeletedByUser;
@@ -328,6 +399,49 @@ internal sealed class Installer
         return (next, changes, preserved);
     }
 
+    private static (Dictionary<string, string> Ledger, List<Change> Changes, int Preserved) PlanMediaChat(string folder,
+        Pack pack, IReadOnlyDictionary<string, string> mediaChatManaged,
+        IReadOnlyDictionary<string, string> packManaged, CancellationToken ct)
+    {
+        var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var changes = new List<Change>();
+        int preserved = 0;
+        ct.ThrowIfCancellationRequested();
+        var mod = pack.mods[0];
+        var relative = RelativePath(mod, true);
+        var target = Target(folder, relative);
+        var before = Current(target);
+        bool tracked = mediaChatManaged.TryGetValue(relative, out var saved);
+        if (!tracked && packManaged != null && packManaged.TryGetValue(relative, out saved))
+            tracked = true;
+        if (tracked && saved == DeletedByUser)
+        {
+            next[relative] = saved;
+            preserved++;
+        }
+        else if (tracked && before == null)
+        {
+            next[relative] = DeletedByUser;
+            preserved++;
+        }
+        else if (tracked && saved != before)
+        {
+            next[relative] = saved;
+            preserved++;
+        }
+        else if (!tracked && before != null)
+        {
+            preserved++;
+        }
+        else
+        {
+            next[relative] = mod.sha256.ToLowerInvariant();
+            if (before != next[relative])
+                changes.Add(new Change { Mod = mod, Path = target, Before = before, Expected = next[relative] });
+        }
+        return (next, changes, preserved);
+    }
+
     internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct,
         bool livePacksOnly = false, Action<OperationProgress> onProgress = null)
     {
@@ -337,7 +451,9 @@ internal sealed class Installer
         if (!HasEntries(pack)) return "Набор пуст. Файлы оставлены без изменений.";
         onProgress?.Invoke(OperationProgress.Indeterminate());
         var managed = storage.Managed(folder);
-        var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct);
+        var independent = storage.MediaChatManaged(folder);
+        var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct,
+            independent.Count == 0 ? null : independent);
         if (changes.Count == 0 && Same(next, managed))
         {
             var status = livePacksOnly ? "Ресурспаки и шейдерпаки актуальны." :
@@ -345,6 +461,40 @@ internal sealed class Installer
             return status + PreservedFiles(preserved);
         }
 
+        return await ApplyChangesAsync(folder, token, livePacksOnly, next, changes, preserved, onProgress,
+            ledger =>
+            {
+                if (livePacksOnly) storage.CommitLivePacks(folder, ledger, IsLivePackPath);
+                else storage.Commit(folder, ledger);
+            },
+            livePacksOnly ? "Ресурспаки и шейдерпаки проверены." : $"Установлена версия {pack.version}.",
+            ct).ConfigureAwait(false);
+    }
+
+    internal async Task<string> InstallMediaChat(string folder, Pack pack, string token, CancellationToken ct,
+        Action<OperationProgress> onProgress = null)
+    {
+        PrepareMediaChatPack(pack);
+        folder = Paths.Local(folder);
+        EnsureGameClosed(folder);
+        if (pack.mods.Length == 0) return "Мод MediaChat недоступен на сервере.";
+        onProgress?.Invoke(OperationProgress.Indeterminate());
+        var mediaChatManaged = storage.MediaChatManaged(folder);
+        var packManaged = storage.Managed(folder);
+        var (next, changes, preserved) = PlanMediaChat(folder, pack, mediaChatManaged, packManaged, ct);
+        if (changes.Count == 0 && Same(next, mediaChatManaged))
+            return "Мод MediaChat актуален." + PreservedFiles(preserved);
+
+        return await ApplyChangesAsync(folder, token, false, next, changes, preserved, onProgress,
+            ledger => storage.CommitMediaChat(folder, ledger),
+            changes.Count == 0 ? "Мод MediaChat актуален." : $"Мод MediaChat обновлен ({pack.version}).",
+            ct, includeCounts: changes.Count > 0).ConfigureAwait(false);
+    }
+
+    private async Task<string> ApplyChangesAsync(string folder, string token, bool livePacksOnly,
+        Dictionary<string, string> next, List<Change> changes, int preserved, Action<OperationProgress> onProgress,
+        Action<Dictionary<string, string>> commit, string result, CancellationToken ct, bool includeCounts = true)
+    {
         try
         {
             var downloads = changes.Where(c => c.Mod != null).ToList();
@@ -405,8 +555,7 @@ internal sealed class Installer
                 if (change.Backup != null && Current(change.Backup) != change.Before)
                     throw new IOException("Файл был изменен во время обновления.");
             }
-            if (livePacksOnly) storage.CommitLivePacks(folder, next, IsLivePackPath);
-            else storage.Commit(folder, next);
+            commit(next);
         }
         catch (Exception original)
         {
@@ -436,7 +585,7 @@ internal sealed class Installer
         }
         foreach (var change in changes)
             if (change.Mod != null && change.Backup != null) Clean(change.Backup);
-        var result = livePacksOnly ? "Ресурспаки и шейдерпаки проверены." : $"Установлена версия {pack.version}.";
+        if (!includeCounts) return result + PreservedFiles(preserved);
         return $"{result} Обновлено файлов: {changes.Count(c => c.Mod != null)}. " +
             $"Отключено устаревших: {changes.Count(c => c.Mod == null)}." +
             PreservedFiles(preserved);
@@ -444,11 +593,60 @@ internal sealed class Installer
 
     private static string PreservedFiles(int count) => count > 0 ? $" Сохранено личных или удаленных файлов: {count}." : "";
 
-    internal static bool HasInstalledPack(string folder, IReadOnlyDictionary<string, string> managed)
+    internal static bool HasInstalledPack(string folder, IReadOnlyDictionary<string, string> managed,
+        IReadOnlyDictionary<string, string> independentManaged = null)
     {
         folder = Paths.Local(folder);
-        var files = managed.Where(file => file.Value != DeletedByUser).Select(file => Target(folder, file.Key)).ToArray();
+        var files = managed
+            .Where(file => file.Value != DeletedByUser && (independentManaged == null || !independentManaged.ContainsKey(file.Key)))
+            .Select(file => Target(folder, file.Key)).ToArray();
         return files.Length > 0 && files.All(path => Paths.Exists(path) && File.Exists(path));
+    }
+
+    internal static bool IsMediaChatTracked(IReadOnlyDictionary<string, string> mediaChatManaged,
+        IReadOnlyDictionary<string, string> packManaged) =>
+        (mediaChatManaged != null && mediaChatManaged.ContainsKey(MediaChatModPath)) ||
+        (packManaged != null && packManaged.ContainsKey(MediaChatModPath));
+
+    internal static string DescribeMediaChatState(string folder,
+        IReadOnlyDictionary<string, string> mediaChatManaged,
+        IReadOnlyDictionary<string, string> packManaged, out bool installed)
+    {
+        folder = Paths.Local(folder);
+        var target = Target(folder, MediaChatModPath);
+        var current = Current(target);
+        string saved = null;
+        var fromMediaChat = mediaChatManaged != null && mediaChatManaged.TryGetValue(MediaChatModPath, out saved);
+        if (!fromMediaChat)
+            saved = packManaged != null && packManaged.TryGetValue(MediaChatModPath, out var packSaved) ? packSaved : null;
+        var tracked = fromMediaChat || saved != null;
+        if (tracked && saved == DeletedByUser)
+        {
+            installed = true;
+            return "Удален вручную";
+        }
+        if (tracked && current == null)
+        {
+            installed = false;
+            return "Файл отсутствует";
+        }
+        if (tracked && current != saved)
+        {
+            installed = true;
+            return "Изменен вручную";
+        }
+        if (tracked)
+        {
+            installed = true;
+            return fromMediaChat ? "Мод установлен" : "Установлен со сборкой";
+        }
+        if (current != null)
+        {
+            installed = true;
+            return "Найден пользовательский файл";
+        }
+        installed = false;
+        return "Мод не установлен";
     }
 
     internal static ExportAdoption PreviewExportAdoption(string folder, ExportReceipt receipt)

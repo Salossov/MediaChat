@@ -27,7 +27,6 @@ final class ChatSettingsScreen extends Screen {
     private static final int MIN_ROW_WIDTH = 120;
 
     private final Screen parent;
-    private final ChatMenus menus;
     private final EnumSet<Setting> draftSettings;
     private int draftChatScale;
     private int draftStickerScale;
@@ -35,13 +34,12 @@ final class ChatSettingsScreen extends Screen {
     private HeaderAndFooterLayout layout;
     private SettingsList list;
 
-    ChatSettingsScreen(Screen parent, ChatMenus menus) {
-        super(Component.literal("Настройки чата"));
+    ChatSettingsScreen(Screen parent) {
+        super(Component.translatable("screen.mediachat.settings"));
         this.parent = parent;
-        this.menus = menus;
-        this.draftSettings = menus.copySettings();
-        this.draftChatScale = menus.chatScalePercent();
-        this.draftStickerScale = menus.stickerScalePercent();
+        this.draftSettings = ChatMenus.copySettings();
+        this.draftChatScale = ChatMenus.chatScalePercent();
+        this.draftStickerScale = ChatMenus.stickerScalePercent();
     }
 
     @Override
@@ -116,7 +114,7 @@ final class ChatSettingsScreen extends Screen {
     }
 
     private void saveAndClose() {
-        menus.saveSettings(draftSettings, draftChatScale, draftStickerScale);
+        ChatMenus.saveSettings(draftSettings, draftChatScale, draftStickerScale);
         onClose();
     }
 

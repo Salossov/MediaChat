@@ -16,6 +16,7 @@ internal sealed class NativeTray : IDisposable
     private readonly Action settings;
     private readonly Action exit;
     private readonly Action hide;
+    private readonly Func<bool> minimizeToTray;
     private readonly SubclassProc callback;
     private readonly uint taskbarCreated;
     private readonly bool ownsIcon;
@@ -25,7 +26,8 @@ internal sealed class NativeTray : IDisposable
     private string tooltip = "MediaChat";
     internal bool Available { get; private set; }
 
-    internal NativeTray(nint window, DispatcherQueue dispatcher, Action restore, Action settings, Action exit, Action hide)
+    internal NativeTray(nint window, DispatcherQueue dispatcher, Action restore, Action settings, Action exit,
+        Action hide, Func<bool> minimizeToTray)
     {
         this.window = window;
         this.dispatcher = dispatcher;
@@ -33,6 +35,7 @@ internal sealed class NativeTray : IDisposable
         this.settings = settings;
         this.exit = exit;
         this.hide = hide;
+        this.minimizeToTray = minimizeToTray;
         callback = WindowMessage;
         taskbarCreated = RegisterWindowMessage("TaskbarCreated");
         var executable = Environment.ProcessPath;
@@ -92,16 +95,17 @@ internal sealed class NativeTray : IDisposable
 
     private nint WindowMessage(nint handle, uint message, nuint wParam, nint lParam, nuint id, nuint reference)
     {
-        const uint SizeMessage = 0x0005, Minimized = 1, LeftDoubleClick = 0x0203, RightButtonUp = 0x0205;
+        const uint SystemCommand = 0x0112, Minimize = 0xF020, LeftDoubleClick = 0x0203, RightButtonUp = 0x0205;
         const uint ContextMenu = 0x007B, Select = 0x0400, KeySelect = 0x0401;
         if (message == taskbarCreated && taskbarCreated != 0)
         {
             Available = false;
             TryAdd();
         }
-        else if (message == SizeMessage && wParam == Minimized && Available)
+        else if (message == SystemCommand && (wParam & 0xFFF0) == Minimize && Available && minimizeToTray())
         {
-            dispatcher.TryEnqueue(() => { if (IsIconic(window)) hide(); });
+            // Handle the command before WinUI begins minimizing the window.
+            if (dispatcher.TryEnqueue(() => hide())) return 0;
         }
         else if (message == CallbackMessage)
         {
@@ -206,7 +210,6 @@ internal sealed class NativeTray : IDisposable
     private static extern uint RegisterWindowMessage(string message);
     [DllImport("user32.dll", EntryPoint = "LoadIconW")] private static extern nint LoadIcon(nint instance, nint name);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(nint icon);
-    [DllImport("user32.dll")] private static extern bool IsIconic(nint window);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern nint CreatePopupMenu();
     [DllImport("user32.dll", EntryPoint = "AppendMenuW", CharSet = CharSet.Unicode)]

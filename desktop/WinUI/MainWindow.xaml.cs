@@ -75,6 +75,11 @@ public sealed partial class MainWindow : Window
         }
 
         FitStage(center: true);
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated)
+                DispatcherQueue.TryEnqueue(() => FitStage());
+        };
         Shell.Loaded += (_, _) =>
         {
             var root = Shell.XamlRoot;
@@ -100,18 +105,32 @@ public sealed partial class MainWindow : Window
         titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         title.Visibility = Visibility.Visible;
         window.SetTitleBar(dragArea);
-        shell.ActualThemeChanged += (_, _) => UpdateColors();
+        var closed = false;
+        var updateQueued = false;
+        window.Closed += (_, _) => closed = true;
+        shell.ActualThemeChanged += (_, _) => QueueTitleBarUpdate();
         shell.Loaded += (_, _) =>
         {
-            shell.XamlRoot.Changed += (_, _) => UpdateInsets();
-            UpdateInsets();
-            UpdateColors();
+            shell.XamlRoot.Changed += (_, _) => QueueTitleBarUpdate();
+            QueueTitleBarUpdate();
         };
         window.AppWindow.Changed += (_, args) =>
         {
-            if (args.DidSizeChange || args.DidPresenterChange) UpdateInsets();
+            if (args.DidSizeChange || args.DidPresenterChange || args.DidVisibilityChange) QueueTitleBarUpdate();
         };
         return true;
+
+        void QueueTitleBarUpdate()
+        {
+            if (closed || updateQueued) return;
+            updateQueued = window.DispatcherQueue.TryEnqueue(() =>
+            {
+                updateQueued = false;
+                if (closed || !IsWindowReadyForLayout(window)) return;
+                UpdateInsets();
+                UpdateColors();
+            });
+        }
 
         void UpdateInsets()
         {
@@ -131,6 +150,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal static bool IsWindowReadyForLayout(Window window) =>
+        window.AppWindow.IsVisible && window.AppWindow.Presenter is not OverlappedPresenter
+            { State: OverlappedPresenterState.Minimized };
+
     private bool MatchesVerifiedAddress => Controller.ServerReady &&
         !string.IsNullOrEmpty(Controller.Origin) &&
         string.Equals(Address.Text, Controller.Origin, StringComparison.Ordinal);
@@ -145,6 +168,7 @@ public sealed partial class MainWindow : Window
 
     private void FitStage(bool center = false, bool force = false)
     {
+        if (!center && !IsWindowReadyForLayout(this)) return;
         var height = DesiredHeight();
         if (height == fittedHeight && !force && !center) return;
         fittedHeight = height;

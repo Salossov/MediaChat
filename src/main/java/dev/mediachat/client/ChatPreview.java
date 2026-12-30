@@ -1491,7 +1491,7 @@ public final class ChatPreview extends ModularUIScreen {
             }
         }
         Box settings = box("settings");
-        menuButton(g, settings, "", () -> minecraft.setScreen(new ChatSettingsScreen(this, menus)));
+        menuButton(g, settings, "", () -> minecraft.setScreen(new ChatSettingsScreen(this)));
         drawGear(g, settings.x + 3, settings.y + 3);
         Box expand = box("expand");
         menuButton(g, expand, "", this::expand);

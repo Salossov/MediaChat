@@ -4,7 +4,7 @@ import {join} from 'node:path'
 import {check,hash,root,session,Store,type Routes,type Session} from './core'
 import {HEARTBEAT_MS,MAX_CLIENTS_PER_USER,MAX_STREAM_QUEUE,MAX_TOTAL_CLIENTS} from './events'
 import {stream} from './files'
-import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,modrinthProjectId,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
+import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,findServerMediaChatJar,modrinthProjectId,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
 import {readModPresentation,type ModPresentation} from './pack-presentation'
 
 type PackSubscriber={
@@ -102,6 +102,7 @@ export function pack(s:Store,route:Routes){
   mkdirSync(mods,{recursive:true})
   const cache=new Map<string,{key:string,sha256:string}>()
   const presentations=new Map<string,{value:Promise<ModPresentation>,expires:number}>()
+  let standalonePresentation:{digest:string,value:Promise<ModPresentation>}|undefined
   async function presentation(item:{sha256:string,size:number}){
     const saved=presentations.get(item.sha256)
     if(saved&&saved.expires>Date.now())return saved.value
@@ -136,19 +137,41 @@ export function pack(s:Store,route:Routes){
       const {size,mtimeMs,ctimeMs}=statSync(path)
       total+=size
       check(size>0&&size<=512*1024*1024&&total<=4*1024**3,'Проверьте размер модов.',503)
-      const key=[mtimeMs,ctimeMs,size].join('/')
-      const old=cache.get(path)
-      let sha256=old?.sha256
-      if(!sha256||old?.key!==key){
-        const digest=createHash('sha256')
-        for await(const part of createReadStream(path))digest.update(part)
-        sha256=digest.digest('hex')
-        cache.set(path,{key,sha256})
-      }
-      result.push({name,path,size,sha256,url:'/api/pack/files/'+sha256})
+      result.push(await describeJar(name,path,size,[mtimeMs,ctimeMs,size].join('/')))
     }
     return result
   }
+  async function describeJar(name:string,path:string,size:number,key:string){
+    const old=cache.get(path)
+    let sha256=old?.sha256
+    if(!sha256||old?.key!==key){
+      const digest=createHash('sha256')
+      for await(const part of createReadStream(path))digest.update(part)
+      sha256=digest.digest('hex')
+      cache.set(path,{key,sha256})
+    }
+    return {name,path,size,sha256,url:'/api/pack/files/'+sha256}
+  }
+  async function standaloneMod(){
+    const path=findServerMediaChatJar(s)
+    if(!path)return null
+    const {size,mtimeMs,ctimeMs}=statSync(path,{throwIfNoEntry:false})??{}
+    if(!size||size>512*1024*1024)return null
+    return describeJar('MediaChat.jar',path,size,[mtimeMs,ctimeMs,size].join('/'))
+  }
+  route('GET','/api/pack/mediachat',async req=>{
+    const active=session(s,req,'desktop')
+    const entry=await standaloneMod()
+    check(entry,'На сервере нет отдельной версии мода MediaChat.',404)
+    const {path,...mod}=entry
+    if(standalonePresentation?.digest!==mod.sha256){
+      standalonePresentation={digest:mod.sha256,value:readModPresentation(Bun.file(path))}
+    }
+    const metadata=await standalonePresentation.value
+    const version=metadata.version??mod.sha256.slice(0,16)
+    const neoForgeVersion=publishedPack(s,active.userId)?.neoForgeVersion??DEFAULT_NEOFORGE_VERSION
+    return {version,neoForgeVersion,mods:[{...mod,version}],files:[],optionalGroups:[]}
+  })
   route('GET','/api/pack',async req=>{
     const active=session(s,req,'desktop')
     const withOptional=new URL(req.url).searchParams.get('optional')==='1'
@@ -197,8 +220,11 @@ export function pack(s:Store,route:Routes){
   })
   route('GET','/api/pack/files/:digest',async(req,{digest})=>{
     const active=session(s,req,'desktop')
+    check(/^[a-f0-9]{64}$/.test(digest),'Файл сборки не найден.',404)
     const published=await publishedFile(s,digest,active.userId)
     if(published)return stream(req,published.path,published.name,published.kind==='mod'?'application/java-archive':published.kind==='resourcepack'||published.kind==='shader'?'application/zip':'application/octet-stream')
+    const standalone=await standaloneMod()
+    if(standalone?.sha256===digest)return stream(req,standalone.path,standalone.name,'application/java-archive')
     check(!effectivePackRelease(s,active.userId),'Версия сборки изменилась. Обновите список.',404)
     const entry=(await manifest()).find(m=>m.sha256===digest)
     check(entry,'Версия сборки изменилась. Обновите список.',404)

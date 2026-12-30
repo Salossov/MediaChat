@@ -77,6 +77,9 @@
                 <NavigationViewItem x:Name="BuildNav" Content="Сборка" Tag="build">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE7FC;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem x:Name="MediaChatNav" Content="Мод MediaChat" Tag="mediachat">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE8BD;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem x:Name="LauncherNav" Content="Лаунчер" Tag="launcher">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
@@ -210,9 +213,19 @@
                                             </ComboBox.ItemTemplate>
                                         </ComboBox>
                                     </Grid>
-                                    <local:LocationLink x:Name="ProfilePath"
-                                                        Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
-                                                        AutomationProperties.Name="Папка сборки" Visibility="Collapsed" />
+                                    <Grid x:Name="ProfileDetails" ColumnSpacing="8" Visibility="Collapsed">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <local:LocationLink Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
+                                                            AutomationProperties.Name="Папка сборки" VerticalAlignment="Center" />
+                                        <HyperlinkButton Grid.Column="1" Content="Единый вход"
+                                                         IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="ConfigureBroker" />
+                                        <HyperlinkButton Grid.Column="2" Content="Снять выбор"
+                                                         IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="ClearInstance" />
+                                    </Grid>
                                     <InfoBar x:Name="LoaderNoticeBar"
                                              IsOpen="{x:Bind Controller.ShowLoaderNotice, Mode=OneWay}"
                                              IsClosable="False"
@@ -233,9 +246,9 @@
                                         <Button x:Name="BrowseButton" Content="Выбрать папку" MinHeight="36" Click="Browse" />
                                     </StackPanel>
                                     <StackPanel x:Name="PrismImport" Spacing="6" Visibility="Collapsed">
-                                        <Button Content="Создать в Prism" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
+                                        <Button Content="{x:Bind Controller.PrismImportLabel, Mode=OneWay}" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
                                                 Click="ImportPrism" />
-                                        <TextBlock Text="MediaChat подготовит полный ZIP-архив сборки и передаст его в Prism. Прогресс импорта отображается в Prism."
+                                        <TextBlock Text="MediaChat подготовит ZIP и откроет окно импорта в выбранном лаунчере."
                                                    Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
                                     <StackPanel x:Name="ArchiveExport" Spacing="6" Visibility="Collapsed">
@@ -267,6 +280,47 @@
                                               IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="SetLivePacks">
                                         <TextBlock Text="Обновлять ресурспаки и шейдерпаки во время игры" TextWrapping="Wrap" />
                                     </CheckBox>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="MediaChatPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Мод MediaChat" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="10">
+                                    <TextBlock Text="{x:Bind Controller.MediaChatStatus, Mode=OneWay}" Style="{StaticResource SectionHeading}"
+                                               AutomationProperties.LiveSetting="Polite" />
+                                    <HyperlinkButton x:Name="MediaChatSignInHint" Content="Перейти к аккаунту" Click="OpenAccountSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="MediaChatInstanceHint" Content="Выбрать инстанс" Click="OpenBuildSection" Visibility="Collapsed" />
+                                    <StackPanel x:Name="MediaChatProfileDetails" Spacing="6" Visibility="Collapsed">
+                                        <local:LocationLink Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
+                                                            AutomationProperties.Name="Папка выбранного инстанса" />
+                                        <InfoBar x:Name="MediaChatLoaderNoticeBar"
+                                                 IsOpen="{x:Bind Controller.ShowLoaderNotice, Mode=OneWay}"
+                                                 IsClosable="False"
+                                                 Severity="{x:Bind Controller.LoaderNoticeSeverity, Mode=OneWay}"
+                                                 Title="{x:Bind Controller.LoaderNoticeTitle, Mode=OneWay}"
+                                                 Message="{x:Bind Controller.LoaderNoticeMessage, Mode=OneWay}"
+                                                 Visibility="Collapsed" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="{x:Bind Controller.MediaChatActionLabel, Mode=OneWay}"
+                                                IsEnabled="{x:Bind Controller.CanConfigureMediaChat, Mode=OneWay}"
+                                                Click="InstallMediaChat" />
+                                    </StackPanel>
+                                    <TextBlock Text="Управляет только файлом mods/MediaChat.jar в выбранном инстансе. Остальные моды, конфиги и пользовательские файлы не изменяются."
+                                               Style="{StaticResource SecondaryText}" />
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Обновления" Style="{StaticResource SectionHeading}" />
+                                    <CheckBox x:Name="AutomaticMediaChatMod" Content="{x:Bind Controller.AutomaticMediaChatLabel, Mode=OneWay}"
+                                              IsChecked="{x:Bind Controller.AutomaticMediaChat, Mode=OneWay}"
+                                              IsEnabled="{x:Bind Controller.CanToggleAutomaticMediaChat, Mode=OneWay}"
+                                              Click="SetAutomaticMediaChat" />
+                                    <TextBlock Text="Обновление выполняется только при закрытой игре и продолжается автоматически после выхода."
+                                               Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>

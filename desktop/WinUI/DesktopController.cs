@@ -64,10 +64,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool serverReady;
     private bool authenticated;
     private bool settingsOpen;
-    private bool brokerApprovalPending;
     private bool checkingUpdates;
     private string deferredPackFolder;
     private bool deferredNotified;
+    private string deferredMediaChatFolder;
+    private bool deferredMediaChatNotified;
     private bool observingGame;
     private bool gameRunning;
     private bool selectedGameRunning;
@@ -77,6 +78,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool packCheckQueued;
     private bool packUpdateAvailable;
     private bool buildInstalled;
+    private bool mediaChatCheckPending;
+    private bool mediaChatCheckQueued;
+    private bool mediaChatUpdateAvailable;
+    private bool mediaChatInstalled;
     private string recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
     private LoaderCompatibilityResult loaderCompatibility;
     private int accountGeneration;
@@ -88,6 +93,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private string accountHandle = "";
     private string accountId = "";
     private string buildStatus = "Сборка не выбрана";
+    private string mediaChatStatus = "Инстанс не выбран";
     private string javaStatus = "";
     private string javaCatalogStatus = "";
     private string installedJavaStatus = "";
@@ -138,6 +144,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string AccountHandle { get => accountHandle; private set => Set(ref accountHandle, value); }
     public string AccountId { get => accountId; private set => Set(ref accountId, value); }
     public string BuildStatus { get => buildStatus; private set => Set(ref buildStatus, value); }
+    public string MediaChatStatus { get => mediaChatStatus; private set => Set(ref mediaChatStatus, value); }
     public string JavaStatus { get => javaStatus; private set => Set(ref javaStatus, value); }
     public string JavaCatalogStatus { get => javaCatalogStatus; private set => Set(ref javaCatalogStatus, value); }
     public string InstalledJavaStatus { get => installedJavaStatus; private set => Set(ref installedJavaStatus, value); }
@@ -203,19 +210,25 @@ internal sealed class DesktopController : INotifyPropertyChanged
         _ => ""
     };
     public bool CanImportPrism => IsAuthenticated && IsReady && IsPrismLauncher;
+    public string PrismImportLabel => $"Создать в {SelectedLauncher?.Name ?? "Prism Launcher"}";
     public bool CanBrowseProfile => IsAuthenticated && IsReady;
     public bool CanInstallJava => IsReady && SelectedJavaRelease != null;
     public bool CanPlay => IsAuthenticated && IsReady && SelectedLauncher != null && (!IsInstanceLauncher || SelectedProfile?.InstanceId != null);
     public bool CanInstall => IsAuthenticated && IsReady && SelectedProfile != null;
+    public bool CanConfigureMediaChat => IsAuthenticated && IsReady && SelectedProfile != null;
     public bool CanConfigureOptional => CanInstall && !selectedGameRunning;
     public bool CanToggleAutomatic => IsAuthenticated && IsReady;
+    public bool CanToggleAutomaticMediaChat => IsAuthenticated && IsReady;
     public bool CanUpdateApp => ServerReady && IsReady;
     public bool CanToggleAutomaticApp => ServerReady && IsReady && selfUpdater.HasTrustedKeys;
     public bool Automatic => preferences.AutomaticPackUpdates ?? (session?.Folder == null || session.Automatic);
     public string AutomaticLabel => "Автоматически обновлять сборку";
+    public bool AutomaticMediaChat => preferences.AutomaticMediaChatUpdates ?? true;
+    public string AutomaticMediaChatLabel => "Автоматически обновлять мод MediaChat";
     public bool AllowLivePacks => preferences.AllowLivePacks;
     public bool IsGameRunning => gameRunning;
     public string PackActionLabel => packUpdateAvailable ? "Обновить" : buildInstalled ? "Проверить файлы" : "Установить";
+    public string MediaChatActionLabel => mediaChatUpdateAvailable ? "Обновить" : mediaChatInstalled ? "Проверить файл" : "Установить";
     public bool AutomaticAppUpdates => preferences.AutomaticAppUpdates;
     public bool CanClearLauncher => IsReady && preferences.LauncherExe != null;
     public string AppVersion
@@ -233,11 +246,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     internal bool SettingsOpen
     {
         get => settingsOpen;
-        set
-        {
-            settingsOpen = value;
-            if (value && brokerApprovalPending && !exiting) RefreshSelection();
-        }
+        set => settingsOpen = value;
     }
 
     private bool SameFolder => session?.Folder != null && EqualPath(SelectedPath, session.Folder);
@@ -273,19 +282,25 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(ExportArchiveLabel));
         Changed(nameof(ExportArchiveHint));
         Changed(nameof(CanImportPrism));
+        Changed(nameof(PrismImportLabel));
         Changed(nameof(CanBrowseProfile));
         Changed(nameof(CanInstallJava));
         Changed(nameof(LoginLabel));
         Changed(nameof(IsAuthenticated));
         Changed(nameof(CanPlay));
         Changed(nameof(CanInstall));
+        Changed(nameof(CanConfigureMediaChat));
         Changed(nameof(CanConfigureOptional));
         Changed(nameof(CanToggleAutomatic));
+        Changed(nameof(CanToggleAutomaticMediaChat));
         Changed(nameof(CanToggleAutomaticApp));
         Changed(nameof(CanUpdateApp));
         Changed(nameof(CanClearLauncher));
         Changed(nameof(Automatic));
         Changed(nameof(AutomaticLabel));
+        Changed(nameof(AutomaticMediaChat));
+        Changed(nameof(AutomaticMediaChatLabel));
+        Changed(nameof(MediaChatActionLabel));
         Changed(nameof(AllowLivePacks));
         Changed(nameof(AutomaticAppUpdates));
         Changed(nameof(AppVersion));
@@ -298,7 +313,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (shouldCheck && !timer.IsRunning) timer.Start();
         if (!shouldCheck) timer.Stop();
         var watchGame = !exiting && IsAuthenticated &&
-            (SelectedProfile != null || session?.Folder != null || launchedGameFolder != null);
+            (SelectedProfile != null || session?.Folder != null || launchedGameFolder != null || deferredMediaChatFolder != null);
         if (watchGame && !gameTimer.IsRunning) gameTimer.Start();
         if (!watchGame)
         {
@@ -306,6 +321,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             SetGameRunning(false, false);
         }
         QueuePackCheck();
+        QueueMediaChatCheck();
     }
 
     private void Connect(string origin)
@@ -354,7 +370,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             Restore();
             window.ShowSettings();
-        }, Exit, Hide);
+        }, Exit, Hide, () => !settingsOpen && !exiting);
         tray.SetStatus(null);
         window.AppWindow.Closing += (_, args) =>
         {
@@ -371,7 +387,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 return;
             }
             args.Cancel = true;
-            if (!exiting) Hide();
+            if (!exiting) window.DispatcherQueue.TryEnqueue(Hide);
         };
         window.Closed += (_, _) => DisposeOnClose();
         if (HasConfiguredOrigin || await HasSavedSessionAsync())
@@ -472,6 +488,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
                 SetLoaderCompatibility(null);
                 ResetDeferral();
+                ResetMediaChatDeferral();
                 Connect(next);
                 ReplaceLaunchers(Array.Empty<LauncherOption>(), null);
                 ReplaceProfiles(Array.Empty<Profile>(), null);
@@ -547,7 +564,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             var saveError = await DisableAutomaticAsync();
             return "Папка сборки недоступна. " + (saveError ?? "Автообновление выключено.");
         }
-        tray?.SetStatus(Automatic ? "автообновление включено" : null);
+        tray?.SetStatus(Automatic || AutomaticMediaChat ? "автообновление включено" : null);
         return Automatic ? "Автоматическое обновление сборки включено." : "Обновление только по вашей команде.";
     }
 
@@ -601,6 +618,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
         SetLoaderCompatibility(null);
         ResetDeferral();
+        ResetMediaChatDeferral();
         tray?.SetStatus(null);
         ReplaceProfiles(Array.Empty<Profile>(), null);
     }
@@ -675,9 +693,12 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (changedFolder)
         {
             SetPackAction(false, false);
+            SetMediaChatAction(false, false);
+            ResetMediaChatDeferral();
             SetGameRunning(gameRunning, false);
             SetLoaderCompatibility(null);
             RequestPackCheck();
+            RequestMediaChatCheck();
         }
         Changed(nameof(SelectedProfile));
         Changed(nameof(SelectedPath));
@@ -687,7 +708,6 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private void RefreshSelection()
     {
-        brokerApprovalPending = false;
         selectionLifetime?.Cancel();
         selectionLifetime?.Dispose();
         selectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
@@ -695,6 +715,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         var folder = SelectedProfile?.Folder;
         var current = session;
         BuildStatus = IsAuthenticated && folder != null ? "Проверяем сборку..." : "Сборка не выбрана";
+        MediaChatStatus = IsAuthenticated && folder != null ? "Проверяем мод MediaChat..." : "Инстанс не выбран";
         _ = ObserveGameAsync();
         if (!IsAuthenticated || current == null || folder == null || exiting)
         {
@@ -702,8 +723,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
             return;
         }
         _ = RefreshBuildStatusAsync(folder, storage, ct);
+        _ = RefreshMediaChatStatusAsync(folder, storage, ct);
         _ = RefreshLoaderCompatibilityAsync(SelectedProfile, recommendedNeoForgeVersion, ct);
-        _ = LoadBrokerConfigAsync(folder, current.Token, ct);
+        _ = ConfigureBrokerAsync(folder, current.Token, ct);
     }
 
     private void SetLoaderCompatibility(LoaderCompatibilityResult result)
@@ -751,7 +773,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         try
         {
-            var installed = await Task.Run(() => Installer.HasInstalledPack(folder, currentStorage.Managed(folder)), ct);
+            var installed = await Task.Run(() =>
+                Installer.HasInstalledPack(folder, currentStorage.Managed(folder), currentStorage.MediaChatManaged(folder)), ct);
             ct.ThrowIfCancellationRequested();
             SetPackAction(installed, packUpdateAvailable);
             BuildStatus = installed ? "Сборка установлена" : "Сборка не установлена";
@@ -760,6 +783,28 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             if (!ct.IsCancellationRequested)
                 BuildStatus = "Состояние сборки недоступно";
+        }
+    }
+
+    private async Task RefreshMediaChatStatusAsync(string folder, Storage currentStorage, CancellationToken ct)
+    {
+        try
+        {
+            var (text, installed) = await Task.Run(() =>
+            {
+                var state = Installer.DescribeMediaChatState(folder,
+                    currentStorage.MediaChatManaged(folder), currentStorage.Managed(folder), out var isInstalled);
+                return (state, isInstalled);
+            }, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!EqualPath(SelectedProfile?.Folder, folder)) return;
+            SetMediaChatAction(installed, mediaChatUpdateAvailable);
+            MediaChatStatus = text;
+        }
+        catch (Exception)
+        {
+            if (!ct.IsCancellationRequested && EqualPath(SelectedProfile?.Folder, folder))
+                MediaChatStatus = "Состояние мода недоступно";
         }
     }
 
@@ -777,13 +822,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             if (ct.IsCancellationRequested) return;
             packPublished = available;
-            if (available) RequestPackCheck();
+            if (available)
+            {
+                RequestPackCheck();
+            }
             else
             {
                 packCheckPending = false;
                 SetPackAction(buildInstalled, false);
                 ResetDeferral();
             }
+            RequestMediaChatCheck();
         }), ct);
     }
 
@@ -794,7 +843,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
         packEventsLifetime = null;
         packPublished = false;
         packCheckPending = false;
+        mediaChatCheckPending = false;
         SetPackAction(false, false);
+        SetMediaChatAction(false, false);
+        ResetMediaChatDeferral();
     }
 
     private void SetPackAction(bool installed, bool available)
@@ -805,11 +857,25 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(PackActionLabel));
     }
 
+    private void SetMediaChatAction(bool installed, bool available)
+    {
+        if (mediaChatInstalled == installed && mediaChatUpdateAvailable == available) return;
+        mediaChatInstalled = installed;
+        mediaChatUpdateAvailable = available;
+        Changed(nameof(MediaChatActionLabel));
+    }
+
     private void RequestPackCheck()
     {
         if (!packPublished) return;
         packCheckPending = true;
         QueuePackCheck();
+    }
+
+    private void RequestMediaChatCheck()
+    {
+        mediaChatCheckPending = true;
+        QueueMediaChatCheck();
     }
 
     private void QueuePackCheck()
@@ -822,6 +888,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
             if (!packCheckPending || !IsReady || !IsAuthenticated) return;
             packCheckPending = false;
             await RunAsync(null, CheckAnnouncedPackAsync, background: true);
+        });
+    }
+
+    private void QueueMediaChatCheck()
+    {
+        if (mediaChatCheckQueued || !mediaChatCheckPending || !IsReady || !IsAuthenticated ||
+            SelectedProfile == null) return;
+        mediaChatCheckQueued = window.DispatcherQueue.TryEnqueue(async () =>
+        {
+            mediaChatCheckQueued = false;
+            if (!mediaChatCheckPending || !IsReady || !IsAuthenticated || SelectedProfile == null) return;
+            mediaChatCheckPending = false;
+            await RunAsync(null, CheckAnnouncedMediaChatAsync, background: true, isMediaChat: true);
         });
     }
 
@@ -846,7 +925,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         var installed = session?.Folder;
         var launched = launchedGameFolder;
         var deferred = deferredPackFolder;
-        var folders = new[] { selected, installed, launched, deferred }.Where(folder => folder != null)
+        var deferredMediaChat = deferredMediaChatFolder;
+        var folders = new[] { selected, installed, launched, deferred, deferredMediaChat }.Where(folder => folder != null)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (folders.Length == 0) return;
         var account = accountGeneration;
@@ -863,11 +943,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 ResetDeferral();
                 RequestPackCheck();
             }
+            if (deferredMediaChat != null && EqualPath(deferredMediaChat, deferredMediaChatFolder) &&
+                !running.Contains(deferredMediaChat, StringComparer.OrdinalIgnoreCase))
+            {
+                ResetMediaChatDeferral();
+                RequestMediaChatCheck();
+            }
         }
         finally { observingGame = false; }
     }
 
-    private async Task LoadBrokerConfigAsync(string folder, string token, CancellationToken ct)
+    private async Task<string> ConfigureBrokerAsync(string folder, string token, CancellationToken ct, bool askForApproval = false)
     {
         var connection = api;
         var currentBroker = broker;
@@ -877,7 +963,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             ct.ThrowIfCancellationRequested();
             brokerConfig = config;
             if (string.IsNullOrWhiteSpace(config.api) || string.IsNullOrWhiteSpace(config.networkId) ||
-                !EqualPath(Api.NormalizeOrigin(config.api), connection.Origin)) return;
+                !EqualPath(Api.NormalizeOrigin(config.api), connection.Origin))
+                return askForApproval ? "Единый вход для этого сервера недоступен." : null;
             var alreadyConfigured = await Task.Run(() =>
             {
                 var path = Path.Combine(folder, "config", Broker.ConfigName);
@@ -887,27 +974,28 @@ internal sealed class DesktopController : INotifyPropertyChanged
             }, ct);
             if (!alreadyConfigured)
             {
-                if (!settingsOpen)
-                {
-                    brokerApprovalPending = true;
-                    return;
-                }
+                if (!askForApproval) return null;
                 var details = new StackPanel { Spacing = 8, Children =
                 {
                     DialogText("Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?"),
                     new LocationLink { Location = folder }
                 } };
                 if (!await ConfirmAsync("Доверенная сборка", details, ct))
-                    return;
+                    return "Настройка единого входа отменена.";
             }
             ct.ThrowIfCancellationRequested();
             await Task.Run(() => currentBroker.Configure(folder, connection.Origin, config.networkId, config.trustedServers), ct);
+            return askForApproval ? "Единый вход подключен." : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            if (!ct.IsCancellationRequested) Status = "Не удалось передать настройки доверенной сети в сборку. " + ex.Message;
+            if (askForApproval) throw;
+            return null;
         }
-        catch (Exception) { }
+        catch (Exception ex)
+        {
+            return askForApproval ? "Не удалось настроить единый вход. " + ex.Message : null;
+        }
     }
 
     private static string Roaming => Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -989,6 +1077,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
             await RememberInstanceAsync(profile, ct);
             return "Инстанс выбран.";
         });
+
+    internal Task ClearInstanceAsync() => !CanInstall ? Task.CompletedTask :
+        RunAsync("Сбрасываем выбор инстанса...", async ct =>
+        {
+            var next = preferences.Copy();
+            next.InstanceFolder = "";
+            await SavePreferencesAsync(next, ct);
+            SelectProfile(null);
+            return "Выбор инстанса сброшен.";
+        });
+
+    internal Task ConfigureSelectedBrokerAsync() => !CanInstall ? Task.CompletedTask :
+        RunAsync("Проверяем настройки единого входа...", ct =>
+            ConfigureBrokerAsync(SelectedPath, session.Token, ct, askForApproval: true));
 
     private async Task RememberInstanceAsync(Profile profile, CancellationToken ct)
     {
@@ -1077,7 +1179,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private async Task SaveLauncherAsync(string launcher, CancellationToken ct, LauncherOption known = null)
     {
-        var instance = EqualPath(launcher, SelectedLauncher?.ExecutablePath) ? SelectedPath : null;
+        var instance = EqualPath(launcher, SelectedLauncher?.ExecutablePath) ? SelectedPath : "";
         var next = preferences.Copy();
         next.LauncherExe = launcher;
         next.InstanceFolder = instance;
@@ -1200,23 +1302,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
         });
 
     internal Task ImportPrismAsync() => !CanImportPrism ? Task.CompletedTask :
-        RunAsync("Получаем описание сборки для Prism...", async ct =>
+        RunAsync("Получаем описание сборки...", async ct =>
         {
             var launcher = SelectedLauncher;
-            Pack manifest;
-            try
-            {
-                manifest = await FetchManifestAsync(session.Token, ct);
-            }
-            catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized)
-            {
-                throw;
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                return await OfferDirectFolderInstallAsync(
-                    $"Не удалось получить описание сборки для Prism Launcher: {ex.Message}", null, null, ct);
-            }
+            var manifest = await FetchManifestAsync(session.Token, ct);
 
             string[] selectedOptional = null;
             if (manifest.optionalGroups?.Length > 0)
@@ -1226,10 +1315,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     var connection = api;
                     var accountToken = session.Token;
-                    Status = "Выберите необязательные моды для Prism.";
+                    Status = "Выберите необязательные моды.";
                     var picked = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups,
                         Array.Empty<string>(), ct, (mod, token) => connection.ModIcon(mod, accountToken, token));
-                    if (picked == null) return "Импорт в Prism отменен.";
+                    if (picked == null) return $"Импорт в {launcher.Name} отменен.";
                     selectedOptional = picked;
                 }
                 finally { dialogs.Release(); }
@@ -1246,7 +1335,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 try
                 {
-                    Status = "Готовим полный архив сборки для Prism...";
+                    Status = $"Готовим полный архив сборки для {launcher.Name}...";
                     ReportProgress(OperationProgress.Indeterminate(), force: true);
                     var javaPath = JabbaJava.FindJava21(storageRoot, preferences.Java21Path);
                     exported = await Task.Run(() => PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip, zip, pack,
@@ -1265,23 +1354,31 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
-                        $"Не удалось подготовить архив для Prism Launcher: {ex.Message}", pack, selectedOptional, ct);
+                        $"Не удалось подготовить архив для {launcher.Name}: {ex.Message}", pack, selectedOptional, ct);
                 }
 
                 ct.ThrowIfCancellationRequested();
-                opened = StartProcess(MediaChat.Profiles.ImportPrism(launcher, exported.Path));
+                using var process = Process.Start(MediaChat.Profiles.ImportPrism(launcher, exported.Path));
+                opened = process != null;
                 if (!opened)
                 {
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
-                        "Не удалось открыть импорт Prism Launcher.", pack, selectedOptional, ct);
+                        $"Не удалось открыть импорт в {launcher.Name}.", pack, selectedOptional, ct);
                 }
 
-                Status = "Подтвердите импорт в Prism Launcher. Прогресс импорта отображается в Prism.";
+                Status = $"Подтвердите импорт в {launcher.Name}.";
                 ReportProgress(OperationProgress.Indeterminate(), force: true);
                 var wait = Stopwatch.StartNew();
                 while (wait.Elapsed < TimeSpan.FromMinutes(2))
                 {
+                    if (process.HasExited && process.ExitCode != 0)
+                    {
+                        opened = false;
+                        ResetProgress();
+                        return await OfferDirectFolderInstallAsync(
+                            $"{launcher.Name} завершил запуск импорта с кодом {process.ExitCode}.", pack, selectedOptional, ct);
+                    }
                     var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, launcher, ct);
                     var created = profiles.FirstOrDefault(profile =>
                     {
@@ -1299,7 +1396,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         var receipt = exported.ToReceipt();
                         var preview = await Task.Run(() => Installer.PreviewExportAdoption(created.Folder, receipt), ct);
                         var details = new StackPanel { Spacing = 6 };
-                        details.Children.Add(DialogText($"Инстанс MediaChat (версия {receipt.PackVersion}) создан в Prism."));
+                        details.Children.Add(DialogText($"Инстанс MediaChat (версия {receipt.PackVersion}) создан в {launcher.Name}."));
                         details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
                         if (preview.PreservedModified > 0)
                             details.Children.Add(DialogText($"Измененных или ручных (будут сохранены): {preview.PreservedModified}"));
@@ -1307,19 +1404,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
                             details.Children.Add(DialogText($"Отсутствующих файлов: {preview.Missing}"));
                         details.Children.Add(DialogText("Добавить совпадающие файлы под управление MediaChat для автоматических обновлений? " +
                             "Измененные и ручные моды останутся без изменений."));
-                        if (await ConfirmAsync("Инстанс создан в Prism", details, ct, "Управлять файлами"))
+                        if (await ConfirmAsync("Инстанс создан", details, ct, "Управлять файлами"))
                         {
                             var adopted = await Task.Run(() => Installer.AdoptExportReceipt(storage, created.Folder, receipt), ct);
                             await SaveSessionAsync(created.Folder, Automatic, CancellationToken.None);
                             ResetDeferral();
+                            var network = await ConfigureBrokerAsync(created.Folder, session.Token, ct, askForApproval: true);
                             RefreshSelection();
-                            return $"Инстанс создан в Prism. Под управлением MediaChat файлов: {adopted.Matched.Count}.";
+                            return $"Инстанс создан в {launcher.Name}. Под управлением MediaChat файлов: {adopted.Matched.Count}. {network}";
                         }
-                        return "Инстанс создан в Prism. Файлы оставлены как ручные.";
+                        return $"Инстанс создан в {launcher.Name}. Файлы оставлены как ручные.";
                     }
                     await Task.Delay(TimeSpan.FromSeconds(1), ct);
                 }
-                return "Prism еще не подтвердил импорт. После завершения обновите список инстансов и нажмите «Установить» для привязки файлов.";
+                return $"{launcher.Name} еще не подтвердил импорт. После завершения обновите список инстансов и нажмите «Установить» для привязки файлов.";
             }
             finally
             {
@@ -1485,8 +1583,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
             await SavePreferencesAsync(next, ct);
             if (!enabled) ResetDeferral();
             else RequestPackCheck();
-            tray?.SetStatus(enabled ? "автообновление включено" : null);
+            tray?.SetStatus(enabled || AutomaticMediaChat ? "автообновление включено" : null);
             return enabled ? "Обновления включены." : "Обновления отключены.";
+        });
+
+    internal Task SetAutomaticMediaChatAsync(bool enabled) => !CanToggleAutomaticMediaChat || enabled == AutomaticMediaChat
+        ? Task.CompletedTask : RunAsync("Настраиваем обновление мода MediaChat...", async ct =>
+        {
+            var next = preferences.Copy();
+            next.AutomaticMediaChatUpdates = enabled;
+            await SavePreferencesAsync(next, ct);
+            if (!enabled) ResetMediaChatDeferral();
+            else RequestMediaChatCheck();
+            tray?.SetStatus(Automatic || enabled ? "автообновление включено" : null);
+            return enabled ? "Автообновление мода MediaChat включено." : "Автообновление мода MediaChat отключено.";
         });
 
     internal Task SetAllowLivePacksAsync(bool enabled) => !IsReady || enabled == AllowLivePacks ? Task.CompletedTask :
@@ -1558,7 +1668,6 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private async Task<Pack> FetchManifestAsync(string token, CancellationToken ct)
     {
         var manifest = await api.Manifest(token, ct);
-        Installer.Validate(manifest);
         UpdateRecommendedNeoForge(manifest);
         return manifest;
     }
@@ -1584,8 +1693,127 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (blocked != null) throw new GameRunningException(blocked);
     }
 
+    internal Task InstallMediaChatAsync() => !CanConfigureMediaChat ? Task.CompletedTask :
+        RunAsync("Получаем описание мода MediaChat...", async ct =>
+        {
+            var folder = SelectedPath;
+            await CheckInstallFolderAsync(folder, ct);
+            Pack pack;
+            try { pack = await api.MediaChatManifest(session.Token, ct); }
+            catch (ApiError ex) when (ex.Status == HttpStatusCode.NotFound)
+            { return "Мод MediaChat недоступен на сервере."; }
+            if (pack.mods.Length == 0) return "Мод MediaChat недоступен на сервере.";
+            UpdateRecommendedNeoForge(pack);
+            var relative = Installer.RelativePath(pack.mods[0], true);
+            var details = new StackPanel { Spacing = 6 };
+            details.Children.Add(DialogText($"Версия {pack.version}"));
+            var profile = EqualPath(SelectedProfile?.Folder, folder)
+                ? SelectedProfile
+                : new Profile("", folder, SelectedLauncher?.ExecutablePath);
+            var compat = await Task.Run(() => LoaderCompatibility.Check(profile, PackArchive.ResolveNeoForgeVersion(pack)), ct);
+            if (EqualPath(SelectedProfile?.Folder, folder))
+                SetLoaderCompatibility(compat);
+            if (compat.NeedsWarning)
+                details.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    IsClosable = false,
+                    Severity = compat.IsMismatch ? InfoBarSeverity.Warning : InfoBarSeverity.Informational,
+                    Title = compat.Title,
+                    Message = compat.Message
+                });
+            details.Children.Add(new LocationLink { Location = Path.Combine(folder, relative), Caption = relative });
+            details.Children.Add(DialogText("Папка инстанса"));
+            details.Children.Add(new LocationLink { Location = folder });
+            details.Children.Add(DialogText("Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. " +
+                "Будет изменен только файл mods/MediaChat.jar; остальные моды, конфиги и пользовательские файлы не затрагиваются."));
+            var title = mediaChatInstalled ? "Обновление мода MediaChat" : "Установка мода MediaChat";
+            var accept = mediaChatInstalled ? "Обновить" : "Установить";
+            if (!await ConfirmAsync(title, details, ct, accept))
+                return "Установка отменена.";
+            await CheckInstallFolderAsync(folder, ct);
+            Status = "Проверяем файл и устанавливаем мод MediaChat...";
+            ReportProgress(OperationProgress.Indeterminate(), force: true);
+            var result = await Task.Run(() => installer.InstallMediaChat(folder, pack, session.Token, ct,
+                progress => ReportProgress(progress)), ct);
+            ResetProgress();
+            ResetMediaChatDeferral();
+            if (EqualPath(SelectedProfile?.Folder, folder))
+            {
+                SetMediaChatAction(mediaChatInstalled, false);
+                _ = RefreshMediaChatStatusAsync(folder, storage, selectionLifetime?.Token ?? originLifetime.Token);
+            }
+            return result;
+        }, isMediaChat: true);
+
     private Task<bool> HasPendingPackChangesAsync(string folder, Pack pack, CancellationToken ct, bool liveOnly = false) =>
-        Task.Run(() => Installer.HasPendingChanges(folder, pack, storage.Managed(folder), liveOnly), ct);
+        Task.Run(() => Installer.HasPendingChanges(folder, pack, storage.Managed(folder), liveOnly,
+            storage.MediaChatManaged(folder)), ct);
+
+    private async Task<string> CheckAnnouncedMediaChatAsync(CancellationToken ct)
+    {
+        var target = SelectedProfile?.Folder;
+        if (target == null) return null;
+        Pack pack;
+        try { pack = await api.MediaChatManifest(session.Token, ct); }
+        catch (ApiError ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            SetMediaChatAction(mediaChatInstalled, false);
+            ResetMediaChatDeferral();
+            return null;
+        }
+        if (pack.mods.Length == 0)
+        {
+            SetMediaChatAction(mediaChatInstalled, false);
+            ResetMediaChatDeferral();
+            return null;
+        }
+        try
+        {
+            var (mediaChatManaged, packManaged) = await Task.Run(() =>
+                (storage.MediaChatManaged(target), storage.Managed(target)), ct);
+            if (!Installer.IsMediaChatTracked(mediaChatManaged, packManaged))
+            {
+                if (EqualPath(SelectedProfile?.Folder, target))
+                    SetMediaChatAction(mediaChatInstalled, false);
+                ResetMediaChatDeferral();
+                return null;
+            }
+            var pending = await Task.Run(() =>
+                Installer.HasPendingMediaChatChanges(target, pack, mediaChatManaged, packManaged), ct);
+            if (EqualPath(SelectedProfile?.Folder, target))
+                SetMediaChatAction(mediaChatInstalled, pending);
+            if (!pending || !AutomaticMediaChat)
+            {
+                ResetMediaChatDeferral();
+                return null;
+            }
+            if (await Task.Run(() => GameProcess.IsRunning(target), ct))
+            {
+                deferredMediaChatFolder = target;
+                return null;
+            }
+            var result = await Task.Run(() => installer.InstallMediaChat(target, pack, session.Token, ct,
+                progress => ReportProgress(progress)), ct);
+            ResetMediaChatDeferral();
+            if (EqualPath(SelectedProfile?.Folder, target))
+            {
+                SetMediaChatAction(mediaChatInstalled, false);
+                _ = RefreshMediaChatStatusAsync(target, storage, selectionLifetime?.Token ?? originLifetime.Token);
+            }
+            return result;
+        }
+        catch (GameRunningException)
+        {
+            if (AutomaticMediaChat) deferredMediaChatFolder = target;
+            throw;
+        }
+        catch (IOException) when (GameProcess.IsRunning(target))
+        {
+            if (AutomaticMediaChat) deferredMediaChatFolder = target;
+            throw new GameRunningException("Обновление мода MediaChat продолжится после выхода из игры.");
+        }
+    }
 
     private async Task<string> CheckAnnouncedPackAsync(CancellationToken ct)
     {
@@ -1611,7 +1839,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     if (managed.Count == 0) return false;
                     var known = storage.LoadOptionalGroups(selected) ?? OptionalMods.InferLegacy(manifest, storage, selected);
                     var selectedPack = OptionalMods.Select(manifest, known);
-                    return GameProcess.IsRunning(selected) || Installer.HasPendingChanges(selected, selectedPack, managed);
+                    return GameProcess.IsRunning(selected) ||
+                        Installer.HasPendingChanges(selected, selectedPack, managed, false, storage.MediaChatManaged(selected));
                 }, ct);
                 SetPackAction(buildInstalled, packPublished && hasUpdate);
             }
@@ -1761,6 +1990,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (EqualPath(SelectedProfile?.Folder, folder))
         {
             SetPackAction(buildInstalled, liveOnly && packPublished);
+            if (!background && !liveOnly)
+                result += " " + await ConfigureBrokerAsync(folder, session.Token, ct, askForApproval: true);
             RefreshSelection();
         }
         return result;
@@ -1859,7 +2090,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     private async Task RunAsync(string progress, Func<CancellationToken, Task<string>> action, bool background = false,
-        bool originSwitch = false)
+        bool originSwitch = false, bool isMediaChat = false)
     {
         if (exiting || IsBusy || switchingOrigin && !originSwitch) return;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1887,9 +2118,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
             if (exiting) return;
             Status = ex.Message;
             tray?.SetStatus("обновление отложено (закройте игру)");
-            if (background && !window.AppWindow.IsVisible && !deferredNotified)
+            var alreadyNotified = isMediaChat ? deferredMediaChatNotified : deferredNotified;
+            if (background && !window.AppWindow.IsVisible && !alreadyNotified)
             {
-                deferredNotified = true;
+                if (isMediaChat) deferredMediaChatNotified = true;
+                else deferredNotified = true;
                 tray?.Notify(ex.Message);
             }
         }
@@ -1929,12 +2162,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
         deferredNotified = false;
     }
 
+    private void ResetMediaChatDeferral()
+    {
+        deferredMediaChatFolder = null;
+        deferredMediaChatNotified = false;
+    }
+
     internal void Cancel() => active?.Cancel();
 
     internal void Restore()
     {
         if (exiting) return;
-        window.AppWindow.Show();
+        if (!window.AppWindow.IsVisible) window.AppWindow.Show(activateWindow: false);
         if (window.AppWindow.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
             presenter.Restore();
         window.Activate();

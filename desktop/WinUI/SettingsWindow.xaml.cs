@@ -47,8 +47,12 @@ public sealed partial class SettingsWindow : Window
         Shell.Loaded += (_, _) =>
         {
             var root = Shell.XamlRoot;
-            root.Changed += (_, _) => SetMinimumSize(
-                DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea, root.RasterizationScale);
+            root.Changed += (_, _) => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!closed && MainWindow.IsWindowReadyForLayout(this))
+                    SetMinimumSize(DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea,
+                        root.RasterizationScale);
+            });
         };
         AppWindow.Closing += (_, args) =>
         {
@@ -73,7 +77,7 @@ public sealed partial class SettingsWindow : Window
 
     internal void Restore()
     {
-        AppWindow.Show();
+        if (!AppWindow.IsVisible) AppWindow.Show(activateWindow: false);
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore();
         Activate();
@@ -93,6 +97,7 @@ public sealed partial class SettingsWindow : Window
             "connection" => ConnectionPane,
             "account" => AccountPane,
             "build" => BuildPane,
+            "mediachat" => MediaChatPane,
             "launcher" => LauncherPane,
             _ => UpdatesPane
         };
@@ -175,12 +180,18 @@ public sealed partial class SettingsWindow : Window
         RefreshJavaControls();
         BuildSignInHint.Visibility = Controller.IsAuthenticated ? Visibility.Collapsed : Visibility.Visible;
         BuildLauncherHint.Visibility = Controller.IsAuthenticated && !launcherSelected ? Visibility.Visible : Visibility.Collapsed;
+        MediaChatSignInHint.Visibility = Controller.IsAuthenticated ? Visibility.Collapsed : Visibility.Visible;
+        MediaChatInstanceHint.Visibility = Controller.IsAuthenticated && string.IsNullOrEmpty(Controller.SelectedPath)
+            ? Visibility.Visible : Visibility.Collapsed;
+        MediaChatProfileDetails.Visibility = Controller.IsAuthenticated && !string.IsNullOrEmpty(Controller.SelectedPath)
+            ? Visibility.Visible : Visibility.Collapsed;
+        MediaChatLoaderNoticeBar.Visibility = Controller.ShowLoaderNotice ? Visibility.Visible : Visibility.Collapsed;
         AccountAction.IsEnabled = Controller.IsReady && Controller.ServerReady;
         AccountHandleText.Visibility = Controller.IsAuthenticated && !string.IsNullOrEmpty(Controller.AccountHandle)
             ? Visibility.Visible : Visibility.Collapsed;
         AccountIdPanel.Visibility = Controller.IsAuthenticated && !string.IsNullOrEmpty(Controller.AccountId)
             ? Visibility.Visible : Visibility.Collapsed;
-        ProfilePath.Visibility = string.IsNullOrEmpty(Controller.SelectedPath) ? Visibility.Collapsed : Visibility.Visible;
+        ProfileDetails.Visibility = string.IsNullOrEmpty(Controller.SelectedPath) ? Visibility.Collapsed : Visibility.Visible;
         LoaderNoticeBar.Visibility = Controller.ShowLoaderNotice ? Visibility.Visible : Visibility.Collapsed;
         var hasLauncherPath = !string.IsNullOrEmpty(Controller.SelectedLauncher?.ExecutablePath);
         LauncherPathLink.Visibility = hasLauncherPath ? Visibility.Visible : Visibility.Collapsed;
@@ -352,16 +363,20 @@ public sealed partial class SettingsWindow : Window
     private async void Browse(object sender, RoutedEventArgs args) => await Controller.BrowseAsync();
     private async void DiscoverLaunchers(object sender, RoutedEventArgs args) => await Controller.DiscoverLaunchersAsync();
     private async void ImportPrism(object sender, RoutedEventArgs args) => await Controller.ImportPrismAsync();
+    private async void ConfigureBroker(object sender, RoutedEventArgs args) => await Controller.ConfigureSelectedBrokerAsync();
+    private async void ClearInstance(object sender, RoutedEventArgs args) => await Controller.ClearInstanceAsync();
     private async void ExportArchive(object sender, RoutedEventArgs args) => await Controller.ExportArchiveAsync();
     private async void InstallJava(object sender, RoutedEventArgs args) => await Controller.InstallJavaAsync();
     private async void Play(object sender, RoutedEventArgs args) => await Controller.PlayAsync();
     private async void Install(object sender, RoutedEventArgs args) => await Controller.InstallAsync();
+    private async void InstallMediaChat(object sender, RoutedEventArgs args) => await Controller.InstallMediaChatAsync();
     private async void ConfigureOptional(object sender, RoutedEventArgs args) => await Controller.ConfigureOptionalAsync();
     private async void ChooseLauncher(object sender, RoutedEventArgs args) => await Controller.ChooseLauncherAsync();
     private async void ClearLauncher(object sender, RoutedEventArgs args) => await Controller.ClearLauncherAsync();
     private async void CheckAppUpdate(object sender, RoutedEventArgs args) => await Controller.CheckAppUpdateAsync();
     private void Cancel(object sender, RoutedEventArgs args) => Controller.Cancel();
     private void OpenAccountSection(object sender, RoutedEventArgs args) => Navigation.SelectedItem = AccountNav;
+    private void OpenBuildSection(object sender, RoutedEventArgs args) => Navigation.SelectedItem = BuildNav;
     private void OpenLauncherSection(object sender, RoutedEventArgs args) => Navigation.SelectedItem = LauncherNav;
 
     private async void SelectLauncher(object sender, SelectionChangedEventArgs args)
@@ -383,6 +398,12 @@ public sealed partial class SettingsWindow : Window
     {
         await Controller.SetAutomaticAsync(AutomaticMods.IsChecked == true);
         AutomaticMods.IsChecked = Controller.Automatic;
+    }
+
+    private async void SetAutomaticMediaChat(object sender, RoutedEventArgs args)
+    {
+        await Controller.SetAutomaticMediaChatAsync(AutomaticMediaChatMod.IsChecked == true);
+        AutomaticMediaChatMod.IsChecked = Controller.AutomaticMediaChat;
     }
 
     private async void SetLivePacks(object sender, RoutedEventArgs args)

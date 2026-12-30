@@ -64,6 +64,9 @@ internal static class Tests
     {
         internal readonly Dictionary<string, string> Data = new();
         internal Pack Manifest;
+        internal Pack MediaChatManifest;
+        internal HttpStatusCode MediaChatStatus;
+        internal int MediaChatRequests;
         internal Action DuringDownload;
         internal string Link = Origin + "/?device=ABCD";
         internal int Polls, Downloads, Reports, Logouts;
@@ -96,6 +99,11 @@ internal static class Tests
                     break;
                 case "/api/me": reply = "{\"id\":\"7\",\"name\":\"Игрок\"}"; break;
                 case "/api/pack": reply = Encoding.UTF8.GetString(Json.Encode(Manifest)); break;
+                case "/api/pack/mediachat":
+                    MediaChatRequests++;
+                    if (MediaChatStatus != 0) return new HttpResponseMessage(MediaChatStatus);
+                    reply = Encoding.UTF8.GetString(Json.Encode(MediaChatManifest));
+                    break;
                 case "/api/reports":
                     Reports++;
                     LastReport = Json.Decode<Dictionary<string, string>>(Encoding.UTF8.GetBytes(body))["text"];
@@ -110,7 +118,9 @@ internal static class Tests
                     Downloads++;
                     DuringDownload?.Invoke();
                     var hash = path.Substring("/api/pack/files/".Length);
-                    var file = Manifest?.mods?.Concat(Manifest.files ?? Array.Empty<Mod>())
+                    var file = (Manifest?.mods ?? Array.Empty<Mod>())
+                        .Concat(Manifest?.files ?? Array.Empty<Mod>())
+                        .Concat(MediaChatManifest?.mods ?? Array.Empty<Mod>())
                         .FirstOrDefault(m => string.Equals(m.sha256, hash, StringComparison.OrdinalIgnoreCase));
                     reply = Data[file?.name ?? hash];
                     break;
@@ -256,6 +266,27 @@ internal static class Tests
         var modInFiles = Item("extra.jar", "safe");
         modInFiles.path = "mods/extra.jar";
         await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(BundleWith(new[] { Item("core.jar", "core") }, modInFiles))));
+        var legacyPack = BundleWith(new[] { Item("core.jar", "core") }, new[]
+        {
+            "config/jei/world/local/New World (1)/lookupHistory.json",
+            "config/jei/world/local/Новый мир/lookupHistory.json",
+            "config/spark/tmp-client/about.txt",
+            "config/spark/tmp/about.txt",
+            nested.path
+        }.Select(path =>
+        {
+            var file = Item(Path.GetFileName(path), "fixture");
+            file.path = path;
+            return file;
+        }).ToArray());
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(legacyPack)));
+        var prepared = Installer.PreparePublishedPack(legacyPack);
+        Assert(prepared.files.Single().path == nested.path && prepared.mods.Single().name == "core.jar",
+            "legacy JEI and Spark files are excluded while preparing a published pack");
+        var unsafeFile = Item("lookupHistory.json", "fixture");
+        unsafeFile.path = "config/jei/world/local/../lookupHistory.json";
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.PreparePublishedPack(
+            BundleWith(Array.Empty<Mod>(), unsafeFile))));
         foreach (var badPath in new[] {
                      "mods/sub/a.jar", "config/../outside.toml", "config/%2e%2e/x.toml",
                      "resourcepacks/sub/pack.zip", "shaderpacks/pack.jar", "other/file.toml",
@@ -554,6 +585,45 @@ internal static class Tests
         try { canceled.GetAwaiter().GetResult(); }
         catch (OperationCanceledException) { }
         Assert(canceled.IsCanceled, "cancel pending profile search");
+
+        var elyRoot = Make("ElyPrismLauncher");
+        var elyExe = Stub(Make("Ely binaries"), "elyprismlauncher.exe");
+        var elyGame = Make(@"ElyPrismLauncher\Custom Instances\Ely pack\minecraft");
+        File.WriteAllText(Path.Combine(elyRoot, "elyprismlauncher.cfg"), "InstanceDir=Custom Instances");
+        var pineExe = Stub(Make("PineconeMC"), "pineconemc.exe");
+        var pineRoot = Make(@"PineconeMC\UserData");
+        var pineGame = Make(@"PineconeMC\UserData\Migrated Instances\Pinecone pack\minecraft");
+        File.WriteAllText(Path.Combine(pineRoot, "elyprismlauncher.cfg"), "InstanceDir=Migrated Instances");
+        var freesmRoot = Make("FreesmLauncher");
+        var freesmExe = Stub(freesmRoot, "freesmlauncher.exe");
+        var freesmGame = Make(@"FreesmLauncher\Games\Freesm pack\.minecraft");
+        File.WriteAllText(Path.Combine(freesmRoot, "freesmlauncher.cfg"), "InstanceDir=Games");
+        var archive = Path.Combine(portable, "pack to import.zip");
+        File.WriteAllBytes(archive, Array.Empty<byte>());
+
+        foreach (var (exe, dataRoot, gameFolder, title) in new[]
+        {
+            (elyExe, elyRoot, elyGame, "Ely Prism Launcher"),
+            (pineExe, pineRoot, pineGame, "PineconeMC"),
+            (freesmExe, freesmRoot, freesmGame, "Freesm Launcher")
+        })
+        {
+            var launchers = Profiles.FindLaunchersAsync(roaming, exe, CT).GetAwaiter().GetResult();
+            var launcher = launchers.Single(x => x.ExecutablePath == exe);
+            Assert(launcher.Name == title && launcher.Root == dataRoot && launcher.SupportsImport &&
+                LauncherFormats.ForLauncher(launcher) == LauncherArchiveFormat.PrismZip, title + " launcher discovery and ZIP format");
+            var instance = Profiles.FindForLauncherAsync(roaming, launcher, CT).GetAwaiter().GetResult().Single();
+            Assert(instance.Folder == gameFolder && instance.LauncherExe == exe, title + " launcher-specific instance directory");
+            var instanceId = Path.GetFileName(Path.GetDirectoryName(gameFolder));
+            Assert(Profiles.StartInfo(instance).Arguments == $"--dir \"{dataRoot}\" --launch \"{instanceId}\"",
+                title + " direct instance command");
+            var import = Profiles.ImportPrism(launcher, archive);
+            Assert(import.FileName == exe && !import.UseShellExecute &&
+                import.Arguments == $"--dir \"{dataRoot}\" --import \"{archive}\"", title + " import command");
+        }
+        var automaticallyDetected = Profiles.FindLaunchersAsync(roaming, null, CT).GetAwaiter().GetResult();
+        Assert(automaticallyDetected.Any(x => x.ExecutablePath == pineExe) &&
+            automaticallyDetected.Any(x => x.ExecutablePath == freesmExe), "discover PineconeMC and Freesm from known install directories");
     }
 
     private static async Task Report(string root)
@@ -1376,6 +1446,183 @@ internal static class Tests
         }
     }
 
+    private static async Task MediaChatModUpdates(string root)
+    {
+        // Preferences default to null (treated as true) and preserve explicit true/false choices
+        var prefStore = new Storage(Path.Combine(root, "mc-prefs"), Origin);
+        Assert(prefStore.LoadPreferences().AutomaticMediaChatUpdates == null,
+            "new preferences leave AutomaticMediaChatUpdates unset (default on)");
+        prefStore.RememberPreferences(new DesktopPreferences { AutomaticMediaChatUpdates = false });
+        Assert(prefStore.LoadPreferences().AutomaticMediaChatUpdates == false,
+            "saved false preference for MediaChat auto-updates is preserved");
+        prefStore.RememberPreferences(new DesktopPreferences { AutomaticMediaChatUpdates = true });
+        Assert(prefStore.LoadPreferences().AutomaticMediaChatUpdates == true,
+            "saved true preference for MediaChat auto-updates is preserved");
+
+        // API route contract, validation, and 404 fallback
+        var server = new Fake();
+        using var api = new Api(Origin, server);
+        var mcV1 = Item("MediaChat.jar", "mc-v1");
+        mcV1.path = "mods/MediaChat.jar";
+        var mcV2 = Item("MediaChat.jar", "mc-v2");
+        mcV2.path = "mods/MediaChat.jar";
+        var otherV1 = Item("other.jar", "other-v1");
+        otherV1.path = "mods/other.jar";
+        var otherV2 = Item("other.jar", "other-v2");
+        otherV2.path = "mods/other.jar";
+        var cfgV1 = Item("client.toml", "cfg-v1");
+        cfgV1.path = "config/client.toml";
+        server.Data["MediaChat.jar"] = "mc-v1";
+        server.Data["other.jar"] = "other-v1";
+        server.Data["client.toml"] = "cfg-v1";
+
+        server.MediaChatManifest = new Pack { version = "mc-1", mods = new[] { mcV1 } };
+        var fetched = await api.MediaChatManifest(Token, CT);
+        Assert(fetched.version == "mc-1" && fetched.mods.Single().sha256 == mcV1.sha256 && server.MediaChatRequests == 1,
+            "MediaChatManifest uses /api/pack/mediachat when available");
+
+        // Reject invalid scoped manifests (wrong jar name, extra mod, extra files)
+        server.MediaChatManifest = new Pack { version = "bad", mods = new[] { otherV1 } };
+        await Reject<InvalidDataException>(() => api.MediaChatManifest(Token, CT));
+        server.MediaChatManifest = new Pack { version = "bad", mods = new[] { mcV1, otherV1 } };
+        await Reject<InvalidDataException>(() => api.MediaChatManifest(Token, CT));
+        server.MediaChatManifest = new Pack { version = "bad", mods = new[] { mcV1 }, files = new[] { cfgV1 } };
+        await Reject<InvalidDataException>(() => api.MediaChatManifest(Token, CT));
+
+        // 404 fallback to /api/pack?optional=1 extracts only mods/MediaChat.jar
+        server.MediaChatStatus = HttpStatusCode.NotFound;
+        server.Manifest = BundleWith(new[] { otherV1, mcV1 }, cfgV1);
+        var fallback = await api.MediaChatManifest(Token, CT);
+        Assert(fallback.mods.Length == 1 && fallback.mods[0].sha256 == mcV1.sha256 &&
+            (fallback.files?.Length ?? 0) == 0, "404 fallback extracts only mods/MediaChat.jar");
+        server.Manifest = BundleWith(new[] { otherV1 }, cfgV1);
+        await Reject<ApiError>(() => api.MediaChatManifest(Token, CT));
+        server.MediaChatStatus = HttpStatusCode.InternalServerError;
+        server.Manifest = BundleWith(new[] { otherV1, mcV1 }, cfgV1);
+        await Reject<ApiError>(() => api.MediaChatManifest(Token, CT));
+        server.MediaChatStatus = 0;
+
+        // Fresh instance: scoped install does not mark full pack installed and leaves .mods untouched
+        var state = Path.Combine(root, "mc-state");
+        var store = new Storage(state, Origin);
+        var fresh = Directory.CreateDirectory(Path.Combine(root, "mc-fresh")).FullName;
+        var installer = new Installer(store, api, _ => null);
+        server.MediaChatManifest = new Pack { version = "mc-1", mods = new[] { mcV1 } };
+        server.Data["MediaChat.jar"] = "mc-v1";
+        await installer.InstallMediaChat(fresh, server.MediaChatManifest, Token, CT);
+        Assert(File.ReadAllText(Path.Combine(fresh, "mods", "MediaChat.jar")) == "mc-v1" &&
+            store.Managed(fresh).Count == 0 && !Installer.HasInstalledPack(fresh, store.Managed(fresh), store.MediaChatManaged(fresh)) &&
+            Installer.DescribeMediaChatState(fresh, store.MediaChatManaged(fresh), store.Managed(fresh), out var freshInstalled) == "Мод установлен" &&
+            freshInstalled, "scoped install manages MediaChat separately from full pack");
+        Assert(new Storage(state, "https://other.example.invalid").MediaChatManaged(fresh).Count == 0,
+            "MediaChat ledger is scoped to backend origin");
+
+        // Full pack installs missing MediaChat.jar initially; subsequent independent update is preserved across full pack updates
+        var folder = Directory.CreateDirectory(Path.Combine(root, "mc-shared")).FullName;
+        string FileAt(string rel) => Path.Combine(folder, rel.Replace('/', Path.DirectorySeparatorChar));
+        var userMod = FileAt("mods/user.jar");
+        Directory.CreateDirectory(Path.Combine(folder, "mods"));
+        File.WriteAllText(userMod, "my-unrelated-mod");
+
+        server.Manifest = BundleWith(new[] { otherV1, mcV1 }, cfgV1);
+        await installer.Install(folder, server.Manifest, Token, CT);
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v1" &&
+            File.ReadAllText(FileAt("mods/other.jar")) == "other-v1" &&
+            File.ReadAllText(FileAt("config/client.toml")) == "cfg-v1" &&
+            File.ReadAllText(userMod) == "my-unrelated-mod" &&
+            Installer.DescribeMediaChatState(folder, store.MediaChatManaged(folder), store.Managed(folder), out var packMcInstalled) == "Установлен со сборкой" &&
+            packMcInstalled, "full pack installs missing MediaChat.jar initially");
+
+        var packLedgerFile = Directory.GetFiles(state, "*.mods").Single();
+        var packLedgerBefore = File.ReadAllBytes(packLedgerFile);
+        var downloadsBefore = server.Downloads;
+        server.Data["MediaChat.jar"] = "mc-v2";
+        server.MediaChatManifest = new Pack { version = "mc-2", mods = new[] { mcV2 } };
+        Assert(!Installer.HasPendingChanges(folder, BundleWith(new[] { otherV1, mcV2 }, cfgV1), store.Managed(folder)),
+            "updating the full pack does not bypass the separate MediaChat update setting");
+        Assert(Installer.HasPendingMediaChatChanges(folder, server.MediaChatManifest, store.MediaChatManaged(folder), store.Managed(folder)),
+            "pending MediaChat update detected from pack baseline");
+
+        // Game running blocks MediaChat install before download
+        var blocked = new Installer(store, api, _ => "Игра запущена.");
+        await Reject<GameRunningException>(() => blocked.InstallMediaChat(folder, server.MediaChatManifest, Token, CT));
+        Assert(server.Downloads == downloadsBefore && File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v1",
+            "running game blocks MediaChat update before download");
+
+        var existingMcLedgers = new HashSet<string>(Directory.GetFiles(state, "*.mediachat"), StringComparer.OrdinalIgnoreCase);
+
+        // Scoped replacement updates only MediaChat.jar and preserves pack ledger and unrelated files
+        await installer.InstallMediaChat(folder, server.MediaChatManifest, Token, CT);
+        var mcLedgerFile = Directory.GetFiles(state, "*.mediachat").Single(p => !existingMcLedgers.Contains(p));
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v2" &&
+            File.ReadAllText(FileAt("mods/other.jar")) == "other-v1" &&
+            File.ReadAllText(FileAt("config/client.toml")) == "cfg-v1" &&
+            File.ReadAllText(userMod) == "my-unrelated-mod" &&
+            File.ReadAllBytes(packLedgerFile).SequenceEqual(packLedgerBefore),
+            "scoped update replaces MediaChat.jar while preserving other managed entries, raw .mods ledger, and unrelated files");
+
+        // Full pack update with older or removed MediaChat.jar must NOT overwrite or delete independently managed copy
+        Assert(!Installer.HasPendingChanges(folder, server.Manifest, store.Managed(folder), false, store.MediaChatManaged(folder)),
+            "full pack reports no pending changes when only independently managed MediaChat.jar differs");
+        server.Data["other.jar"] = "other-v2";
+        server.Data["MediaChat.jar"] = "mc-v1";
+        server.Manifest = BundleWith(new[] { otherV2, mcV1 }, cfgV1);
+        await installer.Install(folder, server.Manifest, Token, CT);
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v2" &&
+            File.ReadAllText(FileAt("mods/other.jar")) == "other-v2" &&
+            File.ReadAllText(userMod) == "my-unrelated-mod",
+            "full pack updates other mods without overwriting independently managed MediaChat.jar");
+        server.Manifest = BundleWith(new[] { otherV2 }, cfgV1);
+        await installer.Install(folder, server.Manifest, Token, CT);
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v2",
+            "full pack omitting MediaChat.jar does not remove independently managed copy");
+
+        // Rollback on .mediachat ledger failure
+        var mcV3 = Item("MediaChat.jar", "mc-v3");
+        mcV3.path = "mods/MediaChat.jar";
+        server.Data["MediaChat.jar"] = "mc-v3";
+        server.MediaChatManifest = new Pack { version = "mc-3", mods = new[] { mcV3 } };
+        using (var locked = File.Open(mcLedgerFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await RejectFileAccess(() => installer.InstallMediaChat(folder, server.MediaChatManifest, Token, CT));
+        }
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "mc-v2",
+            "MediaChat update rolls back on ledger write failure");
+
+        // Local modification preserved by both MediaChat and full pack
+        File.WriteAllText(FileAt("mods/MediaChat.jar"), "player-custom-mc");
+        Assert(!Installer.HasPendingMediaChatChanges(folder, server.MediaChatManifest, store.MediaChatManaged(folder), store.Managed(folder)),
+            "locally modified MediaChat.jar is not marked pending");
+        await installer.InstallMediaChat(folder, server.MediaChatManifest, Token, CT);
+        Assert(File.ReadAllText(FileAt("mods/MediaChat.jar")) == "player-custom-mc" &&
+            Installer.DescribeMediaChatState(folder, store.MediaChatManaged(folder), store.Managed(folder), out _) == "Изменен вручную",
+            "locally modified MediaChat.jar is preserved");
+
+        // Local deletion stays deleted and does not break full pack installed status
+        File.Delete(FileAt("mods/MediaChat.jar"));
+        await installer.InstallMediaChat(folder, server.MediaChatManifest, Token, CT);
+        Assert(!File.Exists(FileAt("mods/MediaChat.jar")) &&
+            store.MediaChatManaged(folder)[Installer.MediaChatModPath] == Installer.DeletedByUser &&
+            Installer.HasInstalledPack(folder, store.Managed(folder), store.MediaChatManaged(folder)) &&
+            Installer.DescribeMediaChatState(folder, store.MediaChatManaged(folder), store.Managed(folder), out _) == "Удален вручную",
+            "deleted MediaChat.jar stays deleted and does not invalidate full pack status");
+        server.Manifest = BundleWith(new[] { otherV2, mcV3 }, cfgV1);
+        await installer.Install(folder, server.Manifest, Token, CT);
+        Assert(!File.Exists(FileAt("mods/MediaChat.jar")),
+            "full pack does not restore independently deleted MediaChat.jar");
+
+        // Untracked user-placed MediaChat.jar is never adopted or overwritten
+        var untracked = Directory.CreateDirectory(Path.Combine(root, "mc-untracked")).FullName;
+        Directory.CreateDirectory(Path.Combine(untracked, "mods"));
+        File.WriteAllText(Path.Combine(untracked, "mods", "MediaChat.jar"), "own-mc-jar");
+        Assert(Installer.DescribeMediaChatState(untracked, store.MediaChatManaged(untracked), store.Managed(untracked), out _) == "Найден пользовательский файл",
+            "untracked MediaChat.jar reported as user file");
+        await installer.InstallMediaChat(untracked, server.MediaChatManifest, Token, CT);
+        Assert(File.ReadAllText(Path.Combine(untracked, "mods", "MediaChat.jar")) == "own-mc-jar" &&
+            store.MediaChatManaged(untracked).Count == 0,
+            "untracked user MediaChat.jar is preserved and never adopted");
+    }
+
     public static async Task<int> Main()
     {
         string basePath = AppDomain.CurrentDomain.BaseDirectory;
@@ -1385,8 +1632,8 @@ internal static class Tests
             Find(root);
             WindowDefaults(root);
             GameGuardAndAutoUpdate(root);
-            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root), LauncherArchivesAndProgress(root), NeoForgeAndLoaderCompatibility(root));
-            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI, launcher archives, progress, NeoForge compatibility)");
+            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root), LauncherArchivesAndProgress(root), NeoForgeAndLoaderCompatibility(root), MediaChatModUpdates(root));
+            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, MediaChat mod updates, game deferral, rollback, diagnostics, metrics, self-update UI, launcher archives, progress, NeoForge compatibility)");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }

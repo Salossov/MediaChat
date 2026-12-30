@@ -751,7 +751,7 @@ async function mapLimit<T,R>(values:T[],limit:number,run:(value:T)=>Promise<R>):
   }))
   return result
 }
-function findServerMediaChatJar(s:Store){
+export function findServerMediaChatJar(s:Store){
   if(existsSync(s.config.mods)){
     for(const entry of readdirSync(s.config.mods,{withFileTypes:true})){
       if(entry.isFile()&&entry.name.toLowerCase()==='mediachat.jar')return join(s.config.mods,entry.name)

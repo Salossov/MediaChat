@@ -19,6 +19,7 @@ public sealed class DesktopPreferences
 {
     public bool AutomaticAppUpdates { get; set; }
     public bool? AutomaticPackUpdates { get; set; }
+    public bool? AutomaticMediaChatUpdates { get; set; }
     public bool AllowLivePacks { get; set; }
     public string LauncherExe { get; set; }
     public string InstanceFolder { get; set; }
@@ -94,6 +95,14 @@ internal sealed class Storage
     private string Ledger(string folder) =>
         Path.Combine(root, Hash(Encoding.UTF8.GetBytes(Convert.ToBase64String(entropy) + "/" + folder.ToUpperInvariant())) + ".mods");
 
+    private string MediaChatLedger(string folder)
+    {
+        var canonical = Path.GetFullPath(Paths.Local(folder))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return Path.Combine(root, Hash(Encoding.UTF8.GetBytes(Convert.ToBase64String(entropy) + "/mediachat/" +
+            canonical.ToUpperInvariant())) + ".mediachat");
+    }
+
     private T Read<T>(string path) where T : class
     {
         Paths.Local(root, false);
@@ -138,6 +147,17 @@ internal sealed class Storage
         return result;
     }
     internal void Commit(string folder, Dictionary<string, string> files) => Save(Ledger(folder), files);
+
+    internal Dictionary<string, string> MediaChatManaged(string folder)
+    {
+        var stored = Read<Dictionary<string, string>>(MediaChatLedger(folder)) ?? new();
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in stored)
+            result[NormalizeLedgerKey(pair.Key)] = pair.Value;
+        return result;
+    }
+
+    internal void CommitMediaChat(string folder, Dictionary<string, string> files) => Save(MediaChatLedger(folder), files);
 
     internal void CommitLivePacks(string folder, Dictionary<string, string> files, Func<string, bool> isLivePackPath)
     {

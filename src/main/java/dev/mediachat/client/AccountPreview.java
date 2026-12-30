@@ -10,6 +10,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.resources.PlayerSkin;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
@@ -31,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -57,9 +59,11 @@ final class AccountPreview extends Screen {
     static final class Profile {
         String id = "";
         String name = "";
+        String minecraftName = "";
         boolean signedIn;
         boolean linked;
         boolean thin;
+        boolean officialSkin;
         final String[] lookPaths = new String[4];
 
         void applyUser(JsonObject user) {
@@ -73,7 +77,9 @@ final class AccountPreview extends Screen {
                     && user.get("linked").getAsBoolean();
             boolean nextThin = false;
             String[] nextPaths = new String[4];
-            JsonElement lookEl = user.get("look");
+            JsonElement customLook = user.get("look");
+            JsonElement lookEl = user.get("effectiveLook");
+            if (lookEl == null || !lookEl.isJsonObject()) lookEl = customLook;
             if (lookEl != null && lookEl.isJsonObject()) {
                 JsonObject look = lookEl.getAsJsonObject();
                 nextThin = look.has("thin") && look.get("thin").isJsonPrimitive()
@@ -85,8 +91,11 @@ final class AccountPreview extends Screen {
             }
             id = nextId;
             name = nextName;
+            minecraftName = GameApi.string(user.get("minecraftName"));
             linked = nextLinked;
             thin = nextThin;
+            officialSkin = nextPaths[Tab.SKIN.ordinal()] != null && (customLook == null || !customLook.isJsonObject()
+                    || parseLookPath(customLook.getAsJsonObject().get("skin"), "skin") == null);
             signedIn = true;
             System.arraycopy(nextPaths, 0, lookPaths, 0, lookPaths.length);
         }
@@ -94,9 +103,11 @@ final class AccountPreview extends Screen {
         void clear() {
             id = "";
             name = "";
+            minecraftName = "";
             signedIn = false;
             linked = false;
             thin = false;
+            officialSkin = false;
             for (int i = 0; i < lookPaths.length; i++) lookPaths[i] = null;
         }
     }
@@ -131,6 +142,7 @@ final class AccountPreview extends Screen {
     private Page page;
     private Tab tab = Tab.PROFILE;
     private WardrobeModel model;
+    private Supplier<PlayerSkin> minecraftSkin;
     private int x;
     private int y;
     private float yaw = 24;
@@ -188,6 +200,9 @@ final class AccountPreview extends Screen {
     @Override
     protected void init() {
         if (model == null) model = new WardrobeModel(minecraft);
+        if (minecraftSkin == null) {
+            minecraftSkin = minecraft.getSkinManager().lookupInsecure(minecraft.getGameProfile());
+        }
         if (!initialSyncDone) {
             initialSyncDone = true;
             if (GameSession.hasGameSession()) {
@@ -500,7 +515,18 @@ final class AccountPreview extends Screen {
     }
 
     private boolean previewThin() {
-        return thinOverride != null ? thinOverride : profile.thin;
+        if (thinOverride != null) return thinOverride;
+        if (remoteTextures[Tab.SKIN.ordinal()] != null) return profile.thin;
+        return currentMinecraftSkin().model() == PlayerSkin.Model.SLIM;
+    }
+
+    private PlayerSkin currentMinecraftSkin() {
+        return minecraft.player == null ? minecraftSkin.get() : minecraft.player.getSkin();
+    }
+
+    private String minecraftName() {
+        if (minecraft.player != null) return minecraft.player.getGameProfile().getName();
+        return profile.minecraftName.isBlank() ? minecraft.getGameProfile().getName() : profile.minecraftName;
     }
 
     private void chooseFile() {
@@ -575,7 +601,7 @@ final class AccountPreview extends Screen {
         int i = part.ordinal();
         if (localFiles[i] != null) return localFiles[i];
         if (remoteTextures[i] != null) return remoteTextures[i];
-        return part == Tab.SKIN ? WardrobeModel.skin(0, previewThin()) : null;
+        return part == Tab.SKIN ? currentMinecraftSkin().texture() : null;
     }
 
     @Override
@@ -583,9 +609,6 @@ final class AccountPreview extends Screen {
         screenClosed = true;
         releaseLocalFiles();
         releaseRemoteTextures();
-        if (model != null) {
-            model.release();
-        }
     }
 
     @Override
@@ -657,7 +680,7 @@ final class AccountPreview extends Screen {
         g.fill(x + 47, y + 148, x + 82, y + 150, 0x50000000);
         model.draw(g, x + 64, y + 146, yaw, texture(Tab.SKIN), previewThin(),
                 texture(Tab.CAPE), tab == Tab.WINGS ? texture(Tab.WINGS) : null);
-        String name = profile.name.isBlank() ? "Игрок" : profile.name;
+        String name = minecraftName();
         String caption = font.width(name) > 59 ? font.plainSubstrByWidth(name, 52) + "..." : name;
         g.drawCenteredString(font, caption, x + 64, y + 159, -1);
         if (tab == Tab.PROFILE) {
@@ -682,14 +705,17 @@ final class AccountPreview extends Screen {
                 label = localNames[i];
             } else if (profile.lookPaths[i] != null) {
                 label = remoteFailed[i] ? "Ошибка загрузки с сайта"
-                        : remoteTextures[i] != null ? "Сохранено на сайте" : "Загрузка с сайта…";
+                        : remoteTextures[i] == null ? "Загрузка с сайта…"
+                        : tab == Tab.SKIN && profile.officialSkin ? "Скин из Minecraft" : "Сохранено на сайте";
             } else {
-                label = tab == Tab.SKIN ? "Стандартный скин" : tab == Tab.CAPE ? "Без плаща" : "Без элитр";
+                label = tab == Tab.SKIN ? "Скин игрового профиля" : tab == Tab.CAPE ? "Без плаща" : "Без элитр";
             }
             line(g, font.plainSubstrByWidth(label, RIGHT), SIDE, 32,
                     remoteFailed[i] && localFiles[i] == null ? 0x9c2020 : TEXT);
-            line(g, "Только предпросмотр", SIDE, 44, TEXT);
-            line(g, "Не сохраняется на сайте", SIDE, 55, TEXT);
+            if (localFiles[i] != null) {
+                line(g, "Только предпросмотр", SIDE, 44, TEXT);
+                line(g, "Не сохраняется на сайте", SIDE, 55, TEXT);
+            }
             if (tab != Tab.SKIN) {
                 line(g, tab == Tab.WINGS ? "Вид с надетыми элитрами" : "Плащ виден без элитр", SIDE, 76, TEXT);
             }

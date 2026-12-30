@@ -1,7 +1,9 @@
 package dev.mediachat.client;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import dev.mediachat.client.ChatPlayerPicker.PlayerOption;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -37,7 +39,7 @@ final class ChatMenus {
     private static final int MIN_WIDTH = 240;
     private static final int MAX_HEIGHT = 220;
     private static final int MIN_HEIGHT = 192;
-    private static final Path SCALE_FILE = FMLPaths.CONFIGDIR.get().resolve("mediachat-chat.json");
+    private static final Path SETTINGS_FILE = FMLPaths.CONFIGDIR.get().resolve("mediachat-chat.json");
     private static final List<ItemStack> ICONS = List.of(
             new ItemStack(Items.CRAFTING_TABLE), new ItemStack(Items.DIAMOND_PICKAXE),
             new ItemStack(Items.CAMPFIRE), new ItemStack(Items.CHERRY_SAPLING),
@@ -62,6 +64,14 @@ final class ChatMenus {
     static final int CHAT_SCALE_MIN = 75, CHAT_SCALE_MAX = 150;
     static final int STICKER_SCALE_MIN = 50, STICKER_SCALE_MAX = 200;
     static final int SCALE_STEP = 25;
+
+    private static EnumSet<Setting> settings = EnumSet.of(Setting.COLORS, Setting.AVATARS, Setting.REACTIONS,
+            Setting.SERVER, Setting.GROUP, Setting.PERSONAL);
+    private static int chatScale = 100, stickerScale = 200;
+
+    static {
+        loadSettings();
+    }
 
     enum Access {
         INVITE("По приглашению"), REQUEST("По заявке"), OPEN("Свободный");
@@ -100,9 +110,6 @@ final class ChatMenus {
     private final Runnable close;
     private final Consumer<Group> saveGroup;
     private final ChatPlayerPicker playerPicker;
-    private EnumSet<Setting> settings = EnumSet.of(Setting.COLORS, Setting.AVATARS, Setting.REACTIONS, Setting.SERVER,
-            Setting.GROUP, Setting.PERSONAL);
-    private int chatScale = 100, stickerScale = 200;
     private EditBox name;
     private Access access;
     private boolean fullHistory, editing, second, isOwner;
@@ -121,14 +128,22 @@ final class ChatMenus {
         this.close = close;
         this.saveGroup = saveGroup;
         this.playerPicker = new ChatPlayerPicker(true, searchPlayers, sessionCurrent, searchErrorHandler, this::toggleSelected);
+    }
+
+    private static void loadSettings() {
         try {
-            if (Files.isRegularFile(SCALE_FILE)) {
-                var saved = JsonParser.parseString(Files.readString(SCALE_FILE)).getAsJsonObject();
-                if (saved.has("chatScale")) chatScale = Mth.clamp(saved.get("chatScale").getAsInt(), CHAT_SCALE_MIN, CHAT_SCALE_MAX);
-                if (saved.has("stickerScale")) stickerScale = Mth.clamp(saved.get("stickerScale").getAsInt(), STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+            if (!Files.isRegularFile(SETTINGS_FILE)) return;
+            var saved = JsonParser.parseString(Files.readString(SETTINGS_FILE)).getAsJsonObject();
+            if (saved.has("chatScale")) chatScale = Mth.clamp(saved.get("chatScale").getAsInt(), CHAT_SCALE_MIN, CHAT_SCALE_MAX);
+            if (saved.has("stickerScale")) stickerScale = Mth.clamp(saved.get("stickerScale").getAsInt(), STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+            if (saved.get("enabled") instanceof JsonArray enabled) {
+                settings = EnumSet.noneOf(Setting.class);
+                for (Setting setting : Setting.values()) {
+                    if (enabled.contains(new JsonPrimitive(setting.name()))) settings.add(setting);
+                }
             }
         } catch (IOException | RuntimeException error) {
-            LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось прочитать масштаб чата MediaChat.", error);
+            LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось прочитать настройки MediaChat.", error);
         }
     }
 
@@ -151,7 +166,7 @@ final class ChatMenus {
         return settings.contains(setting);
     }
 
-    EnumSet<Setting> copySettings() {
+    static EnumSet<Setting> copySettings() {
         return settings.clone();
     }
 
@@ -159,9 +174,9 @@ final class ChatMenus {
 
     float stickerScale() { return stickerScale / 100f; }
 
-    int chatScalePercent() { return chatScale; }
+    static int chatScalePercent() { return chatScale; }
 
-    int stickerScalePercent() { return stickerScale; }
+    static int stickerScalePercent() { return stickerScale; }
 
     int stickerSize(int base) {
         return Math.max(1, Math.round(base * stickerScale()));
@@ -169,22 +184,21 @@ final class ChatMenus {
 
     void allowCustom() { settings.add(Setting.CUSTOM); }
 
-    void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale) {
+    static void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale) {
         settings = nextSettings.isEmpty() ? EnumSet.noneOf(Setting.class) : EnumSet.copyOf(nextSettings);
-        int clampedChat = Mth.clamp(nextChatScale, CHAT_SCALE_MIN, CHAT_SCALE_MAX);
-        int clampedSticker = Mth.clamp(nextStickerScale, STICKER_SCALE_MIN, STICKER_SCALE_MAX);
-        if (chatScale != clampedChat || stickerScale != clampedSticker) {
-            chatScale = clampedChat;
-            stickerScale = clampedSticker;
-            JsonObject saved = new JsonObject();
-            saved.addProperty("chatScale", chatScale);
-            saved.addProperty("stickerScale", stickerScale);
-            try {
-                Files.createDirectories(SCALE_FILE.getParent());
-                Files.writeString(SCALE_FILE, saved.toString());
-            } catch (IOException error) {
-                LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось сохранить масштаб чата MediaChat.", error);
-            }
+        chatScale = Mth.clamp(nextChatScale, CHAT_SCALE_MIN, CHAT_SCALE_MAX);
+        stickerScale = Mth.clamp(nextStickerScale, STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+        JsonArray enabled = new JsonArray();
+        settings.forEach(setting -> enabled.add(setting.name()));
+        JsonObject saved = new JsonObject();
+        saved.add("enabled", enabled);
+        saved.addProperty("chatScale", chatScale);
+        saved.addProperty("stickerScale", stickerScale);
+        try {
+            Files.createDirectories(SETTINGS_FILE.getParent());
+            Files.writeString(SETTINGS_FILE, saved.toString());
+        } catch (IOException error) {
+            LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось сохранить настройки MediaChat.", error);
         }
     }
 
