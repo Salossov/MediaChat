@@ -6,16 +6,17 @@ COPY web/ ./
 RUN npm run build
 
 FROM alpine:3.24 AS avif-build
-RUN apk add --no-cache build-base dav1d-dev nasm pkgconf xz
+RUN apk add --no-cache build-base dav1d-dev libvpx-dev nasm pkgconf xz
 WORKDIR /src
 RUN wget -q https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz && \
     echo "d022bc5c703219fa686f9b9a1cba8679dedf4a17fb6cbe585405a036375531fbf98b94ed6695c7876979b06c4f50c86ac45e5df98eadc6d2d4303483e3c1f3bb  ffmpeg-8.1.4.tar.xz" | sha512sum -c - && \
     tar -xf ffmpeg-8.1.4.tar.xz --strip-components=1
 RUN ./configure --prefix=/opt/avif --disable-everything --disable-autodetect --disable-network \
     --disable-doc --disable-debug --disable-ffplay --disable-static --enable-shared --enable-small \
-    --enable-libdav1d --enable-decoder=libdav1d --enable-parser=av1 --enable-demuxer=mov \
-    --enable-protocol=pipe --enable-encoder=rawvideo --enable-muxer=rawvideo \
-    --enable-filter=scale,format,null,buffer,buffersink && \
+    --enable-libdav1d --enable-libvpx --enable-decoder=libdav1d,vp9 --enable-parser=av1,vp9 \
+    --enable-demuxer=mov,matroska --enable-protocol=pipe,file --enable-encoder=rawvideo,libvpx_vp9 \
+    --enable-muxer=rawvideo,webm --enable-bsf=vp9_superframe,vp9_superframe_split \
+    --enable-filter=scale,format,null,buffer,buffersink,setpts,alphamerge && \
     make -j4 && make install-progs install-libs && cp COPYING.LGPLv2.1 /opt/avif/
 
 FROM oven/bun:1-alpine AS deps
@@ -26,7 +27,7 @@ RUN bun install --production --frozen-lockfile && \
         node_modules/@img/sharp-linux-* node_modules/@img/sharp-libvips-linux-*
 
 FROM oven/bun:1-alpine AS runtime
-RUN apk add --no-cache libdav1d
+RUN apk add --no-cache libdav1d libvpx
 COPY --from=avif-build /opt/avif/ /usr/local/
 ENV NODE_ENV=production \
     MEDIA_CHAT_DB_DRIVER=postgres \
