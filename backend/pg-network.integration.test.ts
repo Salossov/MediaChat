@@ -488,8 +488,10 @@ if(testUrl){
       try{
         const players=await req(service,'/api/admin/drive/users',{cookie:bobCookie})
         expect(players.status).toBe(200)
-        const alice={id:aliceId,name:service.db.user(aliceId).name}
-        expect((await players.json() as {users:Array<{id:string,name:string}>}).users).toContainEqual(alice)
+        const aliceUser=service.db.user(aliceId)
+        const alice={id:aliceId,name:aliceUser.name}
+        expect((await players.json() as {users:Array<{id:string,name:string,avatarUrl:string|null}>}).users)
+          .toContainEqual({...alice,avatarUrl:aliceUser.look.skin})
         const browse=await req(service,drivePath,{cookie:bobCookie})
         expect(browse.status).toBe(200)
         const snapshot=await browse.json() as {user:typeof alice,files:Array<{id:string,parentId:string|null,url:string}>,folders:Array<{id:string}>}
