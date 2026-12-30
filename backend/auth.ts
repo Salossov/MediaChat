@@ -1,8 +1,9 @@
 import {randomBytes,timingSafeEqual} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import sharp from 'sharp'
-import {actor,check,cookie,cooldownNextAt,DISPLAY_NAME_COOLDOWN_MS,hash,json,MINECRAFT_NAME_COOLDOWN_MS,now,ok,permit,secret,session,Store,str,uuid,type Routes,type User} from './core'
-import {microsoftEnabled,microsoftProfile,microsoftUrl} from './microsoft'
+import {actor,check,cookie,cooldownNextAt,DISPLAY_NAME_COOLDOWN_MS,hash,json,MINECRAFT_NAME_COOLDOWN_MS,now,ok,permit,Problem,secret,session,Store,str,uuid,type Routes,type User} from './core'
+import {microsoftEnabled,microsoftProfile,microsoftUrl,type MinecraftProfile} from './microsoft'
+import {registerMicrosoftDeviceLink} from './microsoft-device'
 import {canonical,mixedProfile,onlineProfile} from './identity'
 import {publishLookEvent} from './events'
 import {resolveOfficialLook} from './looks'
@@ -250,13 +251,36 @@ export function auth(s:Store,route:Routes){
     revoke(current.userId,current.hash)
     return s.user(current.userId)
   })
+  async function linkMicrosoft(sessionHash:string,profile:MinecraftProfile){
+    const {userId,minecraftChanged}=s.atomic(()=>{
+      const owner=s.one<{userId:string}>("SELECT userId FROM sessions WHERE hash=? AND kind='web' AND expires>?",sessionHash,Date.now())
+      check(owner,'Сеанс завершен. Повторите привязку.',401)
+      const fixed=s.one<{profileId:string}>('SELECT profileId FROM identities WHERE userId=?',owner.userId)
+      check(!fixed||fixed.profileId.replaceAll('-','')===profile.id,'За профилем уже закреплены игровые данные. Сначала согласуйте перенос с администратором.',409)
+      const existing=s.one<{id:string}>('SELECT id FROM users WHERE minecraft=?',profile.id)
+      check(!existing||existing.id===owner.userId,'Эта лицензия уже принадлежит другому профилю.',409)
+      const previous=s.one<{minecraft:string|null}>('SELECT minecraft FROM users WHERE id=?',owner.userId)
+      check(!previous?.minecraft||previous.minecraft===profile.id,'Сначала отвяжите текущую лицензию.',409)
+      const minecraftChanged=previous?.minecraft!==profile.id
+      const updated=minecraftChanged
+        ?s.run('UPDATE users SET minecraft=?,minecraftName=?,officialSkinValue=NULL,officialSkinSignature=NULL,officialSkinAt=NULL,officialSkin=NULL,officialCape=NULL,officialWings=NULL,officialThin=0,revision=revision+1 WHERE id=? AND minecraft IS NULL',profile.id,profile.name,owner.userId)
+        :s.run('UPDATE users SET minecraftName=? WHERE id=? AND minecraft=?',profile.name,owner.userId,profile.id)
+      check(updated.changes,'Состояние привязки изменилось. Повторите вход.',409)
+      return {userId:owner.userId,minecraftChanged}
+    })
+    const official=await resolveOfficialLook(s,userId,true)
+    if(minecraftChanged&&!official)publishLookEvent(s,userId)
+    return s.user(userId)
+  }
+  registerMicrosoftDeviceLink(s,route,linkMicrosoft)
+
   route('GET','/api/microsoft/start',req=>{
     check(microsoftEnabled(),'Приложение Microsoft не настроено.',503)
     const mode=new URL(req.url).searchParams.get('mode')
     check(mode==='login'||mode==='link')
     const link=mode==='link'?session(s,req,'web').hash:null
     const state=secret(),browser=secret(),verifier=secret()
-    const url=microsoftUrl(redirectUri,state,verifier)
+    const url=microsoftUrl(redirectUri,state,verifier,mode==='link')
     s.run('INSERT INTO oauth VALUES(?,?,?,?,?)',hash(state),hash(browser),verifier,link,Date.now()+600000)
     return new Response(null,{status:303,headers:{Location:url,'Set-Cookie':setCookie('mc_oauth',browser,600,true)}})
   })
@@ -265,26 +289,20 @@ export function auth(s:Store,route:Routes){
     const back=(text:string)=>Response.redirect(origin+'/?error='+encodeURIComponent(text),303)
     const row=s.one<{verifier:string,session:string|null}>('DELETE FROM oauth WHERE state=? AND browser=? AND expires>? RETURNING *',
       hash(query.get('state')||''),hash(cookie(req,'mc_oauth')||''),Date.now())
-    if(!row||!query.get('code'))return back('Вход отменен или запрос устарел. Повторите вход.')
+    if(!row)return back('Запрос Microsoft устарел или открыт в другом браузере. Начните вход заново.')
+    const providerError=query.get('error'), code=query.get('code')
+    if(providerError==='access_denied')return back('Вход Microsoft отменен или доступ не разрешен. При повторном входе подтвердите доступ к Xbox Live.')
+    if(providerError==='server_error'||providerError==='temporarily_unavailable'){
+      return back('Microsoft не смог завершить вход. Повторите попытку позже в том же браузере.')
+    }
+    if(providerError||!code)return back('Microsoft не выдал код авторизации. Начните вход заново и проверьте выбранный аккаунт.')
     try{
-      const profile=await microsoftProfile(redirectUri,query.get('code')!,row.verifier)
-      const existing=s.one<{id:string}>('SELECT id FROM users WHERE minecraft=?',profile.id)
+      const profile=await microsoftProfile(redirectUri,code,row.verifier)
       if(row.session){
-        const owner=s.one<{userId:string}>('SELECT userId FROM sessions WHERE hash=? AND expires>?',row.session,Date.now())
-        if(!owner)return back('Сеанс завершен. Повторите привязку.')
-        const fixed=s.one<{profileId:string}>('SELECT profileId FROM identities WHERE userId=?',owner.userId)
-        if(fixed&&fixed.profileId.replaceAll('-','')!==profile.id)return back('За профилем уже закреплены игровые данные. Сначала согласуйте перенос с администратором.')
-        if(existing&&existing.id!==owner.userId)return back('Эта лицензия уже принадлежит другому профилю.')
-        const previous=s.one<{minecraft:string|null}>('SELECT minecraft FROM users WHERE id=?',owner.userId)
-        const minecraftChanged=previous?.minecraft!==profile.id
-        const updated=minecraftChanged
-          ?s.run('UPDATE users SET minecraft=?,minecraftName=?,officialSkinValue=NULL,officialSkinSignature=NULL,officialSkinAt=NULL,officialSkin=NULL,officialCape=NULL,officialWings=NULL,officialThin=0,revision=revision+1 WHERE id=? AND (minecraft IS NULL OR minecraft=?)',profile.id,profile.name,owner.userId,profile.id)
-          :s.run('UPDATE users SET minecraft=?,minecraftName=? WHERE id=? AND (minecraft IS NULL OR minecraft=?)',profile.id,profile.name,owner.userId,profile.id)
-        if(!updated.changes)return back('Сначала отвяжите текущую лицензию.')
-        const official=await resolveOfficialLook(s,owner.userId,true)
-        if(minecraftChanged&&!official)publishLookEvent(s,owner.userId)
+        await linkMicrosoft(row.session,profile)
         return Response.redirect(origin+'/',303)
       }
+      const existing=s.one<{id:string}>('SELECT id FROM users WHERE minecraft=?',profile.id)
       if(existing){
         s.run('UPDATE users SET minecraftName=? WHERE id=? AND minecraft=?',profile.name,existing.id,profile.id)
         await resolveOfficialLook(s,existing.id,false)
@@ -293,7 +311,7 @@ export function auth(s:Store,route:Routes){
       const proof=secret()
       s.run('INSERT INTO registrations(hash,minecraft,minecraftName,expires) VALUES(?,?,?,?)',hash(proof),profile.id,profile.name,Date.now()+600000)
       return new Response(null,{status:303,headers:{Location:'/?microsoft=register','Set-Cookie':setCookie('mc_register',proof,600)}})
-    }catch{return back('Не удалось подтвердить лицензию Minecraft Java. Проверьте аккаунт и настройки Microsoft.')}
+    }catch(error){return back(error instanceof Problem?error.message:'Не удалось подтвердить лицензию Minecraft Java. Проверьте аккаунт и настройки Microsoft.')}
   })
   route('POST','/api/device/start',async req=>{
     const {kind}=await json(req)

@@ -53,6 +53,9 @@ export type PackPlatformItem={
   path:string
   name:string
   filename:string
+  title?:string
+  version?:string
+  iconUrl?:string
   kind:'mod'|'config'|'resourcepack'|'shader'
   source:'upload'|'modrinth'|'manual'
   sourceUrl?:string
@@ -444,6 +447,60 @@ async function modrinthPostJson<T>(endpoint:string,payload:unknown):Promise<T|nu
   }
 }
 
+export function sanitizePlatformText(value:unknown,max:number):string|undefined{
+  if(typeof value!=='string')return undefined
+  const text=value.replace(/[\p{Cc}\p{Cf}]/gu,'').trim()
+  if(!text)return undefined
+  return text.slice(0,max)
+}
+
+type ModrinthProjectMeta={title?:string,iconUrl?:string,expires:number}
+const MODRINTH_PROJECT_TTL_MS=6*60*60_000
+const projectMetaCache=new Map<string,ModrinthProjectMeta>()
+
+export async function fetchModrinthProjects(projectIds:string[]):Promise<Map<string,{title?:string,iconUrl?:string}>>{
+  const result=new Map<string,{title?:string,iconUrl?:string}>()
+  const nowMs=Date.now()
+  const missing:string[]=[]
+  const unique=[...new Set(projectIds.filter(isModrinthId))]
+  for(const id of unique){
+    const cached=projectMetaCache.get(id)
+    if(cached&&cached.expires>nowMs){
+      if(cached.title||cached.iconUrl)result.set(id,{title:cached.title,iconUrl:cached.iconUrl})
+    }else{
+      missing.push(id)
+    }
+  }
+  const batches=batchArray(missing,HASH_BATCH)
+  await mapLimit(batches,2,async batch=>{
+    try{
+      const response=await outboundFetch('modrinth',
+        MODRINTH_API+'/projects?'+new URLSearchParams({ids:JSON.stringify(batch)}),
+        {signal:AbortSignal.timeout(10000),redirect:'error',headers:{'user-agent':MODRINTH_UA}},
+      )
+      if(!response.ok)return
+      const data=await response.json()
+      if(!Array.isArray(data))return
+      const allowed=new Set(batch)
+      for(const raw of data){
+        if(!raw||typeof raw!=='object')continue
+        const entry=raw as Record<string,unknown>
+        const id=typeof entry.id==='string'?entry.id:''
+        if(!id||!allowed.has(id))continue
+        const title=sanitizePlatformText(entry.title,160)
+        const iconUrl=tryModrinthUrl(entry.icon_url)?.href
+        projectMetaCache.delete(id)
+        if(projectMetaCache.size>=2048)projectMetaCache.delete(projectMetaCache.keys().next().value!)
+        projectMetaCache.set(id,{title,iconUrl,expires:nowMs+MODRINTH_PROJECT_TTL_MS})
+        if(title||iconUrl)result.set(id,{title,iconUrl})
+      }
+    }catch{
+      return
+    }
+  })
+  return result
+}
+
 export async function fetchModrinthProjectVersions(projectId:string):Promise<ModrinthVersion[]|null>{
   if(!isModrinthId(projectId))return null
   try{
@@ -739,6 +796,8 @@ export function applyPackwizDescriptor(item:PackPlatformItem,descriptor:PackwizD
 
   if(descriptor.modrinth){
     const canonicalUrl=descriptor.downloadUrl?tryModrinthUrl(descriptor.downloadUrl)?.href:undefined
+    const safeTitle=sanitizePlatformText(descriptor.name,160)
+    if(safeTitle&&!item.title)item.title=safeTitle
     item.source='modrinth'
     item.projectId=descriptor.modrinth.modId
     if(descriptor.modrinth.version)item.versionId=descriptor.modrinth.version
@@ -764,6 +823,8 @@ export function applyPackwizDescriptor(item:PackPlatformItem,descriptor:PackwizD
     const fileId=descriptor.curseforge.fileId?String(descriptor.curseforge.fileId):undefined
     const canonicalUrl=descriptor.downloadUrl?tryCurseForgeUrl(descriptor.downloadUrl)?.href:undefined
     const sha1=format==='sha1'?expected:source instanceof Uint8Array?digest(source,'sha1'):source.sha1
+    const safeTitle=sanitizePlatformText(descriptor.name,160)
+    if(safeTitle&&!item.title)item.title=safeTitle
     item.platform='curseforge'
     item.curseforge={
       projectId,
@@ -957,6 +1018,19 @@ export async function runPlatformEnrichment(
     latestByProject.set(projectId,{checked:true,update:compatible})
   })
 
+  const metaProjectIds=[...new Set(targets
+    .map(target=>{
+      const exact=exactMatches.get(target.sha512)
+      const current=initial.items.find(item=>item.id===target.id)
+      const projectId=exact?.projectId||(current?.source==='modrinth'||current?.platform==='modrinth'||current?.platformMatch?.provider==='modrinth'?current?.projectId:undefined)
+      if(!projectId||!isModrinthId(projectId))return null
+      if(current?.title&&current?.iconUrl)return null
+      return projectId
+    })
+    .filter((id):id is string=>id!==null)
+  )]
+  const projectMetaById=metaProjectIds.length?await fetchModrinthProjects(metaProjectIds):new Map<string,{title?:string,iconUrl?:string}>()
+
   // Optional CurseForge fingerprint matching (only when explicitly configured with CURSEFORGE_API_KEY)
   const cfKey=curseforgeApiKey()
   const cfMatches=new Map<string,{projectId:string,fileId:string,version?:string,downloadUrl?:string,sha1?:string}>()
@@ -1053,6 +1127,10 @@ export async function runPlatformEnrichment(
         }
         changed=true
       }
+      if(exact.version!==undefined&&current.version!==exact.version){
+        current.version=exact.version
+        changed=true
+      }
     }else{
       const cf=cfMatches.get(snap.sha512)
       if(cf){
@@ -1086,8 +1164,22 @@ export async function runPlatformEnrichment(
             verified:true,
             matchedAt:timestamp,
           }
+          if(cf.version&&current.version!==cf.version)current.version=cf.version
           changed=true
         }
+      }
+    }
+
+    const mrProjectId=exact?.projectId||(current.source==='modrinth'||current.platform==='modrinth'||current.platformMatch?.provider==='modrinth'?current.projectId:undefined)
+    if(mrProjectId){
+      const meta=projectMetaById.get(mrProjectId)
+      if(meta?.title&&current.title!==meta.title){
+        current.title=meta.title
+        changed=true
+      }
+      if(meta?.iconUrl&&current.iconUrl!==meta.iconUrl){
+        current.iconUrl=meta.iconUrl
+        changed=true
       }
     }
 
@@ -1403,8 +1495,13 @@ export async function applyItemVersion(
   )
 
   const timestamp=now()
+  const preservedTitle=current.title
+  const preservedIconUrl=current.iconUrl
   const updated=provider==='modrinth'
     ?deps.makeItem(s,current.path,downloadedBytes,'modrinth',{
+      ...(preservedTitle?{title:preservedTitle}:{}),
+      ...(preservedIconUrl?{iconUrl:preservedIconUrl}:{}),
+      version:selectedVersionLabel,
       sourceUrl:canonicalUrl,
       modrinthUrl:canonicalUrl,
       projectId:snap.projectId,
@@ -1422,6 +1519,9 @@ export async function applyItemVersion(
       },
     })
     :deps.makeItem(s,current.path,downloadedBytes,'upload',{
+      ...(preservedTitle?{title:preservedTitle}:{}),
+      ...(preservedIconUrl?{iconUrl:preservedIconUrl}:{}),
+      version:selectedVersionLabel,
       platform:'curseforge',
       curseforge:{
         projectId:snap.projectId,

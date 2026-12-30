@@ -1,12 +1,26 @@
-import { ref, watchEffect } from 'vue'
+import { computed, ref, watchEffect } from 'vue'
 import { defineStore } from 'pinia'
 import { type Look, type Custom, type LookSource, type Part } from './model'
 import { ApiError, errorText, get, lookImage, post, type DeviceRequest, type SavedLook, type SiteConfig, type User } from './api'
+import { loadLocale, loadTheme, saveLocale, saveTheme, type Locale, type Theme } from './preferences'
 
 export const sections = { profile:'Профиль', converter:'Редактор' }
-export const onlineSections = { profile:sections.profile, community:'Сообщество', messenger:'Чаты', files:'Диск', converter:sections.converter, packs:'Наборы', admin:'Администрирование' }
-export const pages = { ...onlineSections, overview:'Обзор', download:'Скачать для Windows', wardrobe:'Гардероб', security:'Настройки', register:'Регистрация', login:'Вход', converter:'Видеоредактор' }
+export const onlineSections = { profile:sections.profile, messenger:'Чаты', files:'Диск', converter:sections.converter, packs:'Наборы', admin:'Администрирование' }
+export const pages = { ...onlineSections, overview:'Обзор', download:'Скачать для Windows', wardrobe:'Гардероб', security:'Настройки', register:'Регистрация', login:'Вход', device:'Вход на устройстве', converter:'Видеоредактор' }
+export const sectionLabels: Record<Locale, Record<keyof typeof onlineSections, string>> = {
+  ru: { profile:'Профиль', messenger:'Чаты', files:'Диск', converter:'Редактор', packs:'Наборы', admin:'Администрирование' },
+  en: { profile:'Profile', messenger:'Chats', files:'Drive', converter:'Editor', packs:'Packs', admin:'Admin' },
+}
+export const pageLabels: Record<Locale, Record<Page, string>> = {
+  ru: { ...pages },
+  en: {
+    profile:'Profile', messenger:'Chats', files:'Drive', converter:'Video editor', packs:'Packs', admin:'Admin',
+    overview:'Overview', download:'Download for Windows', wardrobe:'Wardrobe', security:'Settings',
+    register:'Create account', login:'Sign in', device:'Device sign-in',
+  },
+}
 export type Page = keyof typeof pages
+export type MessengerView = 'chats' | 'friends' | 'reports'
 export const initialLook = (): Look => ({ skin:null, cape:null, wings:null, thin:false })
 export function player(name:string,email:string,linked:boolean,id:string=crypto.randomUUID()){
   return { name,email,linked,id,isOwner:false,closed:false,look:initialLook(),
@@ -40,16 +54,38 @@ export const useSite = defineStore('site',()=>{
   const microsoftRegistration=ref(false)
   const deviceCode=ref(''),device=ref<DeviceRequest|null>(null),deviceError=ref(''),deviceLoading=ref(false)
   const lookError=ref(''),lookLoading=ref(false),lookRefreshing=ref(false)
-  const day=ref(false)
+  const locale=ref<Locale>(loadLocale())
+  const theme=ref<Theme>(loadTheme())
+  const messengerView=ref<MessengerView>('chats')
+  const day=computed({
+    get:()=>theme.value==='light',
+    set:(value:boolean)=>{theme.value=value?'light':'dark'}
+  })
   const toast=ref('')
   let timer:number
   let lookEpoch=0
   let restoreSeq=0
   let refreshPromise:Promise<boolean>|null=null
+  function setLocale(next:Locale){
+    locale.value=next
+    saveLocale(next)
+  }
+  function setTheme(next:Theme){
+    theme.value=next
+    saveTheme(next)
+  }
+  function toggleTheme(){setTheme(theme.value==='dark'?'light':'dark')}
+  function toggleLocale(){setLocale(locale.value==='ru'?'en':'ru')}
   watchEffect(()=>{
-    document.body.classList.toggle('day',day.value)
-    document.title=pages[page.value]+' | MediaChat'
+    saveTheme(theme.value)
+    saveLocale(locale.value)
+    document.documentElement.dataset.theme=theme.value
+    document.documentElement.style.colorScheme=theme.value
+    document.documentElement.lang=locale.value
+    document.body.classList.toggle('day',theme.value==='light')
+    document.title=pageLabels[locale.value][page.value]+' | MediaChat'
   })
+  const t=(ru:string,en:string)=>locale.value==='en'?en:ru
   function note(text:string){
     clearTimeout(timer)
     toast.value=text
@@ -227,6 +263,7 @@ export const useSite = defineStore('site',()=>{
     device.value=null
     deviceError.value=''
     deviceLoading.value=false
+    if(page.value==='device')page.value=user.value?'overview':'login'
   }
   function devicePath(code:string){return '/api/device/'+encodeURIComponent(code)}
   async function loadDevice(){
@@ -251,7 +288,7 @@ export const useSite = defineStore('site',()=>{
     try{
       await post(devicePath(code)+'/approve')
       dismissDevice()
-      note('Вход подтвержден')
+      note(t('Вход подтвержден','Sign-in approved'))
     }catch(error){if(account.value===target)deviceError.value=errorText(error)}
     finally{if(account.value===target)deviceLoading.value=false}
   }
@@ -266,7 +303,9 @@ export const useSite = defineStore('site',()=>{
     refreshPromise=null
     const next=player(profile.name,profile.email,profile.linked,profile.id)
     next.look=initialLook()
-    open(next,new URL(location.href).searchParams.get('page')==='download'?'download':'overview')
+    const queryPage=new URL(location.href).searchParams.get('page')
+    const initialPage:Page=deviceCode.value?'device':queryPage==='download'?'download':'overview'
+    open(next,initialPage)
     user.value=profile
     await Promise.all([restoreLook(),loadDevice()])
     if(profile.linked)void refreshLook()
@@ -286,6 +325,10 @@ export const useSite = defineStore('site',()=>{
     microsoftRegistration.value=url.searchParams.get('microsoft')==='register'
     callbackError.value=url.searchParams.get('error')||''
     if(microsoftRegistration.value)page.value='register'
+    else if(url.searchParams.get('page')==='community'){
+      page.value='messenger'
+      messengerView.value='friends'
+    }
     for(const key of ['device','error'])url.searchParams.delete(key)
     if(url.href!==location.href)history.replaceState(null,'',url)
     void loadConfig()
@@ -322,7 +365,7 @@ export const useSite = defineStore('site',()=>{
     page.value='login'
   }
   return {
-    online,accounts,account,page,day,toast,note,open,openOnline,conflict,user,config,loading,startupError,callbackError,configError,
+    online,accounts,account,page,locale,theme,day,t,setLocale,setTheme,toggleTheme,toggleLocale,messengerView,toast,note,open,openOnline,conflict,user,config,loading,startupError,callbackError,configError,
     microsoftRegistration,deviceCode,device,deviceError,deviceLoading,lookError,lookLoading,lookRefreshing,can,updateUser,
     restoreLook,refreshLook,saveLook,dismissDevice,loadDevice,approveDevice,loadConfig,loadSession,init,microsoft,authenticate,signOut
   }

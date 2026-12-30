@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown,
   ChevronLeft,
+  Flag,
   FolderOpen,
   Globe,
   ImagePlus,
@@ -24,12 +25,14 @@ import {
   Settings2,
   Smile,
   Trash2,
+  UserCheck,
   Users,
   X,
 } from 'lucide-vue-next'
 import './messenger.css'
 import { ApiError, editorFile, errorText } from './api'
 import { useSite } from './store'
+import { formatLocaleDate, formatLocaleTime, intlLocale } from './preferences'
 import {
   chatImageUrl,
   chatPackItemUrl,
@@ -47,6 +50,7 @@ import { useMessenger } from './messengerState'
 import MessengerAvatar from './MessengerAvatar.vue'
 import MessengerAttachment from './MessengerAttachment.vue'
 import MessengerDialogs from './MessengerDialogs.vue'
+import Community from './Community.vue'
 import DriveFilePicker from './DriveFilePicker.vue'
 import type { DrivePickerAccept, DrivePickerFile } from './drivePicker'
 
@@ -120,13 +124,18 @@ const REACTION_GLYPHS = new Map<string, string>([
 const REACTION_LABELS = new Map<string, string>(QUICK_REACTIONS.map(r => [r.code, r.label]))
 
 const site = useSite()
+const emit = defineEmits<{ changed: [] }>()
 const messenger = useMessenger()
 const chatMediaMaxBytes = messenger.chatMediaMaxBytes
+const incomingRequests = ref(0)
 
 function formatLimit(bytes: number): string {
-  if (bytes > 0 && bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} МиБ`
-  if (bytes > 0 && bytes % 1024 === 0) return `${bytes / 1024} КиБ`
-  return `${bytes} Б`
+  const mib = site.t('МиБ', 'MiB')
+  const kib = site.t('КиБ', 'KiB')
+  const b = site.t('Б', 'B')
+  if (bytes > 0 && bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} ${mib}`
+  if (bytes > 0 && bytes % 1024 === 0) return `${bytes / 1024} ${kib}`
+  return `${bytes} ${b}`
 }
 const dialogs = ref<InstanceType<typeof MessengerDialogs>>()
 
@@ -134,7 +143,7 @@ const canSend = computed(() => site.can('chat.send'))
 const canCreateGroup = computed(() => site.can('groups.create'))
 const canUsePacks = computed(() => site.can('packs.view'))
 
-const mobileView = ref<'list' | 'chat'>('list')
+const mobileView = ref<'list' | 'chat'>(site.messengerView === 'chats' ? 'list' : 'chat')
 const channelQuery = ref('')
 const composerError = ref('')
 const uploading = ref(false)
@@ -145,7 +154,10 @@ const driveTargetChannelId = ref<string | null>(null)
 const chatDriveAccept = computed<DrivePickerAccept>(() => ({
   mimes: ALLOWED_IMAGE_LIST,
   maxBytes: chatMediaMaxBytes.value,
-  hint: `PNG, JPEG, WebP или GIF до ${formatLimit(chatMediaMaxBytes.value)}.`,
+  hint: site.t(
+    `PNG, JPEG, WebP или GIF до ${formatLimit(chatMediaMaxBytes.value)}.`,
+    `PNG, JPEG, WebP, or GIF up to ${formatLimit(chatMediaMaxBytes.value)}.`
+  ),
 }))
 const fileInput = ref<HTMLInputElement>()
 const composerInput = ref<HTMLTextAreaElement>()
@@ -205,10 +217,16 @@ const serverBlocked = computed(() =>
 
 const serverStatusText = computed(() => {
   if (messenger.serverStatus.value === 'ambiguous') {
-    return 'Обнаружено несколько активных серверов. Локальный чат временно недоступен.'
+    return site.t(
+      'Обнаружено несколько активных серверов. Локальный чат временно недоступен.',
+      'Multiple active servers detected. Local chat is temporarily unavailable.'
+    )
   }
   if (messenger.serverStatus.value === 'absent') {
-    return 'Локальный серверный чат доступен только когда вы находитесь на игровом сервере.'
+    return site.t(
+      'Локальный серверный чат доступен только когда вы находитесь на игровом сервере.',
+      'Local server chat is available only while you are on a game server.'
+    )
   }
   return ''
 })
@@ -225,20 +243,21 @@ const canSubmit = computed(() => {
 
 const connectionMeta = computed(() => {
   switch (messenger.connection.value) {
-    case 'live': return { label: 'В сети', cls: 'is-live' }
-    case 'connecting': return { label: 'Подключение…', cls: '' }
-    case 'fallback': return { label: 'Автообновление', cls: 'is-reconnecting' }
-    case 'error': return { label: 'Ошибка связи', cls: 'is-error' }
-    default: return { label: 'Офлайн', cls: '' }
+    case 'live': return { label: site.t('В сети', 'Live'), cls: 'is-live' }
+    case 'connecting': return { label: site.t('Подключение', 'Connecting'), cls: '' }
+    case 'fallback': return { label: site.t('Автообновление', 'Polling'), cls: 'is-reconnecting' }
+    case 'error': return { label: site.t('Ошибка связи', 'Error'), cls: 'is-error' }
+    default: return { label: site.t('Офлайн', 'Offline'), cls: '' }
   }
 })
 
 // Channels split into categories
 const filteredChannels = computed(() => {
-  const term = channelQuery.value.trim().toLocaleLowerCase('ru')
+  const loc = intlLocale(site.locale)
+  const term = channelQuery.value.trim().toLocaleLowerCase(loc)
   const list = messenger.channels.value
   if (!term) return list
-  return list.filter(c => c.title.toLocaleLowerCase('ru').includes(term))
+  return list.filter(c => c.title.toLocaleLowerCase(loc).includes(term))
 })
 
 const systemChannels = computed(() =>
@@ -285,16 +304,16 @@ function channelLastMessage(channelId: string): MessengerMessage | null {
 
 function channelPreview(channelId: string): string {
   const msg = channelLastMessage(channelId)
-  if (!msg) return 'Нет сообщений'
-  if (msg.status === 'failed') return 'Не отправлено'
+  if (!msg) return site.t('Нет сообщений', 'No messages')
+  if (msg.status === 'failed') return site.t('Не отправлено', 'Failed')
   if (msg.text.trim()) return msg.text.replace(/\s+/g, ' ').trim()
   const media = msg.parsedMedia ?? msg.pendingMedia
-  if (!media) return 'Сообщение'
-  if (media.kind === 'image') return 'Изображение'
-  if (media.kind === 'link') return 'Ссылка'
-  if (media.kind === 'sticker' || media.kind === 'pack_sticker') return 'Стикер'
-  if (media.kind === 'pack_emoji' || media.kind === 'inline_emoji') return 'Эмодзи'
-  return 'Вложение'
+  if (!media) return site.t('Сообщение', 'Message')
+  if (media.kind === 'image') return site.t('Изображение', 'Image')
+  if (media.kind === 'link') return site.t('Ссылка', 'Link')
+  if (media.kind === 'sticker' || media.kind === 'pack_sticker') return site.t('Стикер', 'Sticker')
+  if (media.kind === 'pack_emoji' || media.kind === 'inline_emoji') return site.t('Эмодзи', 'Emoji')
+  return site.t('Вложение', 'Attachment')
 }
 
 function formatShortTime(iso: string): string {
@@ -302,9 +321,9 @@ function formatShortTime(iso: string): string {
   if (Number.isNaN(date.getTime())) return ''
   const now = new Date()
   if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+    return formatLocaleTime(iso, site.locale, { hour: '2-digit', minute: '2-digit' })
   }
-  return date.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' })
+  return formatLocaleDate(iso, site.locale, { day: '2-digit', month: '2-digit' })
 }
 
 function formatDayLabel(iso: string): string {
@@ -313,9 +332,9 @@ function formatDayLabel(iso: string): string {
   const today = new Date()
   const yesterday = new Date(today)
   yesterday.setDate(today.getDate() - 1)
-  if (date.toDateString() === today.toDateString()) return 'Сегодня'
-  if (date.toDateString() === yesterday.toDateString()) return 'Вчера'
-  return date.toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' })
+  if (date.toDateString() === today.toDateString()) return site.t('Сегодня', 'Today')
+  if (date.toDateString() === yesterday.toDateString()) return site.t('Вчера', 'Yesterday')
+  return formatLocaleDate(iso, site.locale, { day: 'numeric', month: 'long', year: 'numeric' })
 }
 
 function dayKey(iso: string): string {
@@ -428,33 +447,33 @@ function reactionTitle(code: string): string {
 }
 
 function channelSubtitle(channel: ChatChannel): string {
-  if (channel.kind === 'global') return 'Общий канал всех игроков MediaChat'
+  if (channel.kind === 'global') return site.t('Общий канал игроков', 'Shared channel for players')
   if (channel.kind === 'server') {
-    if (messenger.serverStatus.value === 'absent') return 'Нужен вход на игровой сервер'
-    if (messenger.serverStatus.value === 'ambiguous') return 'Несколько активных серверов'
-    return 'Локальный чат игрового сервера'
+    if (messenger.serverStatus.value === 'absent') return site.t('Нужен вход на игровой сервер', 'Join a game server first')
+    if (messenger.serverStatus.value === 'ambiguous') return site.t('Несколько активных серверов', 'Multiple active servers')
+    return site.t('Локальный чат сервера', 'Local server chat')
   }
   if (channel.kind === 'group') {
     const access = channel.access === 'open'
-      ? 'Открытая группа'
+      ? site.t('Открытая группа', 'Open group')
       : channel.access === 'request'
-        ? 'По заявке'
-        : 'По приглашению'
-    return channel.memberCount ? `${access} · Участников: ${channel.memberCount}` : access
+        ? site.t('По заявке', 'Request to join')
+        : site.t('По приглашению', 'Invite only')
+    return channel.memberCount ? `${access} / ${site.t(`Участников: ${channel.memberCount}`, `Members: ${channel.memberCount}`)}` : access
   }
   const peer = dmPeerInfo(channel)
-  if (!peer) return 'Личная переписка'
+  if (!peer) return site.t('Личная переписка', 'Direct message')
   const bits: string[] = []
   if (peer.handle) bits.push(`@${peer.handle}`)
-  if (peer.online) bits.push(peer.serverName ? `В игре: ${peer.serverName}` : 'В игре')
-  else bits.push('Не в сети')
-  return bits.join(' · ')
+  if (peer.online) bits.push(peer.serverName ? site.t(`В игре: ${peer.serverName}`, `In game: ${peer.serverName}`) : site.t('В игре', 'In game'))
+  else bits.push(site.t('Не в сети', 'Offline'))
+  return bits.join(' / ')
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} Б`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КиБ`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} МиБ`
+  if (bytes < 1024) return `${bytes} ${site.t('Б', 'B')}`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} ${site.t('КиБ', 'KiB')}`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} ${site.t('МиБ', 'MiB')}`
 }
 
 // Player cache updater
@@ -544,7 +563,17 @@ watch(() => messenger.messages.value.length, (newLen, oldLen) => {
 })
 
 // Actions
+function openMessengerView(view: 'chats' | 'friends' | 'reports') {
+  site.messengerView = view
+  if (view !== 'chats') mobileView.value = 'chat'
+}
+
+watch(() => site.messengerView, view => {
+  if (view !== 'chats') mobileView.value = 'chat'
+})
+
 function selectChannel(id: string) {
+  site.messengerView = 'chats'
   messenger.select(id)
   mobileView.value = 'chat'
 }
@@ -945,10 +974,11 @@ async function handleOpenDm(userId: string) {
   try {
     const channel = await messenger.openDirect(userId)
     if (channel) {
+      site.messengerView = 'chats'
       mobileView.value = 'chat'
       dialogs.value?.closeAll()
     } else {
-      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось открыть переписку.')
+      dialogs.value?.setFeedback(messenger.error.value || site.t('Не удалось открыть переписку.', 'Could not open direct message.'))
     }
   } finally {
     dialogs.value?.setBusy(false)
@@ -1119,20 +1149,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="messenger-shell" :data-mobile-view="mobileView" aria-label="Чаты MediaChat">
+  <section class="messenger-shell" :data-mobile-view="mobileView" :aria-label="site.t('Чаты MediaChat', 'MediaChat Chats')">
     <div v-if="messenger.error.value" class="messenger-banner" role="alert">
       <p>{{ messenger.error.value }}</p>
       <button type="button" class="msg-btn-secondary msg-btn-compact" @click="messenger.refresh()">
-        <RefreshCw :size="13" aria-hidden="true" />Повторить
+        <RefreshCw :size="13" aria-hidden="true" />{{ site.t('Повторить', 'Retry') }}
       </button>
     </div>
 
     <div class="messenger-frame">
       <!-- Left sidebar: channel list -->
-      <aside class="messenger-sidebar" aria-label="Список чатов">
+      <aside class="messenger-sidebar" :aria-label="site.t('Список чатов', 'Chat list')">
         <header class="messenger-sidebar-head">
           <div class="messenger-sidebar-title">
-            <h1>Чаты</h1>
+            <h1>{{ site.t('Чаты', 'Chats') }}</h1>
             <div style="display:flex;align-items:center;gap:6px">
               <span class="messenger-live-pill" :class="connectionMeta.cls" role="status">
                 <span class="messenger-live-dot" aria-hidden="true" />
@@ -1142,8 +1172,8 @@ onBeforeUnmount(() => {
                 type="button"
                 class="msg-btn-icon"
                 :disabled="messenger.loading.value"
-                aria-label="Обновить чаты"
-                title="Обновить"
+                :aria-label="site.t('Обновить чаты', 'Refresh chats')"
+                :title="site.t('Обновить', 'Refresh')"
                 @click="messenger.refresh()"
               >
                 <RefreshCw :size="15" aria-hidden="true" />
@@ -1151,53 +1181,86 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <label class="messenger-search">
-            <Search :size="15" aria-hidden="true" />
-            <input v-model="channelQuery" type="search" placeholder="Найти чат…">
-          </label>
-
-          <div class="messenger-quick-actions">
+          <div class="messenger-view-tabs" role="group" :aria-label="site.t('Разделы чатов', 'Chat sections')">
             <button
-              v-if="canSend"
               type="button"
-              class="msg-btn-secondary"
-              @click="dialogs?.openDm()"
+              :aria-pressed="site.messengerView === 'chats'"
+              :class="{ 'is-active': site.messengerView === 'chats' }"
+              @click="openMessengerView('chats')"
             >
-              <MessageSquare :size="14" aria-hidden="true" />Написать
+              <MessageSquare :size="14" aria-hidden="true" />
+              <span>{{ site.t('Чаты', 'Chats') }}</span>
             </button>
             <button
               type="button"
-              class="msg-btn-secondary"
-              @click="dialogs?.openBrowseGroups()"
+              :aria-pressed="site.messengerView === 'friends'"
+              :class="{ 'is-active': site.messengerView === 'friends' }"
+              @click="openMessengerView('friends')"
             >
-              <Search :size="14" aria-hidden="true" />Группы
+              <UserCheck :size="14" aria-hidden="true" />
+              <span>{{ site.t('Друзья', 'Friends') }}</span>
+              <span v-if="incomingRequests" class="messenger-badge">{{ incomingRequests }}</span>
             </button>
             <button
-              v-if="canCreateGroup"
               type="button"
-              class="msg-btn-secondary"
-              @click="dialogs?.openCreateGroup()"
+              :aria-pressed="site.messengerView === 'reports'"
+              :class="{ 'is-active': site.messengerView === 'reports' }"
+              @click="openMessengerView('reports')"
             >
-              <Plus :size="14" aria-hidden="true" />Создать
+              <Flag :size="14" aria-hidden="true" />
+              <span>{{ site.t('Жалобы', 'Reports') }}</span>
             </button>
           </div>
+
+          <template v-if="site.messengerView === 'chats'">
+            <label class="messenger-search">
+              <Search :size="15" aria-hidden="true" />
+              <input v-model="channelQuery" type="search" :placeholder="site.t('Поиск', 'Search')">
+            </label>
+
+            <div class="messenger-quick-actions">
+              <button
+                v-if="canSend"
+                type="button"
+                class="msg-btn-secondary"
+                @click="dialogs?.openDm()"
+              >
+                <MessageSquare :size="14" aria-hidden="true" />{{ site.t('Написать', 'Message') }}
+              </button>
+              <button
+                type="button"
+                class="msg-btn-secondary"
+                @click="dialogs?.openBrowseGroups()"
+              >
+                <Search :size="14" aria-hidden="true" />{{ site.t('Группы', 'Groups') }}
+              </button>
+              <button
+                v-if="canCreateGroup"
+                type="button"
+                class="msg-btn-secondary"
+                @click="dialogs?.openCreateGroup()"
+              >
+                <Plus :size="14" aria-hidden="true" />{{ site.t('Создать', 'New') }}
+              </button>
+            </div>
+          </template>
         </header>
 
         <div class="messenger-channel-scroll">
           <p v-if="messenger.loading.value && !messenger.channels.value.length" class="messenger-empty" role="status">
-            Загружаем чаты…
+            {{ site.t('Загружаем чаты', 'Loading chats') }}
           </p>
 
           <template v-else-if="filteredChannels.length">
-            <section v-if="systemChannels.length" class="messenger-group-section" aria-label="Каналы">
-              <div class="messenger-section-label"><span>Каналы</span></div>
+            <section v-if="systemChannels.length" class="messenger-group-section" :aria-label="site.t('Каналы', 'Channels')">
+              <div class="messenger-section-label"><span>{{ site.t('Каналы', 'Channels') }}</span></div>
               <button
                 v-for="ch in systemChannels"
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
-                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
                 <span class="messenger-channel-icon" aria-hidden="true">
@@ -1221,9 +1284,9 @@ onBeforeUnmount(() => {
               </button>
             </section>
 
-            <section v-if="groupChannels.length" class="messenger-group-section" aria-label="Группы">
+            <section v-if="groupChannels.length" class="messenger-group-section" :aria-label="site.t('Группы', 'Groups')">
               <div class="messenger-section-label">
-                <span>Группы</span>
+                <span>{{ site.t('Группы', 'Groups') }}</span>
                 <span>{{ groupChannels.length }}</span>
               </div>
               <button
@@ -1231,8 +1294,8 @@ onBeforeUnmount(() => {
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
-                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
                 <span class="messenger-channel-icon" aria-hidden="true">
@@ -1241,7 +1304,7 @@ onBeforeUnmount(() => {
                 <span class="messenger-channel-copy">
                   <span class="messenger-channel-top">
                     <span class="messenger-channel-name">{{ ch.title }}</span>
-                    <span v-if="ch.isOwner && ch.requestCount" class="messenger-badge" :title="`Заявок: ${ch.requestCount}`">
+                    <span v-if="ch.isOwner && ch.requestCount" class="messenger-badge" :title="site.t(`Заявок: ${ch.requestCount}`, `Requests: ${ch.requestCount}`)">
                       {{ ch.requestCount }}
                     </span>
                     <span v-else-if="channelLastMessage(ch.id)" class="messenger-channel-time">
@@ -1253,9 +1316,9 @@ onBeforeUnmount(() => {
               </button>
             </section>
 
-            <section v-if="dmChannels.length" class="messenger-group-section" aria-label="Личные сообщения">
+            <section v-if="dmChannels.length" class="messenger-group-section" :aria-label="site.t('Личные сообщения', 'Direct messages')">
               <div class="messenger-section-label">
-                <span>Личные</span>
+                <span>{{ site.t('Личные', 'Direct') }}</span>
                 <span>{{ dmChannels.length }}</span>
               </div>
               <button
@@ -1263,8 +1326,8 @@ onBeforeUnmount(() => {
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
-                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
                 <span class="messenger-channel-icon" aria-hidden="true">
@@ -1293,20 +1356,46 @@ onBeforeUnmount(() => {
           </template>
 
           <p v-else class="messenger-empty">
-            {{ channelQuery.trim() ? 'По вашему запросу чаты не найдены.' : 'Чатов пока нет.' }}
+            {{ channelQuery.trim() ? site.t('По запросу чаты не найдены.', 'No matching chats.') : site.t('Чатов пока нет.', 'No chats yet.') }}
           </p>
         </div>
       </aside>
 
       <!-- Right active conversation pane -->
-      <section class="messenger-main" aria-label="Активная беседа">
-        <template v-if="messenger.activeChannel.value">
+      <section class="messenger-main" :aria-label="site.messengerView === 'friends' ? site.t('Друзья', 'Friends') : (site.messengerView === 'reports' ? site.t('Жалобы и обращения', 'Reports and appeals') : site.t('Активная беседа', 'Active conversation'))">
+        <template v-if="site.messengerView !== 'chats'">
+          <header class="messenger-chat-head messenger-back-bar">
+            <div class="messenger-chat-head-left">
+              <button
+                type="button"
+                class="msg-btn-icon messenger-back-btn"
+                :aria-label="site.t('К списку чатов', 'Back to chats')"
+                @click="backToList"
+              >
+                <ChevronLeft :size="20" aria-hidden="true" />
+              </button>
+              <div class="messenger-chat-meta">
+                <h2>{{ site.messengerView === 'friends' ? site.t('Друзья', 'Friends') : site.t('Жалобы и обращения', 'Reports and appeals') }}</h2>
+              </div>
+            </div>
+          </header>
+          <Community
+            :key="site.messengerView + ':' + (site.user?.id || '')"
+            :view="site.messengerView"
+            embedded
+            @changed="emit('changed')"
+            @open-admin="site.page = 'admin'"
+            @open-dm="handleOpenDm"
+            @counts="incomingRequests = $event.incoming"
+          />
+        </template>
+        <template v-else-if="messenger.activeChannel.value">
           <header class="messenger-chat-head">
             <div class="messenger-chat-head-left">
               <button
                 type="button"
                 class="msg-btn-icon messenger-back-btn"
-                aria-label="К списку чатов"
+                :aria-label="site.t('К списку чатов', 'Back to chats')"
                 @click="backToList"
               >
                 <ChevronLeft :size="20" aria-hidden="true" />
@@ -1344,7 +1433,7 @@ onBeforeUnmount(() => {
                 @click="openManageActiveGroup"
               >
                 <Settings2 :size="14" aria-hidden="true" />
-                <span>{{ messenger.activeChannel.value.isOwner ? 'Настройки' : 'Участники' }}</span>
+                <span>{{ messenger.activeChannel.value.isOwner ? site.t('Настройки', 'Settings') : site.t('Участники', 'Members') }}</span>
               </button>
             </div>
           </header>
@@ -1358,25 +1447,25 @@ onBeforeUnmount(() => {
               <div ref="streamContent" class="messenger-stream-content">
                 <button
                   v-if="messenger.hasOlder.value && messenger.messages.value.length"
-                type="button"
-                class="msg-btn-secondary msg-btn-compact messenger-load-older"
-                :disabled="messenger.loadingOlder.value"
-                @click="loadOlderMessages"
-              >
-                {{ messenger.loadingOlder.value ? 'Загружаем…' : 'Загрузить ранние сообщения' }}
-              </button>
+                  type="button"
+                  class="msg-btn-secondary msg-btn-compact messenger-load-older"
+                  :disabled="messenger.loadingOlder.value"
+                  @click="loadOlderMessages"
+                >
+                  {{ messenger.loadingOlder.value ? site.t('Загружаем', 'Loading') : site.t('Загрузить ранние сообщения', 'Load older messages') }}
+                </button>
 
               <div v-if="messenger.loading.value && !messenger.messages.value.length" class="messenger-empty" role="status">
-                <strong>Загружаем историю…</strong>
+                <strong>{{ site.t('Загружаем историю', 'Loading history') }}</strong>
               </div>
               <div v-else-if="!messenger.messages.value.length" class="messenger-empty">
                 <MessageSquare :size="28" aria-hidden="true" />
-                <strong>Пока тихо</strong>
+                <strong>{{ site.t('Пока тихо', 'No messages yet') }}</strong>
                 <p>
                   {{
                     serverBlocked
-                      ? 'Войдите на игровой сервер, чтобы писать в локальный чат.'
-                      : 'Напишите первое сообщение в этом чате.'
+                      ? site.t('Войдите на игровой сервер, чтобы писать в локальный чат.', 'Join a game server to send local chat messages.')
+                      : site.t('Напишите первое сообщение в этом чате.', 'Write the first message in this chat.')
                   }}
                 </p>
               </div>
@@ -1468,15 +1557,15 @@ onBeforeUnmount(() => {
                       </div>
 
                       <div v-if="msg.status === 'sending'" class="messenger-msg-status" role="status">
-                        Отправляется…
+                        {{ site.t('Отправляется', 'Sending') }}
                       </div>
                       <div v-else-if="msg.status === 'failed'" class="messenger-msg-status is-error" role="alert">
-                        <span>{{ msg.error || 'Не удалось отправить сообщение.' }}</span>
+                        <span>{{ msg.error || site.t('Не удалось отправить сообщение.', 'Failed to send message.') }}</span>
                         <button type="button" class="msg-btn-secondary msg-btn-compact" @click="retryMessage(msg)">
-                          <RotateCcw :size="12" aria-hidden="true" />Повторить
+                          <RotateCcw :size="12" aria-hidden="true" />{{ site.t('Повторить', 'Retry') }}
                         </button>
                         <button type="button" class="msg-btn-danger msg-btn-compact" @click="discardMessage(msg)">
-                          <Trash2 :size="12" aria-hidden="true" />Удалить
+                          <Trash2 :size="12" aria-hidden="true" />{{ site.t('Удалить', 'Delete') }}
                         </button>
                       </div>
                     </div>
@@ -1527,15 +1616,15 @@ onBeforeUnmount(() => {
               class="messenger-scroll-bottom"
               @click="scrollToBottom('smooth')"
             >
-              <ArrowDown :size="14" aria-hidden="true" />Вниз
+              <ArrowDown :size="14" aria-hidden="true" />{{ site.t('Вниз', 'Bottom') }}
             </button>
           </div>
 
           <!-- Composer -->
           <div class="messenger-composer-wrap">
             <!-- @mention autocomplete popup -->
-            <div v-if="mentionOpen" class="messenger-popover" role="listbox" aria-label="Поиск игрока">
-              <p v-if="mentionLoading" class="messenger-composer-hint" role="status">Ищем игроков…</p>
+            <div v-if="mentionOpen" class="messenger-popover" role="listbox" :aria-label="site.t('Поиск игрока', 'Search player')">
+              <p v-if="mentionLoading" class="messenger-composer-hint" role="status">{{ site.t('Ищем игроков', 'Searching players') }}</p>
               <template v-else-if="mentionResults.length">
                 <button
                   v-for="(player, idx) in mentionResults"
@@ -1566,7 +1655,7 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Sticker / Emoji packs popover -->
-            <div v-if="packPopoverOpen" class="messenger-popover is-packs" aria-label="Стикеры и эмодзи">
+            <div v-if="packPopoverOpen" class="messenger-popover is-packs" :aria-label="site.t('Стикеры и эмодзи', 'Stickers and emoji')">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                 <div class="messenger-pack-tabs" style="flex:1 1 auto">
                   <button
@@ -1574,21 +1663,21 @@ onBeforeUnmount(() => {
                     :class="{ 'is-active': packTab === 'sticker' }"
                     @click="packTab = 'sticker'"
                   >
-                    Стикеры
+                    {{ site.t('Стикеры', 'Stickers') }}
                   </button>
                   <button
                     type="button"
                     :class="{ 'is-active': packTab === 'emoji' }"
                     @click="packTab = 'emoji'"
                   >
-                    Эмодзи
+                    {{ site.t('Эмодзи', 'Emoji') }}
                   </button>
                 </div>
                 <button
                   type="button"
                   class="msg-btn-icon"
                   :disabled="messenger.packsLoading.value"
-                  aria-label="Обновить наборы"
+                  :aria-label="site.t('Обновить наборы', 'Refresh packs')"
                   @click="messenger.loadPacks()"
                 >
                   <RefreshCw :size="14" aria-hidden="true" />
@@ -1596,7 +1685,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="msg-btn-icon"
-                  aria-label="Закрыть панель"
+                  :aria-label="site.t('Закрыть панель', 'Close panel')"
                   @click="packPopoverOpen = false"
                 >
                   <X :size="15" aria-hidden="true" />
@@ -1604,7 +1693,7 @@ onBeforeUnmount(() => {
               </div>
 
               <p v-if="messenger.packsLoading.value && !messenger.packs.value.length" class="messenger-chat-sub" role="status">
-                Загружаем наборы…
+                {{ site.t('Загружаем наборы', 'Loading packs') }}
               </p>
               <template v-else-if="visiblePacks.length">
                 <div v-for="pack in visiblePacks" :key="pack.id" class="messenger-pack-group">
@@ -1616,7 +1705,7 @@ onBeforeUnmount(() => {
                       class="msg-btn-secondary msg-btn-compact"
                       @click="handleCollectPack(pack.id, !pack.added)"
                     >
-                      {{ pack.added ? 'Убрать' : 'Добавить' }}
+                      {{ pack.added ? site.t('Убрать', 'Remove') : site.t('Добавить', 'Add') }}
                     </button>
                   </div>
                   <div class="messenger-pack-grid" :class="{ 'is-emoji': pack.kind === 'emoji' }">
@@ -1635,20 +1724,20 @@ onBeforeUnmount(() => {
                 </div>
               </template>
               <p v-else class="messenger-chat-sub">
-                {{ packTab === 'sticker' ? 'Доступных стикерпаков пока нет.' : 'Доступных наборов эмодзи пока нет.' }}
+                {{ packTab === 'sticker' ? site.t('Доступных стикерпаков пока нет.', 'No sticker packs available.') : site.t('Доступных наборов эмодзи пока нет.', 'No emoji packs available.') }}
               </p>
 
               <template v-if="collectablePacks.length && messenger.canAddPacks.value">
                 <div class="messenger-section-divider">
-                  <h3>Другие наборы</h3>
+                  <h3>{{ site.t('Другие наборы', 'Other packs') }}</h3>
                   <div v-for="pack in collectablePacks" :key="pack.id" class="messenger-pack-head">
-                    <span>{{ pack.name }} · {{ pack.ownerName }}</span>
+                    <span>{{ pack.name }} / {{ pack.ownerName }}</span>
                     <button
                       type="button"
                       class="msg-btn-secondary msg-btn-compact"
                       @click="handleCollectPack(pack.id, true)"
                     >
-                      Добавить
+                      {{ site.t('Добавить', 'Add') }}
                     </button>
                   </div>
                 </div>
@@ -1682,13 +1771,13 @@ onBeforeUnmount(() => {
             </div>
 
             <p v-if="isSlashCommand" class="messenger-composer-hint" role="status">
-              Команды выполняются локально в Minecraft. Отправка команд из браузера отключена.
+              {{ site.t('Команды выполняются в Minecraft. Отправка команд из браузера отключена.', 'Commands run in Minecraft. Sending commands from the browser is disabled.') }}
             </p>
             <p v-else-if="composerError" class="messenger-composer-hint is-error" role="alert">
               {{ composerError }}
             </p>
             <p v-else-if="!canSend" class="messenger-composer-hint" role="status">
-              У вашей роли нет права отправки сообщений.
+              {{ site.t('У вашей роли нет права отправки сообщений.', 'Your role cannot send messages.') }}
             </p>
 
             <form class="messenger-composer" @submit.prevent="submitMessage">
@@ -1704,8 +1793,8 @@ onBeforeUnmount(() => {
                   type="button"
                   class="msg-btn-icon"
                   :disabled="composerDisabled || uploading"
-                  aria-label="Прикрепить изображение"
-                  :title="'Изображение (до ' + formatLimit(chatMediaMaxBytes) + ')'"
+                  :aria-label="site.t('Прикрепить изображение', 'Attach image')"
+                  :title="site.t('Изображение (до ', 'Image (up to ') + formatLimit(chatMediaMaxBytes) + ')'"
                   @click="triggerFilePick"
                 >
                   <ImagePlus :size="18" aria-hidden="true" />
@@ -1716,8 +1805,8 @@ onBeforeUnmount(() => {
                   class="msg-btn-icon"
                   data-action="pick-drive-file"
                   :disabled="composerDisabled || uploading"
-                  aria-label="Выбрать изображение с диска MediaChat"
-                  :title="'С диска MediaChat (PNG, JPEG, WebP, GIF до ' + formatLimit(chatMediaMaxBytes) + ')'"
+                  :aria-label="site.t('Выбрать изображение с диска MediaChat', 'Pick image from MediaChat Drive')"
+                  :title="site.t('С диска MediaChat (PNG, JPEG, WebP, GIF до ', 'From Drive (PNG, JPEG, WebP, GIF up to ') + formatLimit(chatMediaMaxBytes) + ')'"
                   @click="openDrivePicker"
                 >
                   <FolderOpen :size="18" aria-hidden="true" />
@@ -1726,8 +1815,8 @@ onBeforeUnmount(() => {
                   type="button"
                   class="msg-btn-icon"
                   :disabled="composerDisabled"
-                  aria-label="Прикрепить ссылку"
-                  title="HTTPS-ссылка"
+                  :aria-label="site.t('Прикрепить ссылку', 'Attach link')"
+                  :title="site.t('HTTPS-ссылка', 'HTTPS link')"
                   @click="openLinkModal"
                 >
                   <Link2 :size="18" aria-hidden="true" />
@@ -1738,8 +1827,8 @@ onBeforeUnmount(() => {
                   class="msg-btn-icon"
                   :class="{ 'is-active': packPopoverOpen }"
                   :disabled="composerDisabled"
-                  aria-label="Стикеры и эмодзи"
-                  title="Стикеры и эмодзи"
+                  :aria-label="site.t('Стикеры и эмодзи', 'Stickers and emoji')"
+                  :title="site.t('Стикеры и эмодзи', 'Stickers and emoji')"
                   @click="togglePackPopover"
                 >
                   <Smile :size="18" aria-hidden="true" />
@@ -1753,8 +1842,8 @@ onBeforeUnmount(() => {
                   maxlength="2000"
                   :value="currentDraft"
                   :disabled="composerDisabled"
-                  :placeholder="serverBlocked ? 'Локальный чат доступен только в игре' : (uploading ? 'Загружаем изображение…' : 'Сообщение (@ для упоминания игрока)')"
-                  aria-label="Текст сообщения"
+                  :placeholder="serverBlocked ? site.t('Локальный чат доступен только в игре', 'Local chat is available only in game') : (uploading ? site.t('Загружаем изображение', 'Uploading image') : site.t('Сообщение (@ для упоминания)', 'Message (@ to mention)'))"
+                  :aria-label="site.t('Текст сообщения', 'Message text')"
                   @input="updateDraft(($event.target as HTMLTextAreaElement).value); autoResize()"
                   @click="detectMentionTrigger"
                   @keydown="onComposerKeydown"
@@ -1765,10 +1854,10 @@ onBeforeUnmount(() => {
                 type="submit"
                 class="msg-btn messenger-send-btn"
                 :disabled="!canSubmit"
-                aria-label="Отправить сообщение"
+                :aria-label="site.t('Отправить сообщение', 'Send message')"
               >
                 <Send :size="16" aria-hidden="true" />
-                <span>Отправить</span>
+                <span>{{ site.t('Отправить', 'Send') }}</span>
               </button>
             </form>
           </div>
@@ -1776,8 +1865,8 @@ onBeforeUnmount(() => {
 
         <div v-else class="messenger-empty">
           <MessageSquare :size="32" aria-hidden="true" />
-          <strong>{{ messenger.loading.value ? 'Загружаем чаты…' : 'Выберите чат' }}</strong>
-          <p v-if="!messenger.loading.value">Выберите канал, группу или личную переписку слева.</p>
+          <strong>{{ messenger.loading.value ? site.t('Загружаем чаты', 'Loading chats') : site.t('Выберите чат', 'Select a chat') }}</strong>
+          <p v-if="!messenger.loading.value">{{ site.t('Выберите канал, группу или личную переписку слева.', 'Choose a channel, group, or direct message on the left.') }}</p>
         </div>
       </section>
     </div>
@@ -1808,8 +1897,8 @@ onBeforeUnmount(() => {
     <DriveFilePicker
       v-if="site.user"
       v-model:open="drivePickerOpen"
-      title="Выбрать изображение с диска"
-      confirm-label="Прикрепить"
+      :title="site.t('Выбрать изображение с диска', 'Pick image from Drive')"
+      :confirm-label="site.t('Прикрепить', 'Attach')"
       :accept="chatDriveAccept"
       :busy="drivePickerBusy"
       :error="drivePickerError"

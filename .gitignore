@@ -3,6 +3,8 @@
 /chat-designs.html
 *.[mM][dD]
 !/README.md
+!/CHANGELOG.md
+!/ops/server/README.md
 *.markdown
 *.mdx
 *.doc

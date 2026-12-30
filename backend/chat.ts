@@ -1,4 +1,5 @@
-import {avatarUrl,check,json,now,permit,session,Store,str,uuid,type Routes} from './core'
+import {timingSafeEqual} from 'node:crypto'
+import {avatarUrl,check,hash,json,now,permit,session,Store,str,uuid,type Routes} from './core'
 import {blocked,blockedIds,notify} from './community'
 import {chatMedia} from './chat-media'
 import {getChatMediaMaxBytes} from './upload-settings'
@@ -640,6 +641,63 @@ export function chat(s:Store,route:Routes){
       publishChatEvent(s,id,'group','channel',outcome.remaining)
     }
     return {ok:true,deleted:outcome.deleted}
+  })
+
+  const requireServer=(req:Request)=>{
+    const serverKey=s.config.serverKey
+    const value=req.headers.get('authorization')||''
+    check(serverKey&&timingSafeEqual(Buffer.from(hash(value)),Buffer.from(hash('Bearer '+serverKey))),'Нужен ключ игрового сервера.',403)
+  }
+
+  route('POST','/api/game/dm',async(req)=>{
+    requireServer(req)
+    const b=await json(req)
+    const sender=s.gameUser(str(b.senderId,80))
+    const recipient=s.gameUser(str(b.recipientId,80))
+    permit(sender,'game.join')
+    permit(sender,'chat.send')
+    check(sender.id!==recipient.id,'Нельзя создать переписку с собой.')
+    permit(recipient,'game.join')
+    check(!blocked(s,sender.id,recipient.id),'Переписка недоступна.',403)
+    const text=b.text
+    check(typeof text==='string'&&text.trim().length>0&&text.trim().length<=2000&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text),
+      'Слишком длинное или некорректное сообщение.')
+    const key=clientId(b.clientId)
+    const [a,z]=[sender.id,recipient.id].sort()
+    const id='dm:'+a+':'+z
+    const {message,createdChannel,insertedChanges}=s.atomic(()=>{
+      const existing=s.one<ChatMessageRow>(`SELECT ${messageFields}
+        FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.senderId=? AND m.clientId=?`,sender.id,key)
+      if(existing){
+        check(existing.channelId===id,'Идентификатор отправки уже использован для другого чата.',409)
+        return {message:existing,createdChannel:false,insertedChanges:0}
+      }
+      const stamp=now()
+      let channelChanged=s.run(
+        'INSERT INTO chat_channels(id,kind,title,ownerId,access,fullHistory,createdAt) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING',
+        id,'dm',recipient.name,sender.id,'invite',1,stamp
+      ).changes>0
+      for(const userId of [a,z]){
+        if(s.run('INSERT INTO chat_members(channelId,userId,joinedAt) VALUES(?,?,?) ON CONFLICT(channelId,userId) DO NOTHING',id,userId,stamp).changes>0){
+          channelChanged=true
+        }
+      }
+      const messageId=uuid()
+      const inserted=s.run(
+        'INSERT INTO chat_messages(id,channelId,senderId,clientId,text,media,createdAt) VALUES(?,?,?,?,?,?,?)',
+        messageId,id,sender.id,key,text,null,stamp
+      )
+      const saved=s.one<ChatMessageRow>(`SELECT ${messageFields}
+        FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=?`,messageId)
+      check(saved,'Не удалось сохранить сообщение.',500)
+      return {message:saved,createdChannel:channelChanged,insertedChanges:inserted.changes}
+    })
+    if(createdChannel)publishChatEvent(s,id,'dm','channel',[a,z])
+    if(insertedChanges){
+      publishChatEvent(s,id,'dm','message')
+      notify(s,recipient.id,'chat.dm',(sender.name+': '+text).slice(0,180))
+    }
+    return {ok:true,channelId:id,duplicate:!insertedChanges,message:messageView(message)}
   })
 
   route('POST','/api/chat/dm',async(req)=>{

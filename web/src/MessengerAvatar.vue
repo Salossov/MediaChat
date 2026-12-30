@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { siteUrl } from './api'
 import PlayerAvatar from './PlayerAvatar.vue'
 
+const SKIN_PATH_RE = /\/api\/looks\/[^/]+\/skin(?:[?#]|$)/
+
 const props = withDefaults(defineProps<{
   name: string
   avatarUrl?: string | null
@@ -15,7 +17,17 @@ const props = withDefaults(defineProps<{
 })
 
 const broken = ref(false)
-const safeAvatar = computed(() => (props.avatarUrl ? siteUrl(props.avatarUrl) : null))
+const safeAvatar = computed(() => {
+  if (!props.avatarUrl) return null
+  const url = siteUrl(props.avatarUrl)
+  if (!url || SKIN_PATH_RE.test(url)) return null
+  return url
+})
+const fallbackSkin = computed(() => {
+  if (props.skinUrl) return props.skinUrl
+  if (props.avatarUrl && SKIN_PATH_RE.test(props.avatarUrl)) return props.avatarUrl
+  return null
+})
 watch(safeAvatar, () => { broken.value = false })
 </script>
 
@@ -33,7 +45,7 @@ watch(safeAvatar, () => { broken.value = false })
       decoding="async"
       @error="broken = true"
     >
-    <PlayerAvatar v-else :name="name" :skin-url="skinUrl" :size="size" />
+    <PlayerAvatar v-else :name="name" :skin-url="fallbackSkin" :size="size" />
   </span>
 </template>
 

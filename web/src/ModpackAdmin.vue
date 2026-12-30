@@ -67,6 +67,8 @@ type Item = {
   id: string
   path: string
   filename: string
+  title?: string
+  iconUrl?: string
   kind: 'mod' | 'config' | 'resourcepack' | 'shader' | 'other'
   source: 'upload' | 'modrinth' | 'manual'
   sourceUrl?: string
@@ -131,6 +133,7 @@ type ChannelSummary = {
   channel: Channel
   activeReleaseId: string | null
   version: string | null
+  name?: string | null
   neoForgeVersion?: string | null
   revision: number | null
   fileCount: number
@@ -145,6 +148,7 @@ type ReleaseSummary = {
   id: string
   channel: Channel
   version: string
+  name?: string | null
   neoForgeVersion?: string | null
   revision: number
   note: string
@@ -166,6 +170,7 @@ type AccessEntry = {
 }
 type PlayerHit = { id: string; name: string; email: string; linked: boolean; channel: Channel }
 type Draft = {
+  name?: string
   version: string
   neoForgeVersion?: string | null
   availableNeoForgeVersions?: string[]
@@ -230,8 +235,11 @@ const confirmDeleteItemId = ref('')
 const pickerPlayerId = ref('')
 const fallbackPlayers = ref<PlayerHit[]>([])
 const savedVersion = ref('')
+const packNameDraft = ref('')
+const savedPackName = ref('')
 const neoForgeDraft = ref(NEOFORGE_DEFAULT_VERSION)
 const savedNeoForge = ref(NEOFORGE_DEFAULT_VERSION)
+const brokenIcons = ref<Record<string, boolean>>({})
 const activeFolder = ref('')
 const uploadFolderPath = ref('')
 const expandedFolders = ref<Set<string>>(new Set())
@@ -254,7 +262,10 @@ const optionalCount = computed(() => mods.value.filter(item => groupByMod.value.
 const selectable = (item: Item) => item.kind === 'mod' && /\.jar$/i.test(item.path) && item.path.toLowerCase() !== 'mods/mediachat.jar'
 const groupCandidates = computed(() => {
   const term = groupQuery.value.trim().toLocaleLowerCase('ru')
-  return mods.value.filter(item => selectable(item) && item.filename.toLocaleLowerCase('ru').includes(term))
+  return mods.value.filter(item =>
+    selectable(item) &&
+    `${item.title ?? ''} ${item.filename}`.toLocaleLowerCase('ru').includes(term)
+  )
 })
 const tabs = computed(() => [
   { id: 'mods', label: 'Моды', icon: Layers3, count: mods.value.length },
@@ -267,9 +278,9 @@ const visible = computed(() => {
   const term = query.value.trim().toLocaleLowerCase('ru')
   const rows = items.value.filter(item => {
     if (filter.value !== 'all' && item.kind !== filter.value) return false
-    return !term || `${item.path} ${item.filename} ${item.source}`.toLocaleLowerCase('ru').includes(term)
+    return !term || `${item.title ?? ''} ${item.version ?? ''} ${item.path} ${item.filename} ${item.source}`.toLocaleLowerCase('ru').includes(term)
   })
-  if (sort.value === 'name') rows.sort((a, b) => a.filename.localeCompare(b.filename, 'ru', { numeric: true }))
+  if (sort.value === 'name') rows.sort((a, b) => (a.title || a.filename).localeCompare(b.title || b.filename, 'ru', { numeric: true }))
   if (sort.value === 'recent') rows.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
   if (sort.value === 'size') rows.sort((a, b) => b.size - a.size)
   return rows
@@ -282,10 +293,49 @@ const updates = computed(() => draft.value?.items.filter(item => item.updateAvai
 const neoForgeOptions = computed(() =>
   buildNeoForgeVersionOptions(savedNeoForge.value, draft.value?.availableNeoForgeVersions)
 )
+const packNameDirty = computed(() => packNameDraft.value.trim() !== savedPackName.value)
 const neoForgeDirty = computed(() => {
   const next = neoForgeDraft.value.trim()
   return Boolean(next) && next !== savedNeoForge.value
 })
+
+function modDisplayName(item: Item) {
+  return item.title || item.filename
+}
+
+function modMetaLine(item: Item) {
+  const parts: string[] = []
+  if (item.title) parts.push(item.filename)
+  else parts.push(item.path)
+  if (item.version) parts.push(item.version)
+  return parts.join(' · ')
+}
+
+function safeIconSrc(raw?: string | null) {
+  if (!raw) return ''
+  if (raw.startsWith('/api/pack/admin/icons/')) return raw
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol === 'https:' && parsed.hostname === 'cdn.modrinth.com') return parsed.href
+  } catch {}
+  return ''
+}
+
+function modIconUrl(item: Item) {
+  const src = safeIconSrc(item.iconUrl)
+  if (!src || brokenIcons.value[item.id + ':' + src]) return ''
+  return src
+}
+
+function searchIconUrl(hit: SearchHit) {
+  const src = safeIconSrc(hit.iconUrl)
+  if (!src || brokenIcons.value['hit:' + hit.projectId + ':' + src]) return ''
+  return src
+}
+
+function onModIconError(key: string) {
+  brokenIcons.value[key] = true
+}
 const allFileRoots = computed(() => buildFolderTree(files.value, { sort: sort.value }))
 const fileFolderTree = computed(() => buildFolderTree(visible.value, { sort: sort.value }))
 const isFilteringFiles = computed(() => Boolean(query.value.trim()) || filter.value !== 'all')
@@ -421,6 +471,7 @@ async function request<T>(route: string, init: RequestInit = {}): Promise<T> {
       response.status === 409 &&
       (route === '/api/pack/admin/optional-groups' ||
         route === '/api/pack/admin/loader' ||
+        route === '/api/pack/admin/name' ||
         route.endsWith('/version'))
     ) {
       staleDraft.value = true
@@ -522,13 +573,18 @@ async function load(options: { preserveVersion?: boolean; quiet?: boolean } = {}
     const editedVersion = options.preserveVersion && draft.value && draft.value.version !== savedVersion.value
       ? draft.value.version
       : null
+    const editedName = options.preserveVersion && packNameDraft.value.trim() !== savedPackName.value
+      ? packNameDraft.value
+      : null
     const editedNeoForge = options.preserveVersion && neoForgeDraft.value.trim() !== savedNeoForge.value
       ? neoForgeDraft.value
       : null
     const next = await request<Draft>('/api/pack/admin')
     savedVersion.value = next.version
+    savedPackName.value = (next.name ?? '').trim()
     savedNeoForge.value = next.neoForgeVersion?.trim() || NEOFORGE_DEFAULT_VERSION
     if (editedVersion !== null) next.version = editedVersion
+    packNameDraft.value = editedName !== null ? editedName : savedPackName.value
     neoForgeDraft.value = editedNeoForge !== null ? editedNeoForge : savedNeoForge.value
     draft.value = next
     staleDraft.value = false
@@ -653,10 +709,13 @@ function closeDialog() {
 function acceptDraft(next: Draft) {
   const edited = draft.value?.version !== savedVersion.value
   const version = draft.value?.version
+  const editedName = packNameDraft.value.trim() !== savedPackName.value
   const editedLoader = neoForgeDraft.value.trim() !== savedNeoForge.value
   savedVersion.value = next.version
+  savedPackName.value = (next.name ?? '').trim()
   savedNeoForge.value = next.neoForgeVersion?.trim() || NEOFORGE_DEFAULT_VERSION
   if (edited && version !== undefined) next.version = version
+  if (!editedName) packNameDraft.value = savedPackName.value
   if (!editedLoader) neoForgeDraft.value = savedNeoForge.value
   draft.value = next
 }
@@ -746,6 +805,26 @@ function onTreeKeydown(event: KeyboardEvent, row: PackTreeRow<Item>) {
     const parentEl = focusables.find(el => el.dataset.treeFolderPath === parentPath)
     focusTreeTarget(parentEl)
   }
+}
+
+async function savePackName() {
+  if (!draft.value) return
+  const nextName = packNameDraft.value.trim()
+  if (nextName.length > 80) {
+    error.value = 'Название сборки не должно превышать 80 символов'
+    return
+  }
+  const next = await action('Сохранение названия сборки…', () =>
+    request<Draft>('/api/pack/admin/name', {
+      method: 'POST',
+      body: JSON.stringify({ revision: draft.value?.revision, name: nextName }),
+    })
+  )
+  if (!next) return
+  savedPackName.value = (next.name ?? '').trim()
+  packNameDraft.value = savedPackName.value
+  acceptDraft(next)
+  notice.value = savedPackName.value ? `Название сборки: ${savedPackName.value}` : 'Название сборки очищено'
 }
 
 async function saveNeoForge() {
@@ -1133,6 +1212,9 @@ async function addMod(hit: SearchHit) {
       body: JSON.stringify({
         projectId: hit.projectId,
         versionId: version.versionId,
+        title: hit.title,
+        version: version.version,
+        iconUrl: hit.iconUrl,
         kind: 'mod',
         url: version.downloadUrl,
         sha512: version.sha512,
@@ -1201,19 +1283,22 @@ async function publish() {
   }
   const channel = publishChannel.value
   const version = draft.value.version.trim()
+  const nextName = packNameDraft.value.trim()
   const next = await action(`Публикация в ${channel}…`, () =>
     request<Draft>('/api/pack/admin/publish', {
       method: 'POST',
-      body: JSON.stringify({ version, channel, note: releaseNote.value.trim() }),
+      body: JSON.stringify({ version, name: nextName, channel, note: releaseNote.value.trim() }),
     })
   )
   if (next) {
     savedVersion.value = next.version
+    savedPackName.value = (next.name ?? '').trim()
+    packNameDraft.value = savedPackName.value
     draft.value = next
     releaseNote.value = ''
     closeDialog()
     confirmRollbackId.value = ''
-    notice.value = `Сборка ${version} опубликована в ${channel}`
+    notice.value = `Сборка ${nextName ? nextName + ' ' : ''}${version} опубликована в ${channel}`
   }
 }
 
@@ -1278,7 +1363,7 @@ onBeforeUnmount(() => {
       <header class="pack-head admin-heading">
         <div>
           <div class="pack-title">
-            <h2>Сборка игры</h2>
+            <h2>{{ savedPackName || 'Сборка игры' }}</h2>
             <span class="pack-state-chip" :class="draft.status">
               {{ draft.status === 'draft' ? 'Черновик' : 'Опубликована' }}
             </span>
@@ -1321,10 +1406,33 @@ onBeforeUnmount(() => {
       <section class="pack-settings" aria-label="Настройки сборки">
         <button type="button" class="pack-settings-toggle" :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen">
           <Settings2 :size="16" aria-hidden="true" /> Настройки сборки
-          <span v-if="!settingsOpen">1.21.1 · NeoForge {{ savedNeoForge }} · {{ publishChannel }}</span>
+          <span v-if="!settingsOpen">{{ savedPackName ? savedPackName + ' · ' : '' }}1.21.1 · NeoForge {{ savedNeoForge }} · {{ publishChannel }}</span>
           <ChevronDown :size="16" aria-hidden="true" />
         </button>
         <div v-show="settingsOpen" class="pack-settings-grid">
+          <label class="pack-loader-field">
+            <span>Название сборки</span>
+            <div class="pack-loader-control">
+              <input
+                v-model="packNameDraft"
+                class="pack-note-input"
+                maxlength="80"
+                aria-label="Название сборки"
+                placeholder="MediaChat Pack"
+                :disabled="busy || staleDraft"
+                @keydown.enter.prevent="savePackName"
+              >
+              <button
+                v-if="packNameDirty"
+                type="button"
+                class="pack-button small"
+                :disabled="busy || staleDraft"
+                @click="savePackName"
+              >
+                Сохранить
+              </button>
+            </div>
+          </label>
           <div><span>Minecraft</span><strong>1.21.1</strong></div>
           <label class="pack-loader-field">
             <span>NeoForge</span>
@@ -1417,6 +1525,7 @@ onBeforeUnmount(() => {
             <strong class="pack-channel-version">
               {{ ch.version || (ch.channel === 'test' ? 'Используется stable' : 'Нет релиза') }}
             </strong>
+            <span v-if="ch.name" class="pack-channel-name">{{ ch.name }}</span>
             <p v-if="ch.note" class="pack-channel-note">{{ ch.note }}</p>
             <div v-if="ch.version" class="pack-channel-meta">
               <span>{{ ch.fileCount }} файлов · {{ bytes(ch.totalSize) }}<template v-if="ch.neoForgeVersion"> · NeoForge {{ ch.neoForgeVersion }}</template></span>
@@ -1454,6 +1563,7 @@ onBeforeUnmount(() => {
                 <div class="pack-release-main">
                   <div class="pack-release-title">
                     <span class="pack-channel-badge" :class="rel.channel">{{ rel.channel }}</span>
+                    <strong v-if="rel.name">{{ rel.name }}</strong>
                     <strong>{{ rel.version }}</strong>
                     <span v-if="rel.active" class="pack-active-pill">Активен</span>
                   </div>
@@ -1554,8 +1664,20 @@ onBeforeUnmount(() => {
             <button type="button" class="pack-button small" :disabled="busy" @click="confirmDeleteGroupId = ''">Отмена</button>
           </div>
           <div v-for="item in mods.filter(mod => groupByMod.get(mod.id)?.id === group.id)" :key="item.id" class="pack-group-row">
-            <Layers3 :size="15" aria-hidden="true" />
-            <span>{{ item.filename }}</span>
+            <span class="pack-file-icon pack-file-icon-sm">
+              <img
+                v-if="modIconUrl(item)"
+                :src="modIconUrl(item)"
+                alt=""
+                class="pack-mod-icon"
+                loading="lazy"
+                decoding="async"
+                referrerpolicy="no-referrer"
+                @error="onModIconError(item.id + ':' + safeIconSrc(item.iconUrl))"
+              >
+              <Layers3 v-else :size="14" aria-hidden="true" />
+            </span>
+            <span>{{ modDisplayName(item) }}</span>
             <button type="button" class="pack-button quiet small" :disabled="busy || staleDraft" @click="assignMod(item)">
               Сделать обязательным
             </button>
@@ -1833,11 +1955,21 @@ onBeforeUnmount(() => {
           <article v-for="item in pageItems" :key="item.id" class="pack-file mods">
             <div class="pack-file-name">
               <span class="pack-file-icon">
-                <Layers3 :size="15" aria-hidden="true" />
+                <img
+                  v-if="modIconUrl(item)"
+                  :src="modIconUrl(item)"
+                  alt=""
+                  class="pack-mod-icon"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="onModIconError(item.id + ':' + safeIconSrc(item.iconUrl))"
+                >
+                <Layers3 v-else :size="15" aria-hidden="true" />
               </span>
               <div>
-                <strong :title="item.path">{{ item.filename }}</strong>
-                <code :title="item.path">{{ item.path }}</code>
+                <strong :title="modDisplayName(item)">{{ modDisplayName(item) }}</strong>
+                <code :title="item.path">{{ modMetaLine(item) }}</code>
               </div>
             </div>
             <div class="pack-source">
@@ -1966,6 +2098,9 @@ onBeforeUnmount(() => {
         <form v-if="mode === 'publish'" class="pack-form" @submit.prevent="publish">
           <p>Модов {{ mods.length }} · Файлов {{ files.length }} · Групп {{ groups.length }} · NeoForge {{ savedNeoForge }}</p>
           <p v-if="neoForgeDirty" class="pack-warn-note">Есть несохраненное изменение версии NeoForge. Сначала нажмите «Сохранить» в настройках.</p>
+          <label>Название сборки
+            <input v-model="packNameDraft" class="pack-note-input" maxlength="80" placeholder="MediaChat Pack" :disabled="busy">
+          </label>
           <label>Версия сборки
             <input v-model.trim="draft.version" class="pack-note-input" required :disabled="busy">
           </label>
@@ -2028,8 +2163,25 @@ onBeforeUnmount(() => {
 
         <div v-else-if="mode === 'version' && versionTarget" class="pack-form">
           <div class="pack-version-summary">
-            <strong>{{ versionTarget.filename }}</strong>
-            <code>{{ versionTarget.path }}</code>
+            <div class="pack-version-title">
+              <span class="pack-file-icon">
+                <img
+                  v-if="modIconUrl(versionTarget)"
+                  :src="modIconUrl(versionTarget)"
+                  alt=""
+                  class="pack-mod-icon"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="onModIconError(versionTarget.id + ':' + safeIconSrc(versionTarget.iconUrl))"
+                >
+                <Layers3 v-else :size="15" aria-hidden="true" />
+              </span>
+              <div class="pack-version-names">
+                <strong>{{ modDisplayName(versionTarget) }}</strong>
+                <code>{{ versionTarget.title ? versionTarget.filename + ' · ' + versionTarget.path : versionTarget.path }}</code>
+              </div>
+            </div>
             <div class="pack-source-line">
               <span class="pack-tracking-badge" :class="resolveTrackingStatus(versionTarget).tone">
                 {{ resolveTrackingStatus(versionTarget).label }}
@@ -2092,9 +2244,9 @@ onBeforeUnmount(() => {
           <div class="pack-group-choices">
             <p v-if="!groupCandidates.length">{{ groupQuery ? 'Ничего не найдено' : 'Нет модов для выбора' }}</p>
             <label v-for="item in groupCandidates" :key="item.id">
-              <input v-model="groupEditor.modIds" type="checkbox" :value="item.id" :aria-label="'Включить ' + item.filename"
+              <input v-model="groupEditor.modIds" type="checkbox" :value="item.id" :aria-label="'Включить ' + modDisplayName(item)"
                 :disabled="busy || (groupByMod.has(item.id) && groupByMod.get(item.id)?.id !== groupEditor.id)">
-              <span>{{ item.filename }}</span>
+              <span>{{ modDisplayName(item) }}</span>
               <span v-if="groupByMod.has(item.id) && groupByMod.get(item.id)?.id !== groupEditor.id">{{ groupByMod.get(item.id)?.name }}</span>
             </label>
           </div>
@@ -2117,7 +2269,19 @@ onBeforeUnmount(() => {
           <div v-if="results.length" class="pack-results">
             <h3>Результаты Modrinth</h3>
             <article v-for="hit in results" :key="hit.projectId">
-              <Layers3 :size="18" aria-hidden="true" />
+              <span class="pack-file-icon pack-result-thumb">
+                <img
+                  v-if="searchIconUrl(hit)"
+                  :src="searchIconUrl(hit)"
+                  alt=""
+                  class="pack-mod-icon"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  @error="onModIconError('hit:' + hit.projectId + ':' + safeIconSrc(hit.iconUrl))"
+                >
+                <Layers3 v-else :size="18" aria-hidden="true" />
+              </span>
               <div>
                 <strong>{{ hit.title }}</strong>
                 <span>{{ hit.description }} · {{ hit.downloads.toLocaleString('ru') }} загрузок</span>

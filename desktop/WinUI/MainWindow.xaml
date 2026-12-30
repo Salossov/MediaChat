@@ -4,7 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:MediaChat"
     Title="MediaChat">
-    <Grid x:Name="Shell" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <Grid x:Name="Shell" Background="{ThemeResource MediaChatWindowSurface}">
         <Grid.Resources>
             <ResourceDictionary>
                 <ResourceDictionary.ThemeDictionaries>
@@ -133,18 +133,18 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Name="OperationStatusText" FontSize="12"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                    AutomationProperties.LiveSetting="Polite" />
-                        <TextBlock x:Name="OperationProgressDetail" Grid.Column="1" FontSize="12"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                   TextWrapping="NoWrap" VerticalAlignment="Center" Visibility="Collapsed" />
-                        <Button x:Name="CancelBackgroundOperation" Grid.Column="2" Content="Отменить"
+                        <Button x:Name="CancelBackgroundOperation" Grid.Column="1" Content="Отменить"
                                 Padding="8,2" FontSize="12" Click="Cancel" />
                     </Grid>
+                    <TextBlock x:Name="OperationProgressDetail" FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxLines="2"
+                               ToolTipService.ToolTip="{x:Bind Controller.ProgressDetail, Mode=OneWay}" Visibility="Collapsed" />
                     <ProgressBar x:Name="OperationProgressBar" Minimum="0" Maximum="100"
                                  HorizontalAlignment="Stretch" />
                 </StackPanel>

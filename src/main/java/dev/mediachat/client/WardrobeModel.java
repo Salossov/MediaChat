@@ -44,14 +44,14 @@ final class WardrobeModel {
         var player = thin ? slim : wide;
         player.renderToBuffer(pose, g.bufferSource().getBuffer(player.renderType(skin)),
                 0xf000f0, OverlayTexture.NO_OVERLAY);
-        pose.translate(0, 0, 0.125);
+        pose.translate(0, 0, 0.142);
         if (elytra != null) {
             wings.renderToBuffer(pose, g.bufferSource().getBuffer(RenderType.entityCutoutNoCull(elytra)),
                     0xf000f0, OverlayTexture.NO_OVERLAY);
         } else if (cape != null) {
             pose.mulPose(Axis.XP.rotationDegrees(10));
             pose.mulPose(Axis.YP.rotationDegrees(180));
-            player.renderCloak(pose, g.bufferSource().getBuffer(RenderType.entitySolid(cape)),
+            player.renderCloak(pose, g.bufferSource().getBuffer(RenderType.entityCutoutNoCull(cape)),
                     0xf000f0, OverlayTexture.NO_OVERLAY);
         }
         g.flush();

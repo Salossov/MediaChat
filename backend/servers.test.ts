@@ -1,7 +1,8 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import sharp from 'sharp'
 import {hash,Problem,Store,type Routes} from './core'
 import {postgresSql} from './postgres'
 import {online,servers} from './servers'
@@ -41,9 +42,10 @@ function setup(serverKey='test-server-key'){
   }
 
   async function call(method:'GET'|'POST'|'DELETE',path:string,options:{cookie?:string,bearer?:string,body?:unknown}={}){
-    const match=routes.find(r=>r.method===method&&r.regex.test(path))
+    const pathname=path.split('?')[0]!
+    const match=routes.find(r=>r.method===method&&r.regex.test(pathname))
     if(!match)throw new Error('Missing route '+method+' '+path)
-    const groups=path.match(match.regex)!.slice(1)
+    const groups=pathname.match(match.regex)!.slice(1)
     const params:Record<string,string>={}
     match.keys.forEach((key,i)=>{params[key]=decodeURIComponent(groups[i]!)})
     const headers:Record<string,string>={}
@@ -56,7 +58,11 @@ function setup(serverKey='test-server-key'){
     }
     try{
       const result=await match.handler(new Request('http://127.0.0.1:3210'+path,{method,headers,body}),params)
-      if(result instanceof Response)return {status:result.status,body:await result.json() as any}
+      if(result instanceof Response){
+        const contentType=result.headers.get('content-type')||''
+        if(contentType.includes('application/json'))return {status:result.status,body:await result.json() as any,headers:result.headers}
+        return {status:result.status,body:Buffer.from(await result.arrayBuffer()),headers:result.headers}
+      }
       return {status:200,body:result as any}
     }catch(err){
       if(err instanceof Problem)return {status:err.status,body:{error:err.message}}
@@ -293,6 +299,113 @@ test('tracks online state, session time, activity counters, idempotency and achi
     expect(unchanged.body.totals.blocksBroken).toBe(42)
     expect(unchanged.body.totals.achievementsCount).toBe(2)
   }finally{store.db.close()}
+})
+
+test('serves real server achievement icons and local atlas sprites only when available and keeps per-server sessions',async()=>{
+  const atlasDir=mkdtempSync(join(tmpdir(),'mediachat-atlas-'))
+  temporary.push(atlasDir)
+  const atlasSheet=await sharp({create:{width:32,height:16,channels:4,background:{r:0,g:0,b:0,alpha:0}}})
+    .composite([
+      {input:await sharp({create:{width:16,height:16,channels:4,background:{r:40,g:200,b:240,alpha:1}}}).png().toBuffer(),left:0,top:0},
+      {input:await sharp({create:{width:16,height:16,channels:4,background:{r:220,g:180,b:30,alpha:1}}}).png().toBuffer(),left:16,top:0},
+    ]).png().toBuffer()
+  writeFileSync(join(atlasDir,'atlas.png'),atlasSheet)
+  writeFileSync(join(atlasDir,'atlas.json'),JSON.stringify({
+    'minecraft:diamond':{x:0,y:0,w:16,h:16},
+    'minecraft:emerald':{x:16,y:0,w:16,h:16},
+  }))
+  const prevAtlasEnv=process.env.MEDIA_CHAT_ITEM_ATLAS_DIR
+  process.env.MEDIA_CHAT_ITEM_ATLAS_DIR=atlasDir
+  const {store,makeUser,call}=setup('srv-key')
+  try{
+    const owner=makeUser('Owner',true)
+    const aliceProfile=crypto.randomUUID()
+    const alice=makeUser('Alice',false,aliceProfile)
+    await call('POST','/api/admin/servers',{cookie:owner.token,body:{id:'srv-a',name:'Alpha',address:'a.example.org:25565'}})
+    await call('POST','/api/admin/servers',{cookie:owner.token,body:{id:'srv-b',name:'Beta',address:'b.example.org:25565'}})
+
+    // Insert 20 sessions on Alpha and 2 on Beta -> both servers must remain represented
+    const base=Date.now()-100_000
+    for(let i=0;i<20;i++){
+      store.run('INSERT INTO player_sessions(id,serverId,userId,startedAt,lastSeenAt,endedAt,durationSec,active) VALUES(?,?,?,?,?,?,?,0)',
+        `a-${i}`,'srv-a',alice.id,base+i*1000,base+i*1000+500,base+i*1000+500,60)
+    }
+    store.run('INSERT INTO player_sessions(id,serverId,userId,startedAt,lastSeenAt,endedAt,durationSec,active) VALUES(?,?,?,?,?,?,?,0)',
+      'b-1','srv-b',alice.id,base-5000,base-4000,base-4000,120)
+
+    const customIcon=await sharp({create:{width:16,height:16,channels:4,background:{r:250,g:50,b:90,alpha:1}}}).png().toBuffer()
+    const uploadedItem=await sharp({create:{width:16,height:16,channels:4,background:{r:80,g:210,b:90,alpha:1}}}).png().toBuffer()
+    const uploadIcons=await call('POST','/api/game/servers/achievement-icons',{
+      bearer:'srv-key',
+      body:{icons:[{itemId:'custom:star',data:'data:image/png;base64,'+uploadedItem.toString('base64')}]}
+    })
+    expect(uploadIcons.status).toBe(200)
+    expect(uploadIcons.body.saved).toBe(1)
+
+    await call('POST','/api/game/servers/stats',{
+      bearer:'srv-key',
+      body:{
+        serverId:'srv-a',
+        eventId:'icons-evt-1',
+        players:[{
+          profileId:aliceProfile,
+          achievements:[
+            {key:'custom:direct',title:'Прямая',category:'general',iconData:'data:image/png;base64,'+customIcon.toString('base64')},
+            {key:'minecraft:story/mine_diamond',title:'Алмазы!',category:'story'},
+            {key:'custom:atlas_item',title:'Звезда',category:'adventure',iconItem:'custom:star'},
+            {key:'custom:missing',title:'Без иконки',category:'general',iconItem:'custom:nonexistent'},
+          ]
+        }]
+      }
+    })
+
+    const stats=await call('GET','/api/stats/me',{cookie:alice.token})
+    expect(stats.status).toBe(200)
+    const alphaSessions=stats.body.recentSessions.filter((s:any)=>s.serverId==='srv-a')
+    const betaSessions=stats.body.recentSessions.filter((s:any)=>s.serverId==='srv-b')
+    expect(alphaSessions).toHaveLength(15)
+    expect(betaSessions).toHaveLength(1)
+
+    const byKey=new Map<string,any>(stats.body.achievements.map((a:any)=>[a.key,a]))
+    expect(byKey.get('custom:direct').iconUrl).toContain('/api/stats/achievement-icon?')
+    expect(byKey.get('minecraft:story/mine_diamond').iconUrl).toBe('/api/stats/item-icon?id=minecraft%3Adiamond')
+    expect(byKey.get('custom:atlas_item').iconUrl).toBe('/api/stats/item-icon?id=custom%3Astar')
+    expect(byKey.get('custom:missing').iconUrl).toBeNull()
+
+    // Direct icon, uploaded item icon, and atlas sprite all served as real PNGs with strict headers
+    const directRes=await call('GET',byKey.get('custom:direct').iconUrl,{cookie:alice.token})
+    expect(directRes.status).toBe(200)
+    expect(directRes.headers?.get('content-type')).toBe('image/png')
+    expect(directRes.headers?.get('x-content-type-options')).toBe('nosniff')
+    expect(directRes.headers?.get('content-security-policy')).toContain("default-src 'none'")
+    expect(Buffer.isBuffer(directRes.body)&&(await sharp(directRes.body).metadata()).width).toBe(16)
+
+    const atlasRes=await call('GET',byKey.get('minecraft:story/mine_diamond').iconUrl,{cookie:alice.token})
+    expect(atlasRes.status).toBe(200)
+    expect(atlasRes.headers?.get('content-type')).toBe('image/png')
+    expect((await sharp(atlasRes.body).metadata()).width).toBe(16)
+
+    const itemRes=await call('GET',byKey.get('custom:atlas_item').iconUrl,{cookie:alice.token})
+    expect(itemRes.status).toBe(200)
+    expect(itemRes.headers?.get('content-type')).toBe('image/png')
+
+    const missingRes=await call('GET','/api/stats/item-icon?id=custom%3Anonexistent',{cookie:alice.token})
+    expect(missingRes.status).toBe(404)
+
+    const unauthRes=await call('GET',byKey.get('custom:direct').iconUrl)
+    expect(unauthRes.status).toBe(401)
+
+    // Reject non-PNG icon upload
+    const badIcon=await call('POST','/api/game/servers/achievement-icons',{
+      bearer:'srv-key',
+      body:{icons:[{itemId:'custom:bad',data:'data:image/svg+xml;base64,'+Buffer.from('<svg/>').toString('base64')}]}
+    })
+    expect(badIcon.status).toBe(400)
+  }finally{
+    if(prevAtlasEnv===undefined)delete process.env.MEDIA_CHAT_ITEM_ATLAS_DIR
+    else process.env.MEDIA_CHAT_ITEM_ATLAS_DIR=prevAtlasEnv
+    store.db.close()
+  }
 })
 
 test('servers DDL translates cleanly to PostgreSQL SQL',()=>{

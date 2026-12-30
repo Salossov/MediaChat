@@ -10,7 +10,7 @@ namespace MediaChat;
 
 internal static class PackUpdateEvents
 {
-    internal static async Task ListenAsync(Api api, string token, Action<bool> onPack, CancellationToken ct)
+    internal static async Task ListenAsync(Api api, string token, Action<bool, string> onPack, CancellationToken ct)
     {
         var retrySeconds = 2;
         while (!ct.IsCancellationRequested)
@@ -23,10 +23,10 @@ internal static class PackUpdateEvents
                 if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                     throw new InvalidDataException("Сервер не открыл поток событий сборки.");
                 using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-                await ReadAsync(stream, available =>
+                await ReadAsync(stream, (available, name) =>
                 {
                     retrySeconds = 2;
-                    onPack(available);
+                    onPack(available, name);
                 }, timeout, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or ApiError or JsonException or
@@ -38,7 +38,7 @@ internal static class PackUpdateEvents
         }
     }
 
-    private static async Task ReadAsync(Stream stream, Action<bool> onPack, CancellationTokenSource timeout,
+    private static async Task ReadAsync(Stream stream, Action<bool, string> onPack, CancellationTokenSource timeout,
         CancellationToken ct)
     {
         var buffer = new byte[4096];
@@ -72,7 +72,9 @@ internal static class PackUpdateEvents
                             version.ValueKind is JsonValueKind.Null or JsonValueKind.String)
                         {
                             ct.ThrowIfCancellationRequested();
-                            onPack(version.ValueKind == JsonValueKind.String);
+                            var name = data.RootElement.TryGetProperty("name", out var title) && title.ValueKind == JsonValueKind.String
+                                ? title.GetString() : null;
+                            onPack(version.ValueKind == JsonValueKind.String, name);
                         }
                     }
                     packEvent = false;

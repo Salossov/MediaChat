@@ -34,11 +34,16 @@ import {
 import { useSite } from './store'
 import EntityPicker from './EntityPicker.vue'
 
+const props = defineProps<{
+  selectedPackId?: string
+  selectedKind?: PackKind
+}>()
+
 const site = useSite()
 const packs = ref<Pack[]>([])
 const files = ref<FileItem[]>([])
-const kind = ref<PackKind>('sticker')
-const selected = ref('')
+const kind = ref<PackKind>(props.selectedKind ?? 'sticker')
+const selected = ref(props.selectedPackId ?? '')
 const packQuery = ref('')
 const itemQuery = ref('')
 const packList = ref<HTMLUListElement>()
@@ -171,6 +176,11 @@ const endpoint = (pack: Pack) => '/api/packs/' + encodeURIComponent(pack.id)
 
 watch([kind, () => packsByKind.value.length], ([next, count], [previous]) => {
   if (next !== previous || count < 2) packQuery.value = ''
+})
+
+watch(() => [props.selectedPackId, props.selectedKind] as const, ([packId, packKind]) => {
+  if (packKind) kind.value = packKind
+  if (packId) selected.value = packId
 })
 
 watch(() => active.value?.id, () => {
@@ -621,7 +631,7 @@ function chooseFile() {
             </div>
             <progress :max="activeLimit" :value="Math.min(activeUsed, activeLimit)">{{ activeUsed }} из {{ activeLimit }}</progress>
             <small class="pack-quota-hint">
-              1 балл — статичный, 3 балла — анимированный.
+              1 балл за статичный, 3 балла за анимированный.
               <template v-if="hiddenCount"> Скрытые ({{ hiddenCount }}) не отправляются.</template>
             </small>
           </div>
@@ -664,11 +674,11 @@ function chooseFile() {
                 type="button"
                 class="pack-tile-open"
                 :disabled="busy"
-                :aria-label="item.hidden ? `${item.name} — скрыт, отправка недоступна` : item.name"
+                :aria-label="item.hidden ? `${item.name}: скрыт, отправка недоступна` : item.name"
                 @click="openItem(item)"
               >
                 <span class="pack-thumb" :class="{ 'is-loading': !imgState[item.id] || imgState[item.id] === 'loading' }">
-                  <span v-if="item.hidden" class="pack-hidden-badge" title="Скрыт — нельзя отправить">
+                  <span v-if="item.hidden" class="pack-hidden-badge" title="Скрыт, отправка недоступна">
                     <EyeOff :size="12" aria-hidden="true" />Скрыт
                   </span>
                   <span v-if="imgState[item.id] === 'error' || !itemUrl(item)" class="pack-thumb-error">

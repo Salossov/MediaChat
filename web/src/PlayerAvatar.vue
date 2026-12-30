@@ -1,9 +1,38 @@
 <script setup lang="ts">
 import {computed, onMounted, ref, watch} from 'vue'
+import {siteUrl} from './api'
 
-const props=withDefaults(defineProps<{name:string,skinUrl?:string|null,size?:number}>(),{skinUrl:null,size:24})
+const props=withDefaults(defineProps<{
+  name:string
+  avatarUrl?:string|null
+  skinUrl?:string|null
+  size?:number
+}>(),{
+  avatarUrl:null,
+  skinUrl:null,
+  size:24,
+})
+
+const SKIN_PATH_RE=/\/api\/looks\/[^/]+\/skin(?:[?#]|$)/
 const canvas=ref<HTMLCanvasElement>()
 const ready=ref(false)
+const avatarFailed=ref(false)
+
+const safeAvatar=computed(()=>{
+  if(!props.avatarUrl||typeof window==='undefined')return null
+  const url=siteUrl(props.avatarUrl)
+  if(!url||SKIN_PATH_RE.test(url))return null
+  return url
+})
+
+const effectiveSkin=computed(()=>{
+  if(props.skinUrl)return props.skinUrl
+  if(props.avatarUrl&&SKIN_PATH_RE.test(props.avatarUrl))return props.avatarUrl
+  return null
+})
+
+const showAvatarImg=computed(()=>Boolean(safeAvatar.value&&!avatarFailed.value))
+
 const hue=computed(()=>{
   let hash=0
   for(const char of props.name)hash=(hash*31+char.charCodeAt(0))|0
@@ -15,9 +44,10 @@ let token=0
 function draw(){
   const current=++token
   ready.value=false
-  if(!props.skinUrl||typeof window==='undefined')return
+  const rawSkin=effectiveSkin.value
+  if(!rawSkin||typeof window==='undefined')return
   let url:URL
-  try{url=new URL(props.skinUrl,window.location.origin)}catch{return}
+  try{url=new URL(rawSkin,window.location.origin)}catch{return}
   if(url.origin!==window.location.origin)return
   const img=new Image()
   img.onload=()=>{
@@ -35,18 +65,21 @@ function draw(){
   img.src=url.href
 }
 
+watch(safeAvatar,()=>{avatarFailed.value=false})
 onMounted(draw)
-watch(()=>props.skinUrl,draw)
+watch(effectiveSkin,draw)
 </script>
 
 <template>
   <span class="player-avatar" :style="{width:`${size}px`,height:`${size}px`,backgroundColor:`hsl(${hue} 42% 34%)`}" aria-hidden="true">
-    <canvas v-show="ready" ref="canvas" width="8" height="8" />
-    <span v-if="!ready">{{initial}}</span>
+    <img v-if="showAvatarImg" :src="safeAvatar!" alt="" loading="lazy" decoding="async" @error="avatarFailed=true">
+    <canvas v-show="!showAvatarImg&&ready" ref="canvas" width="8" height="8" />
+    <span v-if="!showAvatarImg&&!ready">{{initial}}</span>
   </span>
 </template>
 
 <style scoped>
-.player-avatar{display:inline-grid;flex:0 0 auto;place-items:center;overflow:hidden;border:1px solid color-mix(in srgb,var(--line),transparent 25%);border-radius:5px;color:#fff;font-size:12px;font-weight:700;line-height:1}
+.player-avatar{display:inline-grid;flex:0 0 auto;place-items:center;overflow:hidden;border:1px solid color-mix(in srgb,var(--line),transparent 25%);border-radius:6px;color:#fff;font-size:12px;font-weight:600;line-height:1}
+.player-avatar img{display:block;width:100%;height:100%;object-fit:cover}
 .player-avatar canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
 </style>

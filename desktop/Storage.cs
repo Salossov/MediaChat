@@ -44,6 +44,7 @@ internal sealed class Storage
     private readonly string sessionPath;
     private readonly string preferencesPath;
     private readonly string exportReceiptsPath;
+    private readonly string devicePath;
     internal string Root => root;
     internal string UpdaterRoot { get; }
 
@@ -55,6 +56,7 @@ internal sealed class Storage
         sessionPath = Path.Combine(root, scope + ".session");
         preferencesPath = Path.Combine(root, scope + ".preferences");
         exportReceiptsPath = Path.Combine(root, scope + ".exports");
+        devicePath = Path.Combine(root, scope + ".device");
         UpdaterRoot = Path.Combine(root, "updater", scope);
     }
 
@@ -77,6 +79,15 @@ internal sealed class Storage
     internal DesktopPreferences LoadPreferences(bool automaticAppUpdatesForNew = false) =>
         Read<DesktopPreferences>(preferencesPath) ?? new() { AutomaticAppUpdates = automaticAppUpdatesForNew };
     internal void RememberPreferences(DesktopPreferences preferences) => Save(preferencesPath, preferences);
+
+    internal string DeviceId()
+    {
+        if (Paths.Exists(devicePath) && new FileInfo(devicePath).Length <= 64 &&
+            Guid.TryParseExact(File.ReadAllText(devicePath), "D", out var saved)) return saved.ToString();
+        var id = Guid.NewGuid().ToString();
+        Write(devicePath, Encoding.UTF8.GetBytes(id));
+        return id;
+    }
 
     private static string Hex(byte[] data) => BitConverter.ToString(data).Replace("-", "").ToLowerInvariant();
     private static string Hash(byte[] bytes)

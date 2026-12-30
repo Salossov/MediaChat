@@ -22,6 +22,8 @@ import {
   X,
 } from 'lucide-vue-next'
 import './admin.css'
+import { useSite } from './store'
+import { formatLocaleDate, intlLocale } from './preferences'
 import AdminSkinFace from './AdminSkinFace.vue'
 import ModpackAdmin from './ModpackAdmin.vue'
 import Servers from './Servers.vue'
@@ -29,6 +31,8 @@ import Metrics from './Metrics.vue'
 import Moderation from './Moderation.vue'
 import MinecraftRolePermissions from './MinecraftRolePermissions.vue'
 import OutboundProxyAdmin from './OutboundProxyAdmin.vue'
+
+const site = useSite()
 
 type Look = {
   skin: string | null
@@ -47,6 +51,7 @@ type User = {
   roleIds: string[]
   used: number
   quota: number
+  avatarUrl?: string | null
   look?: Look
 }
 
@@ -188,13 +193,13 @@ const roleTab = ref<RoleTab>('basic')
 const roleHistory = ref<RoleEvent[]>([])
 const historyLoading = ref(false)
 const historyError = ref('')
-const roleTabs: { id: RoleTab; label: string }[] = [
-  { id: 'basic', label: 'Основное' },
-  { id: 'permissions', label: 'Права' },
+const roleTabs = computed<{ id: RoleTab; label: string }[]>(() => [
+  { id: 'basic', label: site.t('Основное', 'General') },
+  { id: 'permissions', label: site.t('Права', 'Permissions') },
   { id: 'minecraft', label: 'Minecraft' },
-  { id: 'members', label: 'Участники' },
-  { id: 'history', label: 'История' },
-]
+  { id: 'members', label: site.t('Участники', 'Members') },
+  { id: 'history', label: site.t('История', 'History') },
+])
 
 const can = (permission: string) => permissions.value.includes(permission)
 
@@ -404,28 +409,28 @@ function userRoleDots(user: User): Role[] {
 const navGroups = computed<NavGroup[]>(() => {
   const groups: NavGroup[] = []
   const people: NavItem[] = [
-    ...(can('roles.view') ? [{ id: 'users' as const, label: 'Игроки', icon: Users, count: users.value.length || undefined }] : []),
-    ...(can('roles.view') ? [{ id: 'roles' as const, label: 'Роли и права', icon: Shield, count: visibleRoles.value.length || undefined }] : []),
-    ...(can('chat.moderate') ? [{ id: 'moderation' as const, label: 'Модерация', icon: ShieldCheck }] : []),
-    ...(can('reports.view') ? [{ id: 'reports' as const, label: 'Обращения', icon: Flag, count: reports.value.length || undefined }] : []),
+    ...(can('roles.view') ? [{ id: 'users' as const, label: site.t('Игроки', 'Players'), icon: Users, count: users.value.length || undefined }] : []),
+    ...(can('roles.view') ? [{ id: 'roles' as const, label: site.t('Роли и права', 'Roles'), icon: Shield, count: visibleRoles.value.length || undefined }] : []),
+    ...(can('chat.moderate') ? [{ id: 'moderation' as const, label: site.t('Модерация', 'Moderation'), icon: ShieldCheck }] : []),
+    ...(can('reports.view') ? [{ id: 'reports' as const, label: site.t('Обращения', 'Reports'), icon: Flag, count: reports.value.length || undefined }] : []),
   ]
-  if (people.length) groups.push({ label: 'Люди', items: people })
+  if (people.length) groups.push({ label: site.t('Люди', 'People'), items: people })
 
   const storage: NavItem[] = [
-    ...(can('files.manage') ? [{ id: 'files' as const, label: 'Файлы', icon: HardDrive }] : []),
-    ...(can('quota.manage') ? [{ id: 'limits' as const, label: 'Лимиты', icon: SlidersHorizontal }] : []),
+    ...(can('files.manage') ? [{ id: 'files' as const, label: site.t('Файлы', 'Files'), icon: HardDrive }] : []),
+    ...(can('quota.manage') ? [{ id: 'limits' as const, label: site.t('Лимиты', 'Limits'), icon: SlidersHorizontal }] : []),
   ]
-  if (storage.length) groups.push({ label: 'Данные', items: storage })
+  if (storage.length) groups.push({ label: site.t('Данные', 'Data'), items: storage })
 
   const infra: NavItem[] = me.value?.isOwner
     ? [
-        { id: 'servers', label: 'Серверы', icon: Server },
-        { id: 'metrics', label: 'Мониторинг', icon: Activity },
-        { id: 'pack', label: 'Сборка игры', icon: Package },
-        { id: 'proxy', label: 'Прокси', icon: Globe },
+        { id: 'servers', label: site.t('Серверы', 'Servers'), icon: Server },
+        { id: 'metrics', label: site.t('Мониторинг', 'Metrics'), icon: Activity },
+        { id: 'pack', label: site.t('Сборка игры', 'Modpack'), icon: Package },
+        { id: 'proxy', label: site.t('Прокси', 'Proxy'), icon: Globe },
       ]
     : []
-  if (infra.length) groups.push({ label: 'Инфраструктура', items: infra })
+  if (infra.length) groups.push({ label: site.t('Инфраструктура', 'Infrastructure'), items: infra })
 
   return groups
 })
@@ -436,14 +441,15 @@ const currentSection = computed(() => sections.value.find(item => item.id === ac
 
 const meRoleLabel = computed(() => {
   if (!me.value) return ''
-  if (me.value.isOwner) return 'Владелец'
+  if (me.value.isOwner) return site.t('Владелец', 'Owner')
   const top = visibleRoles.value.find(role => role.id !== 'everyone' && me.value!.roleIds.includes(role.id))
-  return top?.name ?? 'Участник'
+  return top?.name ?? site.t('Участник', 'Member')
 })
 
 const visibleUsers = computed(() => {
-  const term = userSearch.value.trim().toLocaleLowerCase('ru')
-  return users.value.filter(user => !term || `${user.name} ${user.email}`.toLocaleLowerCase('ru').includes(term))
+  const loc = intlLocale(site.locale)
+  const term = userSearch.value.trim().toLocaleLowerCase(loc)
+  return users.value.filter(user => !term || `${user.name} ${user.email}`.toLocaleLowerCase(loc).includes(term))
 })
 
 const selectedUser = computed(() =>
@@ -454,7 +460,7 @@ const moderationPlayers = computed(() =>
   users.value.map(user => ({
     value: user.name,
     label: user.name,
-    avatarUrl: user.look?.skin ?? null,
+    avatarUrl: user.avatarUrl ?? user.look?.skin ?? null,
   }))
 )
 
@@ -463,7 +469,7 @@ const packPlayers = computed(() =>
     id: user.id,
     name: user.name,
     email: user.email,
-    avatarUrl: user.look?.skin ?? null,
+    avatarUrl: user.avatarUrl ?? user.look?.skin ?? null,
   }))
 )
 
@@ -884,21 +890,20 @@ async function saveQuota(user: User) {
 }
 
 function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 Б'
-  if (bytes < 1024) return `${bytes} Б`
-  const units = ['КиБ', 'МиБ', 'ГиБ', 'ТиБ']
+  if (!Number.isFinite(bytes) || bytes < 0) return `0 ${site.t('Б', 'B')}`
+  if (bytes < 1024) return `${bytes} ${site.t('Б', 'B')}`
+  const units = site.locale === 'en' ? ['KiB', 'MiB', 'GiB', 'TiB'] : ['КиБ', 'МиБ', 'ГиБ', 'ТиБ']
   let value = bytes / 1024
   let index = 0
   while (value >= 1024 && index < units.length - 1) {
     value /= 1024
     index++
   }
-  return `${value.toLocaleString('ru', { maximumFractionDigits: 1 })} ${units[index]}`
+  return `${value.toLocaleString(intlLocale(site.locale), { maximumFractionDigits: 1 })} ${units[index]}`
 }
 
 function formatDate(value: string) {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('ru', { dateStyle: 'medium', timeStyle: 'short' })
+  return formatLocaleDate(value, site.locale, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -942,10 +947,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="admin" aria-label="Панель администрирования">
-    <div v-if="loading" class="admin-state" role="status">Загрузка данных…</div>
+  <section class="admin" :aria-label="site.t('Панель администрирования', 'Admin panel')">
+    <div v-if="loading" class="admin-state" role="status">{{ site.t('Загрузка данных', 'Loading data') }}</div>
     <template v-else-if="me">
-      <div v-if="!sections.length" class="admin-empty">Для учетной записи нет доступных разделов</div>
+      <div v-if="!sections.length" class="admin-empty">{{ site.t('Для учетной записи нет доступных разделов', 'No sections available for this account') }}</div>
       <div v-else class="adm-shell">
         <div class="adm-mobile-bar">
           <div class="adm-mobile-current">
@@ -955,7 +960,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="admin-icon-button"
-            aria-label="Открыть меню разделов"
+            :aria-label="site.t('Открыть меню разделов', 'Open sections menu')"
             @click="mobileNavOpen = true"
           >
             <Menu :size="18" />
@@ -964,13 +969,12 @@ onBeforeUnmount(() => {
 
         <div v-if="mobileNavOpen" class="adm-backdrop" @click="mobileNavOpen = false"></div>
 
-        <aside class="adm-rail" :class="{ 'is-open': mobileNavOpen }" aria-label="Разделы">
+        <aside class="adm-rail" :class="{ 'is-open': mobileNavOpen }" :aria-label="site.t('Разделы', 'Sections')">
           <div class="adm-rail-brand">
-            <strong>Разделы</strong>
             <button
               type="button"
               class="admin-icon-button adm-rail-close"
-              aria-label="Закрыть меню"
+              :aria-label="site.t('Закрыть меню', 'Close menu')"
               @click="mobileNavOpen = false"
             >
               <X :size="16" />
@@ -997,7 +1001,7 @@ onBeforeUnmount(() => {
           </nav>
 
           <div class="adm-rail-foot">
-            <AdminSkinFace :name="me.name" :skin-url="me.look?.skin" :size="28" />
+            <AdminSkinFace :name="me.name" :avatar-url="me.avatarUrl" :skin-url="me.look?.skin" :size="28" />
             <div>
               <strong>{{ me.name }}</strong>
               <span>{{ meRoleLabel }}</span>
@@ -1006,19 +1010,15 @@ onBeforeUnmount(() => {
         </aside>
 
         <div class="adm-workspace">
-          <div v-if="active === 'users' || active === 'roles'" class="adm-access-switch" role="group" aria-label="Разделы прав доступа">
-            <button type="button" class="admin-button admin-button-quiet" :aria-pressed="active === 'roles'" @click="selectSection('roles')">Роли</button>
-            <button type="button" class="admin-button admin-button-quiet" :aria-pressed="active === 'users'" @click="selectSection('users')">Пользователи</button>
-          </div>
           <div v-if="error" class="admin-alert" role="alert">
             <span>{{ error }}</span>
-            <button type="button" class="admin-icon-button" aria-label="Скрыть ошибку" @click="error = ''">
+            <button type="button" class="admin-icon-button" :aria-label="site.t('Скрыть ошибку', 'Dismiss error')" @click="error = ''">
               <X :size="14" />
             </button>
           </div>
           <div v-if="notice" class="admin-notice" role="status">
             <span>{{ notice }}</span>
-            <button type="button" class="admin-icon-button" aria-label="Скрыть уведомление" @click="notice = ''">
+            <button type="button" class="admin-icon-button" :aria-label="site.t('Скрыть уведомление', 'Dismiss notice')" @click="notice = ''">
               <X :size="14" />
             </button>
           </div>
@@ -1034,28 +1034,28 @@ onBeforeUnmount(() => {
 
           <section v-else-if="active === 'users'" class="admin-panel" aria-labelledby="admin-users-title">
             <div class="admin-heading">
-              <h2 id="admin-users-title">Игроки</h2>
-              <span class="admin-count">{{ visibleUsers.length }} из {{ users.length }}</span>
+              <h2 id="admin-users-title">{{ site.t('Игроки', 'Players') }}</h2>
+              <span class="admin-count">{{ site.t(`${visibleUsers.length} из ${users.length}`, `${visibleUsers.length} of ${users.length}`) }}</span>
             </div>
 
             <div class="adm-split">
               <div class="adm-list-pane">
                 <label class="adm-search-field">
                   <Search :size="15" aria-hidden="true" />
-                  <input v-model="userSearch" type="search" placeholder="Имя или почта" aria-label="Поиск игрока">
+                  <input v-model="userSearch" type="search" :placeholder="site.t('Имя или почта', 'Name or email')" :aria-label="site.t('Поиск игрока', 'Search player')">
                   <button
                     v-if="userSearch"
                     type="button"
                     class="adm-picker-clear"
-                    aria-label="Очистить поиск"
+                    :aria-label="site.t('Очистить поиск', 'Clear search')"
                     @click="userSearch = ''"
                   >
                     <X :size="14" />
                   </button>
                 </label>
 
-                <div v-if="!visibleUsers.length" class="admin-empty">Не найдено</div>
-                <div v-else class="adm-list-scroll" role="listbox" aria-label="Список игроков">
+                <div v-if="!visibleUsers.length" class="admin-empty">{{ site.t('Не найдено', 'Not found') }}</div>
+                <div v-else class="adm-list-scroll" role="listbox" :aria-label="site.t('Список игроков', 'Player list')">
                   <button
                     v-for="user in visibleUsers"
                     :key="user.id"
@@ -1066,12 +1066,12 @@ onBeforeUnmount(() => {
                     :aria-selected="selectedUser?.id === user.id"
                     @click="selectedUserId = user.id"
                   >
-                    <AdminSkinFace :name="user.name" :skin-url="user.look?.skin" :size="28" />
+                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="user.look?.skin" :size="28" />
                     <div class="adm-entity-copy">
                       <strong>
                         {{ user.name }}
-                        <span v-if="user.isOwner" class="adm-chip accent">Владелец</span>
-                        <span v-else-if="user.id === me.id" class="adm-chip">Вы</span>
+                        <span v-if="user.isOwner" class="adm-chip accent">{{ site.t('Владелец', 'Owner') }}</span>
+                        <span v-else-if="user.id === me.id" class="adm-chip">{{ site.t('Вы', 'You') }}</span>
                       </strong>
                       <small>{{ formatBytes(user.used) }}</small>
                     </div>
@@ -1091,13 +1091,13 @@ onBeforeUnmount(() => {
               <article v-if="selectedUser" class="adm-detail-card">
                 <div class="adm-detail-head">
                   <div class="adm-detail-title">
-                    <AdminSkinFace :name="selectedUser.name" :skin-url="selectedUser.look?.skin" :size="44" />
+                    <AdminSkinFace :name="selectedUser.name" :avatar-url="selectedUser.avatarUrl" :skin-url="selectedUser.look?.skin" :size="44" />
                     <div>
                       <h3>
                         {{ selectedUser.name }}
                         <span class="adm-user-badges">
-                          <span v-if="selectedUser.isOwner" class="adm-chip accent">Владелец</span>
-                          <span v-if="selectedUser.id === me.id" class="adm-chip">Вы</span>
+                          <span v-if="selectedUser.isOwner" class="adm-chip accent">{{ site.t('Владелец', 'Owner') }}</span>
+                          <span v-if="selectedUser.id === me.id" class="adm-chip">{{ site.t('Вы', 'You') }}</span>
                           <span v-if="selectedUser.linked" class="adm-chip">Minecraft</span>
                         </span>
                       </h3>
@@ -1111,7 +1111,7 @@ onBeforeUnmount(() => {
                     @click="openUserDrive(selectedUser.id)"
                   >
                     <HardDrive :size="14" aria-hidden="true" />
-                    Диск игрока
+                    {{ site.t('Диск игрока', 'Player Drive') }}
                   </button>
                 </div>
 
@@ -1254,16 +1254,16 @@ onBeforeUnmount(() => {
 
           <section v-else-if="active === 'roles'" class="admin-panel" aria-labelledby="admin-roles-title">
             <div class="admin-heading">
-              <h2 id="admin-roles-title">Роли и права</h2>
+              <h2 id="admin-roles-title">{{ site.t('Роли и права', 'Roles and permissions') }}</h2>
               <button
                 v-if="can('roles.manage')"
                 type="button"
                 class="admin-button admin-button-small"
                 :disabled="!canCreateRole || busy"
-                :title="!canCreateRole ? 'Нельзя создать роль ниже вашего приоритета' : undefined"
+                :title="!canCreateRole ? site.t('Нельзя создать роль ниже вашего приоритета', 'Cannot create a role below your priority') : undefined"
                 @click="newRole"
               >
-                Создать роль
+                {{ site.t('Создать роль', 'Create role') }}
               </button>
             </div>
 
@@ -1413,7 +1413,7 @@ onBeforeUnmount(() => {
                 <div v-else-if="roleTab === 'members'" class="adm-role-list">
                   <p v-if="!roleMembers.length" class="admin-empty">Роль пока никому не назначена</p>
                   <button v-for="user in roleMembers" :key="user.id" type="button" class="adm-entity-row" @click="showMember(user)">
-                    <AdminSkinFace :name="user.name" :skin-url="user.look?.skin" :size="28" />
+                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="user.look?.skin" :size="28" />
                     <strong>{{ user.name }}</strong>
                   </button>
                 </div>
@@ -1487,10 +1487,10 @@ onBeforeUnmount(() => {
 
           <section v-else-if="active === 'limits'" class="admin-panel" aria-labelledby="admin-limits-title">
             <div class="admin-heading">
-              <h2 id="admin-limits-title">Лимиты</h2>
+              <h2 id="admin-limits-title">{{ site.t('Лимиты', 'Limits') }}</h2>
             </div>
 
-            <div v-if="!uploadLimits" class="admin-empty">Загрузка настроек лимитов...</div>
+            <div v-if="!uploadLimits" class="admin-empty">{{ site.t('Загрузка настроек лимитов', 'Loading limit settings') }}</div>
             <article v-else class="adm-detail-card">
               <div class="adm-section-block" style="padding-top: 0; border-top: 0;">
                 <div class="adm-section-head">
@@ -1640,10 +1640,10 @@ onBeforeUnmount(() => {
 
           <section v-else-if="active === 'files'" class="admin-panel" aria-labelledby="admin-files-title">
             <div class="admin-heading">
-              <h2 id="admin-files-title">Файлы</h2>
+              <h2 id="admin-files-title">{{ site.t('Файлы', 'Files') }}</h2>
             </div>
             <div class="admin-empty">
-              <span>Модерация файлов и просмотр дисков игроков находятся в разделе «Диск»</span>
+              <span>{{ site.t('Модерация файлов и просмотр дисков игроков находятся в разделе «Диск»', 'File moderation and player drives are in the Drive section') }}</span>
               <button
                 v-if="can('files.manage')"
                 type="button"
@@ -1651,7 +1651,7 @@ onBeforeUnmount(() => {
                 @click="emit('open-drive', '')"
               >
                 <ExternalLink :size="14" aria-hidden="true" />
-                Открыть модерацию файлов
+                {{ site.t('Открыть модерацию файлов', 'Open file moderation') }}
               </button>
             </div>
           </section>
@@ -1662,10 +1662,10 @@ onBeforeUnmount(() => {
 
           <section v-else-if="active === 'reports'" class="admin-panel" aria-labelledby="admin-reports-title">
             <div class="admin-heading">
-              <h2 id="admin-reports-title">Обращения</h2>
+              <h2 id="admin-reports-title">{{ site.t('Обращения', 'Reports') }}</h2>
               <span class="admin-count">{{ reports.length }}</span>
             </div>
-            <div v-if="!reports.length" class="admin-empty">Обращений нет</div>
+            <div v-if="!reports.length" class="admin-empty">{{ site.t('Обращений нет', 'No reports') }}</div>
             <div v-else class="admin-report-list">
               <article v-for="report in reports" :key="report.id" class="admin-report-card">
                 <div class="admin-report-head">

@@ -2,7 +2,8 @@
 import {computed,ref,nextTick,onMounted,onUnmounted,watch} from 'vue'
 import {HardDrive,Users,Clock3,Star,Trash2,Folder,FolderPlus,FolderOpen,Upload,Search,LayoutGrid,List,Link2,Download,Copy,File as FileIcon,Music,Film,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Image as ImageIcon,Cloud,Shield,Eye,Ellipsis} from 'lucide-vue-next'
 import {useSite} from './store'
-import {editorFile,uploadFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,type FileItem} from './api'
+import {editorFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,type FileItem} from './api'
+import {cancelDiskUpload,uploadToDisk,type UploadProgress} from './disk-upload'
 import EntityPicker from './EntityPicker.vue'
 import PlayerAvatar from './PlayerAvatar.vue'
 import './files.css'
@@ -10,7 +11,7 @@ import './files.css'
 type Role='viewer'|'editor'
 type Item={id:string,name:string,parentId:string|null,ownerId:string,ownerName:string,createdAt:string,starred:boolean,trashedAt:string|null,access:Role|'owner',grants:{id:string,name:string,role:Role}[]}
 type DriveFile=FileItem&Item&{linkActive?:boolean}
-type Player={id:string,name:string,avatarUrl?:string|null}
+type Player={id:string,name:string,avatarUrl?:string|null,skinUrl?:string|null}
 type AdminFolder=Pick<Item,'id'|'name'|'parentId'|'ownerId'|'ownerName'|'createdAt'>
 type AdminDrive={user:Player,folders:AdminFolder[],files:(AdminFolder&Pick<FileItem,'url'|'mime'|'size'>&{linkActive:boolean})[]}
 type AdminFile=FileItem&{trashedAt:string|null,linkActive?:boolean}
@@ -33,13 +34,16 @@ const disk=ref<Disk>(),scope=ref<keyof typeof sections>('mine'),folder=ref<strin
 const isCommon=computed(()=>admin.value?target.value==='':scope.value==='common')
 const query=ref(''),filter=ref('all'),type=ref('all'),sort=ref('newest'),grid=ref(false)
 const busy=ref(false),error=ref(''),status=ref(''),dragging=ref(false),previewError=ref(false)
+const transfer=ref<UploadProgress>(),transferring=ref(false)
+const batch=ref<{files:File[],index:number,userId:string,folderId:string|null,shared:boolean}>()
+let transferController:AbortController|undefined
 const ids=ref<string[]>([]),dialog=ref<HTMLDialogElement>(),mode=ref<keyof typeof titles>('create')
 const entry=ref(''),role=ref<Role>('viewer'),destination=ref('root'),modalError=ref('')
 const dialogPicker=ref<InstanceType<typeof EntityPicker>>()
 const dialogInput=ref<HTMLInputElement>(),inspector=ref<HTMLElement>()
 const players=ref<Player[]>([])
 let generation=0
-onUnmounted(()=>{generation++;detachMenuListeners()})
+onUnmounted(()=>{generation++;transferController?.abort();detachMenuListeners()})
 const heading=computed(()=>{
   if(!admin.value)return sections[scope.value][0]
   if(isCommon.value)return 'Общий диск'
@@ -57,13 +61,15 @@ const chosen=computed(()=>ids.value.map(id=>index.value.get(id)).filter((i):i is
 const current=computed(()=>chosen.value.length===1?chosen.value[0]:null)
 const shareOptions=computed(()=>{
   const excluded=new Set([site.user?.id,...current.value?.grants.map(grant=>grant.id)??[]])
-  const names=new Map<string,string|null>()
+  const names=new Map<string,Pick<Player,'avatarUrl'|'skinUrl'>>()
   for(const item of all.value){
-    if(!excluded.has(item.ownerId))names.set(item.ownerName,null)
-    for(const grant of item.grants)if(!excluded.has(grant.id))names.set(grant.name,null)
+    if(!excluded.has(item.ownerId))names.set(item.ownerName,{})
+    for(const grant of item.grants)if(!excluded.has(grant.id))names.set(grant.name,{})
   }
-  if(site.can('game.join'))for(const player of players.value)if(!excluded.has(player.id))names.set(player.name,player.avatarUrl??null)
-  return [...names].sort(([a],[b])=>a.localeCompare(b,'ru')).map(([name,avatarUrl])=>({value:name,label:name,avatarUrl}))
+  if(site.can('game.join'))for(const player of players.value)if(!excluded.has(player.id))names.set(player.name,player)
+  return [...names].sort(([a],[b])=>a.localeCompare(b,'ru')).map(([name,images])=>({
+    value:name,label:name,avatarUrl:images.avatarUrl,avatar:{name,skinUrl:images.skinUrl}
+  }))
 })
 const file=computed(()=>current.value&&isFile(current.value)?current.value:null)
 const url=computed(()=>file.value&&!file.value.trashedAt&&siteUrl(file.value.url))
@@ -334,7 +340,7 @@ watch([admin,()=>site.user?.id,retryUsers],async([enabled],_,onCleanup)=>{
   if(!enabled){driveUsers.value=[];usersError.value='';usersLoading.value=false;return}
   driveUsers.value=[];usersError.value='';usersLoading.value=true
   try{
-    const result=await get<{users:Player[]}>('/api/admin/drive/users')
+    const result=await get<{users:Player[]}>('/api/admin/drive/users?portraits=1')
     if(valid)driveUsers.value=result.users
   }catch(e){
     if(valid)usersError.value=errorText(e)
@@ -342,6 +348,9 @@ watch([admin,()=>site.user?.id,retryUsers],async([enabled],_,onCleanup)=>{
 },{immediate:true})
 watch([target,isCommon,()=>site.user?.id],([id,common],[previous])=>{
   generation++
+  transferController?.abort()
+  transferring.value=false
+  batch.value=transfer.value=undefined
   closeContextMenu()
   const focus=id===null&&!common?selectedId.value:''
   if(id!==null||common)selectedId.value=''
@@ -470,20 +479,51 @@ function edit(){
   })
 }
 function upload(incoming:File[]){
-  if(!incoming.length||!canAdd.value)return
-  const destination=folder.value
+  const userId=site.user?.id
+  if(!incoming.length||!canAdd.value||busy.value||!userId)return
+  batch.value={files:incoming,index:0,userId,folderId:folder.value,shared:isCommon.value}
+  resumeUpload()
+}
+function resumeUpload(){
+  const current=batch.value
+  if(!current||busy.value||current.userId!==site.user?.id)return
   void run(async valid=>{
-    let last=''
-    const failed:string[]=[]
-    for(const [i,f] of incoming.entries()){
-      if(!valid())return
-      status.value='Загружаем '+(i+1)+' из '+incoming.length+' · '+f.name
-      try{last=(await uploadFile(f,destination,isCommon.value)).id}catch(e){failed.push(f.name+' – '+errorText(e))}
+    const controller=new AbortController()
+    transferController=controller
+    transferring.value=true
+    let completed=false
+    try{
+      for(;current.index<current.files.length;current.index++){
+        await uploadToDisk(current.files[current.index],{...current,signal:controller.signal,progress:value=>{
+          if(valid())transfer.value=value
+        }})
+      }
+      completed=true
+      if(valid())batch.value=transfer.value=undefined
+    }catch(error){
+      if(!controller.signal.aborted)throw error
+    }finally{
+      if(transferController===controller){
+        transferController=undefined
+        transferring.value=false
+      }
+      if(valid()){
+        if(completed)await refresh()
+        else if(current.index)await refresh().catch(()=>{})
+      }
     }
-    if(valid())await refresh(last)
-    if(valid()&&failed.length)error.value=failed.join(' ')
   })
 }
+function discardUpload(){
+  const current=batch.value
+  if(!current||busy.value)return
+  void run(async valid=>{
+    await cancelDiskUpload(current.files[current.index],current)
+    if(valid())batch.value=transfer.value=undefined
+  })
+}
+const uploadBytes=new Intl.NumberFormat('ru',{maximumFractionDigits:1})
+function transferSize(bytes:number){return uploadBytes.format(bytes/1024**2)+' МиБ'}
 function pick(e:Event){
   const el=e.target as HTMLInputElement
   upload(Array.from(el.files??[]));el.value=''
@@ -526,7 +566,7 @@ function drop(e:DragEvent,i?:Item){
         </div>
         <button v-for="user in driveUsers" :key="user.id" class="drive-admin-row" :data-drive-user="user.id"
           :aria-pressed="target===user.id" :title="user.name" @click="selectAdminDrive(user.id)">
-          <PlayerAvatar :name="user.name" :skin-url="user.avatarUrl" :size="22"/>
+          <PlayerAvatar :name="user.name" :avatar-url="user.avatarUrl" :skin-url="user.skinUrl" :size="22"/>
           <span>{{user.name}}</span>
         </button>
       </div>
@@ -557,6 +597,24 @@ function drop(e:DragEvent,i?:Item){
       </div>
       <div v-if="error" class="drive-error" role="alert">{{error}}<button class="icon" aria-label="Скрыть ошибку" @click="error=''"><X :size="17"/></button></div>
       <p v-if="status" role="status" class="drive-status"><LoaderCircle class="animate-spin" :size="17"/>{{status}}</p>
+      <div v-if="batch&&transfer" class="drive-transfer">
+        <div class="drive-transfer-header">
+          <strong :title="batch.files[batch.index]?.name">{{batch.files[batch.index]?.name}}</strong>
+          <div class="drive-transfer-actions">
+            <button v-if="transferring&&transfer.phase!=='finish'" class="secondary" type="button" @click="transferController?.abort()">Пауза</button>
+            <template v-else-if="!transferring">
+              <button class="secondary" type="button" :disabled="busy" @click="resumeUpload">Продолжить</button>
+              <button class="subtle" type="button" :disabled="busy" @click="discardUpload">Отменить</button>
+            </template>
+          </div>
+        </div>
+        <progress :max="transfer.total||1" :value="transferring?transfer.sent:transfer.confirmed" aria-label="Прогресс загрузки файла"/>
+        <small role="status">{{!transferring?'Загрузка приостановлена':transfer.phase==='retry'?'Восстанавливаем соединение':transfer.phase==='finish'?'Сохраняем файл':'Загрузка'}} ·
+          {{Math.floor((transferring?transfer.sent:transfer.confirmed)/Math.max(1,transfer.total)*100)}}% ·
+          {{transferSize(transferring?transfer.sent:transfer.confirmed)}} из {{transferSize(transfer.total)}}
+          <span v-if="batch.files.length>1"> · {{batch.index+1}} из {{batch.files.length}}</span>
+        </small>
+      </div>
       <div class="drive-actions" v-if="!admin&&!isCommon&&ids.length">
         <button class="icon" aria-label="Снять выделение" @click="select([])"><X :size="18"/></button>
         <strong>Выбрано {{ids.length}}</strong>

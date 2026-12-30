@@ -860,6 +860,145 @@
   }
 }
 
+.studio-dialog {
+  width: min(440px, calc(100% - 24px));
+  max-height: min(90dvh, 720px);
+  padding: 16px;
+  margin: auto;
+  border: 1px solid var(--line, #343e43);
+  border-radius: 12px;
+  background: var(--well, #191f23);
+  color: var(--text, #f0f5f4);
+  overflow: auto;
+}
+
+.studio-dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.studio-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.studio-dialog-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.studio-source-drop {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 24px 16px;
+  border: 1px dashed var(--line, #343e43);
+  border-radius: 8px;
+  background: var(--night, #101416);
+  color: var(--dim, #9eb0ab);
+  text-align: center;
+}
+
+.studio-source-drop strong {
+  color: var(--text, #f0f5f4);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.studio-source-drop small {
+  font-size: 12px;
+}
+
+.studio-source-drop.over {
+  border-color: var(--accent, #82dfbf);
+  background: #141a1d;
+}
+
+.studio-source-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.studio-pack-form {
+  display: grid;
+  gap: 12px;
+}
+
+.studio-pack-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border: 1px solid var(--line, #343e43);
+  border-radius: 8px;
+  background: var(--night, #101416);
+}
+
+.studio-pack-thumb {
+  width: 56px;
+  height: 56px;
+  flex: none;
+  object-fit: contain;
+  border-radius: 6px;
+  background: repeating-conic-gradient(#1b2226 0 25%, #13181b 0 50%) 0 / 16px 16px;
+}
+
+.studio-pack-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.studio-pack-meta small {
+  color: var(--dim, #9eb0ab);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-field {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--dim, #9eb0ab);
+}
+
+.studio-field input,
+.studio-field select {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line, #343e43);
+  border-radius: 8px;
+  background: var(--night, #101416);
+  color: var(--text, #f0f5f4);
+  font: inherit;
+}
+
+.studio-field input:focus-visible,
+.studio-field select:focus-visible {
+  outline: 2px solid var(--accent, #82dfbf);
+  outline-offset: 1px;
+}
+
+.studio-inline-switch {
+  justify-self: start;
+  padding: 0;
+  font-size: 12px;
+}
+
+.studio-pack-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--dim, #9eb0ab);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .studio .animate-spin {
     animation: none;

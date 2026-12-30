@@ -58,6 +58,36 @@ test('real HTTP login, cookie, immutable identity and CSRF',async()=>{
   await api('/api/logout',current.cookie,{})
   await api('/api/me',current.cookie,undefined,401)
 })
+test('Microsoft linking prompts for an account and reports provider errors only for a valid browser flow',async()=>{
+  const originalId=process.env.MICROSOFT_CLIENT_ID,originalSecret=process.env.MICROSOFT_CLIENT_SECRET
+  process.env.MICROSOFT_CLIENT_ID='aabbccdd-1234-4321-8123-aabbccddeeff'
+  process.env.MICROSOFT_CLIENT_SECRET='fixture-secret'
+  try{
+    const start=await api('/api/microsoft/start?mode=link',b,undefined,303)
+    const authorize=new URL(start.headers.get('location')!)
+    expect(authorize.searchParams.get('prompt')).toBe('select_account')
+    const state=authorize.searchParams.get('state')!
+    const url='/api/microsoft/callback?'+new URLSearchParams({state,error:'server_error',error_description:'provider detail'})
+    const errorFrom=async(cookie:string)=>{
+      const result=await api(url,cookie,undefined,303)
+      return new URL(result.headers.get('location')!).searchParams.get('error')
+    }
+    expect(await errorFrom('')).toContain('Запрос Microsoft устарел')
+    const error=await errorFrom(start.cookie)
+    expect(error).toContain('Microsoft не смог завершить вход')
+    expect(error).not.toContain('provider detail')
+    expect(await errorFrom(start.cookie)).toContain('Запрос Microsoft устарел')
+    const retry=await api('/api/microsoft/start?mode=link',b,undefined,303)
+    const retryState=new URL(retry.headers.get('location')!).searchParams.get('state')!
+    const denied=await api('/api/microsoft/callback?'+new URLSearchParams({state:retryState,error:'access_denied'}),retry.cookie,undefined,303)
+    expect(new URL(denied.headers.get('location')!).searchParams.get('error')).toContain('доступ не разрешен')
+  }finally{
+    if(originalId===undefined)delete process.env.MICROSOFT_CLIENT_ID
+    else process.env.MICROSOFT_CLIENT_ID=originalId
+    if(originalSecret===undefined)delete process.env.MICROSOFT_CLIENT_SECRET
+    else process.env.MICROSOFT_CLIENT_SECRET=originalSecret
+  }
+})
 test('role precedence, hierarchy and backend checks',async()=>{
   const make=async(name:string,position:number,allow:string[],deny:string[])=>{
     const res=await api('/api/admin/roles',a,{name,color:'#abcdef',position,allow,deny})
@@ -278,6 +308,10 @@ test('files.manage alone can browse a player drive without exposing links or cha
   db.run('UPDATE users SET skin=?,revision=? WHERE id=?',Buffer.from('skin-bytes'),12,id)
   const listed=(await api(players,staff.cookie)).body.users as Array<{id:string,name:string,avatarUrl:string|null}>
   expect(listed).toContainEqual({...player,avatarUrl:'/api/looks/'+id+'/skin?v=12'})
+  db.run('UPDATE users SET avatar=?,avatarRevision=? WHERE id=?',Buffer.from('portrait-bytes'),4,id)
+  expect((await api(players+'?portraits=1',staff.cookie)).body.users).toContainEqual({
+    ...player,avatarUrl:'/api/looks/'+id+'/avatar?v=4',skinUrl:'/api/looks/'+id+'/skin?v=12'
+  })
   const folder=(await api('/api/drive/folders',b,{name:'Private Folder'})).body
   const file=(await upload('private.bin',Buffer.from('content'))).body
   await api('/api/drive/action',b,{action:'move',ids:[file.id],parentId:folder.id})

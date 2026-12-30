@@ -6,6 +6,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -13,7 +14,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.DisplayInfo;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
@@ -74,6 +77,15 @@ public final class ServerStats {
         nextFlush = now + FLUSH_INTERVAL_NANOS;
         nextDistanceSample = now + DISTANCE_SAMPLE_NANOS;
         sendHeartbeat(server, false);
+        var icons = new LinkedHashSet<ResourceLocation>();
+        for (var advancement : server.getAdvancements().getAllAdvancements()) {
+            if (advancement.id().getPath().startsWith("recipes/")) continue;
+            advancement.value().display().ifPresent(display -> {
+                if (!display.getIcon().isEmpty())
+                    icons.add(BuiltInRegistries.ITEM.getKey(display.getIcon().getItem()));
+            });
+        }
+        AchievementIcons.publish(icons, SERVER_KEY);
     }
 
     @SubscribeEvent
@@ -182,10 +194,17 @@ public final class ServerStats {
         String title = sanitizeTitle(display.getTitle().getString());
         if (title.isEmpty()) return;
         String category = categoryFromPath(path);
+        String iconItem = null;
+        if (!display.getIcon().isEmpty()) {
+            var itemKey = BuiltInRegistries.ITEM.getKey(display.getIcon().getItem());
+            if (itemKey != null) {
+                iconItem = itemKey.toString();
+            }
+        }
         PlayerDelta playerDelta = delta(player.getUUID());
         if (playerDelta.achievements.size() < MAX_PENDING_ACHIEVEMENTS) {
             playerDelta.achievements.add(new EarnedAchievement(
-                    holder.id().toString(), title, category, System.currentTimeMillis()));
+                    holder.id().toString(), title, category, System.currentTimeMillis(), iconItem));
         }
     }
 
@@ -304,6 +323,9 @@ public final class ServerStats {
                     obj.addProperty("title", ach.title());
                     obj.addProperty("category", ach.category());
                     obj.addProperty("earnedAt", ach.earnedAt());
+                    if (ach.iconItem() != null && !ach.iconItem().isEmpty()) {
+                        obj.addProperty("iconItem", ach.iconItem());
+                    }
                     achs.add(obj);
                 }
                 row.add("achievements", achs);
@@ -391,7 +413,7 @@ public final class ServerStats {
         }
     }
 
-    private record EarnedAchievement(String key, String title, String category, long earnedAt) {
+    private record EarnedAchievement(String key, String title, String category, long earnedAt, String iconItem) {
     }
 
     private record PendingBatch(String eventId, JsonObject payload) {

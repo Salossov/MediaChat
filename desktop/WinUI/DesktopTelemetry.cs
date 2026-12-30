@@ -18,7 +18,7 @@ internal static class DesktopTelemetry
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(1);
     private const int BytesPerMiB = 1024 * 1024;
 
-    internal static async Task RunAsync(MetricsClient client, string token, string version, CancellationToken ct)
+    internal static async Task RunAsync(MetricsClient client, string token, string version, string deviceId, CancellationToken ct)
     {
         MetricsContract.ValidateToken(token);
         if (string.IsNullOrEmpty(version) || !MetricsContract.VersionPattern.IsMatch(version))
@@ -50,6 +50,7 @@ internal static class DesktopTelemetry
                     {
                         interval = TimeSpan.FromSeconds(config.intervalSeconds);
                         var sample = await MeasureAsync(version, id, ct).ConfigureAwait(false);
+                        sample.deviceId = deviceId;
                         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         timeout.CancelAfter(TimeSpan.FromSeconds(10));
                         if (socket?.State != WebSocketState.Open || Stopwatch.GetElapsedTime(lastAck) >= TimeSpan.FromSeconds(90))

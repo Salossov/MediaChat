@@ -3,12 +3,16 @@ import { computed, ref, watch } from 'vue'
 import { Check, LogOut, Plus, Search, Trash2, UserMinus, UserPlus, X } from 'lucide-vue-next'
 import EntityPicker from './EntityPicker.vue'
 import MessengerAvatar from './MessengerAvatar.vue'
+import { useSite } from './store'
+import { formatLocaleDate, intlLocale } from './preferences'
 import type {
   ChatGroupAccess,
   ChatGroupDetails,
   ChatGroupSummary,
   ChatPlayer,
 } from './messengerApi'
+
+const site = useSite()
 
 const props = defineProps<{
   meId: string
@@ -80,35 +84,36 @@ const playerOptions = computed(() =>
     const nick = player.minecraftName || player.name
     const handle = player.handle ? `@${player.handle}` : ''
     const status = player.online
-      ? (player.serverName ? `В игре: ${player.serverName}` : 'В игре')
-      : 'Не в сети'
+      ? (player.serverName ? site.t(`В игре: ${player.serverName}`, `In game: ${player.serverName}`) : site.t('В игре', 'In game'))
+      : site.t('Не в сети', 'Offline')
     return {
       value: player.id,
       label: nick,
-      detail: [handle, status].filter(Boolean).join(' · '),
-      avatar: { name: nick, skinUrl: player.skinUrl ?? player.avatarUrl ?? null },
+      detail: [handle, status].filter(Boolean).join(' / '),
+      avatar: { name: nick, skinUrl: player.skinUrl ?? null },
       avatarUrl: player.avatarUrl ?? null,
-      skinUrl: player.skinUrl ?? null,
     }
   })
 )
 
 const filteredPlayers = computed(() => {
-  const term = dmQuery.value.trim().toLocaleLowerCase('ru').replace(/^@/, '')
+  const loc = intlLocale(site.locale)
+  const term = dmQuery.value.trim().toLocaleLowerCase(loc).replace(/^@/, '')
   if (!term) return props.players
   return props.players.filter(p =>
-    (p.minecraftName || p.name).toLocaleLowerCase('ru').includes(term) ||
-    p.name.toLocaleLowerCase('ru').includes(term) ||
-    (p.handle || '').toLocaleLowerCase('ru').includes(term)
+    (p.minecraftName || p.name).toLocaleLowerCase(loc).includes(term) ||
+    p.name.toLocaleLowerCase(loc).includes(term) ||
+    (p.handle || '').toLocaleLowerCase(loc).includes(term)
   )
 })
 
 const filteredGroups = computed(() => {
-  const term = groupSearch.value.trim().toLocaleLowerCase('ru')
+  const loc = intlLocale(site.locale)
+  const term = groupSearch.value.trim().toLocaleLowerCase(loc)
   if (!term) return props.groups
   return props.groups.filter(g =>
-    g.title.toLocaleLowerCase('ru').includes(term) ||
-    g.ownerName.toLocaleLowerCase('ru').includes(term)
+    g.title.toLocaleLowerCase(loc).includes(term) ||
+    g.ownerName.toLocaleLowerCase(loc).includes(term)
   )
 })
 
@@ -238,7 +243,7 @@ function removeCreateMember(userId: string) {
 function submitCreateGroup() {
   const title = groupTitle.value.trim()
   if (!title) {
-    dialogError.value = 'Введите название группы.'
+    dialogError.value = site.t('Введите название группы.', 'Enter a group name.')
     return
   }
   resetFeedback()
@@ -254,7 +259,7 @@ function submitUpdateGroup() {
   if (!props.groupDetails) return
   const title = editTitle.value.trim()
   if (!title) {
-    dialogError.value = 'Введите название группы.'
+    dialogError.value = site.t('Введите название группы.', 'Enter a group name.')
     return
   }
   resetFeedback()
@@ -280,7 +285,7 @@ function submitLink() {
     parsed = new URL(raw)
   } catch {}
   if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    dialogError.value = 'Нужна корректная HTTPS-ссылка без логина и пароля.'
+    dialogError.value = site.t('Нужна корректная HTTPS-ссылка без логина и пароля.', 'Provide a valid HTTPS link without credentials.')
     return
   }
   const name = linkName.value.trim()
@@ -289,9 +294,9 @@ function submitLink() {
 }
 
 function accessLabel(access: string) {
-  if (access === 'open') return 'Открытая'
-  if (access === 'request') return 'По заявке'
-  return 'По приглашению'
+  if (access === 'open') return site.t('Открытая', 'Open')
+  if (access === 'request') return site.t('По заявке', 'Request')
+  return site.t('По приглашению', 'Invite only')
 }
 
 defineExpose({
@@ -317,27 +322,27 @@ defineExpose({
     @click="backdropClose($event, dmDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2 id="msg-dm-title">Новое личное сообщение</h2>
-      <button type="button" class="msg-btn-icon" :disabled="busy" aria-label="Закрыть" @click="dmDialog?.close()">
+      <h2 id="msg-dm-title">{{ site.t('Новое личное сообщение', 'New direct message') }}</h2>
+      <button type="button" class="msg-btn-icon" :disabled="busy" :aria-label="site.t('Закрыть', 'Close')" @click="dmDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>
     <div class="messenger-form">
       <label class="messenger-field">
-        <span>Поиск игрока по нику или @handle</span>
+        <span>{{ site.t('Поиск по нику или @handle', 'Search by name or @handle') }}</span>
         <div class="messenger-search">
           <Search :size="15" aria-hidden="true" />
           <input
             v-model="dmQuery"
             type="search"
-            placeholder="Например, @steve"
+            placeholder="@steve"
             autocomplete="off"
             @input="emit('search-players', dmQuery)"
           >
         </div>
       </label>
       <p v-if="dialogError" class="messenger-banner" role="alert">{{ dialogError }}</p>
-      <p v-if="playersLoading" class="messenger-composer-hint" role="status">Ищем игроков…</p>
+      <p v-if="playersLoading" class="messenger-composer-hint" role="status">{{ site.t('Ищем игроков', 'Searching players') }}</p>
       <div v-else-if="filteredPlayers.length" class="messenger-dialog-list">
         <div v-for="player in filteredPlayers" :key="player.id" class="messenger-dialog-row">
           <div class="messenger-dialog-row-copy">
@@ -352,9 +357,9 @@ defineExpose({
               <small>
                 <span v-if="player.handle">@{{ player.handle }}</span>
                 <span v-if="player.online" class="is-online">
-                  · {{ player.serverName ? `В игре: ${player.serverName}` : 'В игре' }}
+                  / {{ player.serverName ? site.t(`В игре: ${player.serverName}`, `In game: ${player.serverName}`) : site.t('В игре', 'In game') }}
                 </span>
-                <span v-else> · Не в сети</span>
+                <span v-else> / {{ site.t('Не в сети', 'Offline') }}</span>
               </small>
             </div>
           </div>
@@ -364,11 +369,11 @@ defineExpose({
             :disabled="busy || !canSend"
             @click="emit('open-dm', player.id)"
           >
-            Написать
+            {{ site.t('Написать', 'Message') }}
           </button>
         </div>
       </div>
-      <p v-else class="messenger-empty">Игроки не найдены.</p>
+      <p v-else class="messenger-empty">{{ site.t('Игроки не найдены.', 'No players found.') }}</p>
     </div>
   </dialog>
 
@@ -381,35 +386,35 @@ defineExpose({
     @click="backdropClose($event, createDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2 id="msg-create-title">Создать группу</h2>
-      <button type="button" class="msg-btn-icon" :disabled="busy" aria-label="Закрыть" @click="createDialog?.close()">
+      <h2 id="msg-create-title">{{ site.t('Создать группу', 'Create group') }}</h2>
+      <button type="button" class="msg-btn-icon" :disabled="busy" :aria-label="site.t('Закрыть', 'Close')" @click="createDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>
     <form class="messenger-form" @submit.prevent="submitCreateGroup">
       <label class="messenger-field">
-        <span>Название</span>
-        <input v-model="groupTitle" type="text" maxlength="48" placeholder="Например, Строители" required>
+        <span>{{ site.t('Название', 'Name') }}</span>
+        <input v-model="groupTitle" type="text" maxlength="48" :placeholder="site.t('Строители', 'Builders')" required>
       </label>
       <label class="messenger-field">
-        <span>Доступ</span>
+        <span>{{ site.t('Доступ', 'Access') }}</span>
         <select v-model="groupAccess">
-          <option value="invite">По приглашению</option>
-          <option value="request">По заявке</option>
-          <option value="open">Открытая группа</option>
+          <option value="invite">{{ site.t('По приглашению', 'Invite only') }}</option>
+          <option value="request">{{ site.t('По заявке', 'Request') }}</option>
+          <option value="open">{{ site.t('Открытая группа', 'Open group') }}</option>
         </select>
       </label>
       <label class="messenger-check">
         <input v-model="groupFullHistory" type="checkbox">
-        <span>Новые участники видят всю историю</span>
+        <span>{{ site.t('Новые участники видят всю историю', 'New members see full history') }}</span>
       </label>
       <div class="messenger-field">
-        <label for="msg-create-member-pick">Пригласить участников</label>
+        <label for="msg-create-member-pick">{{ site.t('Пригласить участников', 'Invite members') }}</label>
         <EntityPicker
           id="msg-create-member-pick"
           v-model="groupMemberPick"
           :options="playerOptions"
-          placeholder="Выберите игрока"
+          :placeholder="site.t('Выберите игрока', 'Select player')"
           @change="addCreateMember"
         />
         <div v-if="selectedNewMembers.length" class="messenger-chip-list">
@@ -417,7 +422,7 @@ defineExpose({
             {{ item.label }}
             <button
               type="button"
-              :aria-label="`Убрать ${item.label}`"
+              :aria-label="site.t(`Убрать ${item.label}`, `Remove ${item.label}`)"
               @click="removeCreateMember(item.id)"
             >
               <X :size="12" aria-hidden="true" />
@@ -427,9 +432,9 @@ defineExpose({
       </div>
       <p v-if="dialogError" class="messenger-banner" role="alert">{{ dialogError }}</p>
       <div class="messenger-dialog-actions">
-        <button type="button" class="msg-btn-secondary" :disabled="busy" @click="createDialog?.close()">Отмена</button>
+        <button type="button" class="msg-btn-secondary" :disabled="busy" @click="createDialog?.close()">{{ site.t('Отмена', 'Cancel') }}</button>
         <button type="submit" class="msg-btn" :disabled="busy || !canCreateGroup || !groupTitle.trim()">
-          <Plus :size="15" aria-hidden="true" />Создать
+          <Plus :size="15" aria-hidden="true" />{{ site.t('Создать', 'Create') }}
         </button>
       </div>
     </form>
@@ -444,32 +449,32 @@ defineExpose({
     @click="backdropClose($event, browseDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2 id="msg-browse-title">Поиск групп</h2>
-      <button type="button" class="msg-btn-icon" :disabled="busy" aria-label="Закрыть" @click="browseDialog?.close()">
+      <h2 id="msg-browse-title">{{ site.t('Поиск групп', 'Browse groups') }}</h2>
+      <button type="button" class="msg-btn-icon" :disabled="busy" :aria-label="site.t('Закрыть', 'Close')" @click="browseDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>
     <div class="messenger-form">
       <div class="messenger-search">
         <Search :size="15" aria-hidden="true" />
-        <input v-model="groupSearch" type="search" placeholder="Поиск по названию или владельцу">
+        <input v-model="groupSearch" type="search" :aria-label="site.t('Поиск групп', 'Search groups')" :placeholder="site.t('Название или владелец', 'Name or owner')">
       </div>
       <p v-if="dialogError" class="messenger-banner" role="alert">{{ dialogError }}</p>
       <p v-if="dialogNotice" class="messenger-banner is-info" role="status">{{ dialogNotice }}</p>
-      <p v-if="groupsLoading" class="messenger-composer-hint" role="status">Загружаем группы…</p>
+      <p v-if="groupsLoading" class="messenger-composer-hint" role="status">{{ site.t('Загружаем группы', 'Loading groups') }}</p>
       <div v-else-if="filteredGroups.length" class="messenger-dialog-list">
         <div v-for="group in filteredGroups" :key="group.id" class="messenger-dialog-row">
           <div class="messenger-dialog-row-copy">
             <div>
               <strong>{{ group.title }}</strong>
               <small>
-                {{ accessLabel(group.access) }} · Участников: {{ group.memberCount }}
-                <span v-if="group.ownerName"> · {{ group.ownerName }}</span>
+                {{ accessLabel(group.access) }} / {{ site.t(`Участников: ${group.memberCount}`, `Members: ${group.memberCount}`) }}
+                <span v-if="group.ownerName"> / {{ group.ownerName }}</span>
               </small>
             </div>
           </div>
-          <span v-if="group.joined" class="messenger-badge is-muted">Вы в группе</span>
-          <span v-else-if="group.requested" class="messenger-badge is-muted">Заявка подана</span>
+          <span v-if="group.joined" class="messenger-badge is-muted">{{ site.t('Вы в группе', 'Joined') }}</span>
+          <span v-else-if="group.requested" class="messenger-badge is-muted">{{ site.t('Заявка подана', 'Requested') }}</span>
           <button
             v-else-if="group.access === 'open' || group.access === 'request'"
             type="button"
@@ -477,11 +482,11 @@ defineExpose({
             :disabled="busy"
             @click="emit('join-group', group.id)"
           >
-            {{ group.access === 'open' ? 'Вступить' : 'Подать заявку' }}
+            {{ group.access === 'open' ? site.t('Вступить', 'Join') : site.t('Подать заявку', 'Request') }}
           </button>
         </div>
       </div>
-      <p v-else class="messenger-empty">Доступных групп пока нет.</p>
+      <p v-else class="messenger-empty">{{ site.t('Доступных групп пока нет.', 'No available groups yet.') }}</p>
     </div>
   </dialog>
 
@@ -494,8 +499,8 @@ defineExpose({
     @click="backdropClose($event, manageDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2 id="msg-manage-title">{{ groupDetails?.channel.title || 'Управление группой' }}</h2>
-      <button type="button" class="msg-btn-icon" :disabled="busy" aria-label="Закрыть" @click="manageDialog?.close()">
+      <h2 id="msg-manage-title">{{ groupDetails?.channel.title || site.t('Управление группой', 'Manage group') }}</h2>
+      <button type="button" class="msg-btn-icon" :disabled="busy" :aria-label="site.t('Закрыть', 'Close')" @click="manageDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>
@@ -505,58 +510,58 @@ defineExpose({
 
       <form v-if="groupDetails.isOwner" class="messenger-form" @submit.prevent="submitUpdateGroup">
         <label class="messenger-field">
-          <span>Название</span>
+          <span>{{ site.t('Название', 'Name') }}</span>
           <input v-model="editTitle" type="text" maxlength="48" required>
         </label>
         <label class="messenger-field">
-          <span>Доступ</span>
+          <span>{{ site.t('Доступ', 'Access') }}</span>
           <select v-model="editAccess">
-            <option value="invite">По приглашению</option>
-            <option value="request">По заявке</option>
-            <option value="open">Открытая группа</option>
+            <option value="invite">{{ site.t('По приглашению', 'Invite only') }}</option>
+            <option value="request">{{ site.t('По заявке', 'Request') }}</option>
+            <option value="open">{{ site.t('Открытая группа', 'Open group') }}</option>
           </select>
         </label>
         <label class="messenger-check">
           <input v-model="editFullHistory" type="checkbox">
-          <span>Новые участники видят всю историю</span>
+          <span>{{ site.t('Новые участники видят всю историю', 'New members see full history') }}</span>
         </label>
         <div class="messenger-dialog-actions">
           <button type="submit" class="msg-btn msg-btn-compact" :disabled="busy || !editTitle.trim()">
-            Сохранить настройки
+            {{ site.t('Сохранить', 'Save') }}
           </button>
         </div>
       </form>
       <p v-else class="messenger-chat-sub">
-        Режим доступа: {{ accessLabel(groupDetails.channel.access) }} ·
-        {{ groupDetails.channel.fullHistory ? 'Полная история' : 'История после входа' }}
+        {{ accessLabel(groupDetails.channel.access) }} /
+        {{ groupDetails.channel.fullHistory ? site.t('Полная история', 'Full history') : site.t('История после входа', 'History after join') }}
       </p>
 
       <div v-if="groupDetails.isOwner" class="messenger-section-divider">
-        <h3>Пригласить игрока</h3>
+        <h3>{{ site.t('Пригласить игрока', 'Invite player') }}</h3>
         <div class="messenger-composer">
           <div class="messenger-field" style="flex: 1 1 auto">
             <EntityPicker
               id="msg-invite-pick"
               v-model="invitePick"
               :options="inviteOptions"
-              placeholder="Выберите игрока"
+              :placeholder="site.t('Выберите игрока', 'Select player')"
             />
           </div>
           <button type="button" class="msg-btn msg-btn-compact" :disabled="busy || !invitePick" @click="submitInvite">
-            <UserPlus :size="14" aria-hidden="true" />Пригласить
+            <UserPlus :size="14" aria-hidden="true" />{{ site.t('Пригласить', 'Invite') }}
           </button>
         </div>
       </div>
 
       <div v-if="groupDetails.isOwner && groupDetails.requests.length" class="messenger-section-divider">
-        <h3>Заявки на вступление ({{ groupDetails.requests.length }})</h3>
+        <h3>{{ site.t(`Заявки (${groupDetails.requests.length})`, `Requests (${groupDetails.requests.length})`) }}</h3>
         <div class="messenger-dialog-list">
           <div v-for="req in groupDetails.requests" :key="req.userId" class="messenger-dialog-row">
             <div class="messenger-dialog-row-copy">
               <MessengerAvatar :name="req.name" :size="28" />
               <div>
                 <strong>{{ req.name }}</strong>
-                <small>{{ new Date(req.createdAt).toLocaleString('ru', { dateStyle: 'short', timeStyle: 'short' }) }}</small>
+                <small>{{ formatLocaleDate(req.createdAt, site.locale, { dateStyle: 'short', timeStyle: 'short' }) }}</small>
               </div>
             </div>
             <div class="messenger-chat-head-actions">
@@ -564,7 +569,7 @@ defineExpose({
                 type="button"
                 class="msg-btn msg-btn-compact"
                 :disabled="busy"
-                aria-label="Одобрить заявку"
+                :aria-label="site.t('Одобрить заявку', 'Approve request')"
                 @click="emit('approve-request', { id: groupDetails.channel.id, userId: req.userId })"
               >
                 <Check :size="14" aria-hidden="true" />
@@ -573,7 +578,7 @@ defineExpose({
                 type="button"
                 class="msg-btn-danger msg-btn-compact"
                 :disabled="busy"
-                aria-label="Отклонить заявку"
+                :aria-label="site.t('Отклонить заявку', 'Reject request')"
                 @click="emit('reject-request', { id: groupDetails.channel.id, userId: req.userId })"
               >
                 <X :size="14" aria-hidden="true" />
@@ -584,14 +589,14 @@ defineExpose({
       </div>
 
       <div class="messenger-section-divider">
-        <h3>Участники ({{ groupDetails.members.length }})</h3>
+        <h3>{{ site.t(`Участники (${groupDetails.members.length})`, `Members (${groupDetails.members.length})`) }}</h3>
         <div class="messenger-dialog-list">
           <div v-for="member in groupDetails.members" :key="member.userId" class="messenger-dialog-row">
             <div class="messenger-dialog-row-copy">
               <MessengerAvatar :name="member.name" :size="28" />
               <div>
                 <strong>{{ member.name }}</strong>
-                <small>{{ member.isOwner ? 'Владелец' : 'Участник' }}</small>
+                <small>{{ member.isOwner ? site.t('Владелец', 'Owner') : site.t('Участник', 'Member') }}</small>
               </div>
             </div>
             <button
@@ -599,7 +604,7 @@ defineExpose({
               type="button"
               class="msg-btn-danger msg-btn-compact"
               :disabled="busy"
-              :aria-label="`Удалить ${member.name}`"
+              :aria-label="site.t(`Удалить ${member.name}`, `Remove ${member.name}`)"
               @click="emit('remove-member', { id: groupDetails.channel.id, userId: member.userId })"
             >
               <UserMinus :size="14" aria-hidden="true" />
@@ -611,13 +616,13 @@ defineExpose({
       <div class="messenger-section-divider">
         <div v-if="!confirmingLeave" class="messenger-dialog-actions">
           <button type="button" class="msg-btn-danger msg-btn-compact" :disabled="busy" @click="confirmingLeave = true">
-            <LogOut :size="14" aria-hidden="true" />Выйти из группы
+            <LogOut :size="14" aria-hidden="true" />{{ site.t('Выйти из группы', 'Leave group') }}
           </button>
         </div>
         <div v-else class="messenger-dialog-actions">
-          <span class="messenger-chat-sub">Выйти из «{{ groupDetails.channel.title }}»?</span>
+          <span class="messenger-chat-sub">{{ site.t(`Выйти из "${groupDetails.channel.title}"?`, `Leave "${groupDetails.channel.title}"?`) }}</span>
           <button type="button" class="msg-btn-secondary msg-btn-compact" :disabled="busy" @click="confirmingLeave = false">
-            Отмена
+            {{ site.t('Отмена', 'Cancel') }}
           </button>
           <button
             type="button"
@@ -625,12 +630,12 @@ defineExpose({
             :disabled="busy"
             @click="emit('leave-group', groupDetails.channel.id)"
           >
-            <Trash2 :size="14" aria-hidden="true" />Выйти
+            <Trash2 :size="14" aria-hidden="true" />{{ site.t('Выйти', 'Leave') }}
           </button>
         </div>
       </div>
     </div>
-    <p v-else class="messenger-empty" role="status">Загружаем данные группы…</p>
+    <p v-else class="messenger-empty" role="status">{{ site.t('Загружаем данные группы', 'Loading group details') }}</p>
   </dialog>
 
   <!-- Link Attachment Dialog -->
@@ -642,24 +647,24 @@ defineExpose({
     @click="backdropClose($event, linkDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2 id="msg-link-title">Прикрепить ссылку</h2>
-      <button type="button" class="msg-btn-icon" aria-label="Закрыть" @click="linkDialog?.close()">
+      <h2 id="msg-link-title">{{ site.t('Прикрепить ссылку', 'Attach link') }}</h2>
+      <button type="button" class="msg-btn-icon" :aria-label="site.t('Закрыть', 'Close')" @click="linkDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>
     <form class="messenger-form" @submit.prevent="submitLink">
       <label class="messenger-field">
-        <span>HTTPS-ссылка</span>
+        <span>{{ site.t('HTTPS-ссылка', 'HTTPS URL') }}</span>
         <input v-model="linkUrl" type="url" placeholder="https://example.org/file" required>
       </label>
       <label class="messenger-field">
-        <span>Подпись (необязательно)</span>
-        <input v-model="linkName" type="text" maxlength="120" placeholder="Название ссылки">
+        <span>{{ site.t('Подпись', 'Label') }}</span>
+        <input v-model="linkName" type="text" maxlength="120" :placeholder="site.t('Необязательно', 'Optional')">
       </label>
       <p v-if="dialogError" class="messenger-banner" role="alert">{{ dialogError }}</p>
       <div class="messenger-dialog-actions">
-        <button type="button" class="msg-btn-secondary" @click="linkDialog?.close()">Отмена</button>
-        <button type="submit" class="msg-btn">Прикрепить</button>
+        <button type="button" class="msg-btn-secondary" @click="linkDialog?.close()">{{ site.t('Отмена', 'Cancel') }}</button>
+        <button type="submit" class="msg-btn">{{ site.t('Прикрепить', 'Attach') }}</button>
       </div>
     </form>
   </dialog>
@@ -668,13 +673,13 @@ defineExpose({
   <dialog
     ref="lightboxDialog"
     class="messenger-dialog is-lightbox"
-    :aria-label="lightboxName || 'Просмотр изображения'"
+    :aria-label="lightboxName || site.t('Просмотр изображения', 'Image preview')"
     @cancel.prevent="lightboxDialog?.close()"
     @click="backdropClose($event, lightboxDialog)"
   >
     <header class="messenger-dialog-head">
-      <h2>{{ lightboxName || 'Изображение' }}</h2>
-      <button type="button" class="msg-btn-icon" aria-label="Закрыть просмотр" @click="lightboxDialog?.close()">
+      <h2>{{ lightboxName || site.t('Изображение', 'Image') }}</h2>
+      <button type="button" class="msg-btn-icon" :aria-label="site.t('Закрыть просмотр', 'Close preview')" @click="lightboxDialog?.close()">
         <X :size="18" aria-hidden="true" />
       </button>
     </header>

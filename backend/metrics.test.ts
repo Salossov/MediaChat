@@ -21,14 +21,42 @@ function fixture(){
     store.run('INSERT INTO sessions VALUES(?,?,?,?)',hash(key),user,kind,Date.now()+60000)
   const routes=new Map<string,(req:Request,params:Record<string,string>)=>unknown>()
   const route:Routes=(method,path,fn)=>routes.set(method+' '+path,fn);community(store,route);metrics(store,route)
-  const call=(method:string,path:string,token:string,body:unknown={})=>{
-    const handler=routes.get(method+' '+path);if(!handler)throw new Error('Missing '+method+' '+path)
+  const call=(method:string,path:string,token:string,body:unknown={},params:Record<string,string>={})=>{
+    const handler=routes.get(method+' '+path.split('?')[0]);if(!handler)throw new Error('Missing '+method+' '+path)
     const headers=new Headers({'Content-Type':'application/json'})
     if(token==='owner-token')headers.set('Cookie','mc_session='+token);else headers.set('Authorization','Bearer '+token)
-    return handler(new Request('https://media.example.test'+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body)}),{})
+    return handler(new Request('https://media.example.test'+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body)}),params)
   }
   return {store,call}
 }
+test('owner views player devices and receives a single manually submitted log',async()=>{
+  const {call,store}=fixture()
+  await call('POST','/api/metrics/policy','owner-token',{enabled:true,intervalSeconds:30,retentionDays:14})
+  const deviceId=crypto.randomUUID()
+  await call('POST','/api/metrics/sample','game-token',{version:'pack-1',session:crypto.randomUUID(),deviceId,values:{fps:80}})
+  await call('POST','/api/metrics/sample','game-token',{version:'pack-2',session:crypto.randomUUID(),deviceId,values:{fps:65}})
+  expect(call('GET','/api/admin/metrics/players?q=player','owner-token')).toMatchObject({players:[{id:'player'}]})
+  const details='/api/admin/metrics/players?userId=player'
+  expect(call('GET',details,'owner-token')).toMatchObject({devices:[{deviceId,values:{fps:expect.any(Number)}}],requests:[]})
+  expect(()=>call('GET',details,'desktop-token')).toThrow()
+  expect(call('GET','/api/metrics/diagnostics','desktop-token')).toEqual({request:null})
+  expect(()=>call('GET','/api/metrics/diagnostics','game-token')).toThrow()
+  const admin='/api/admin/metrics/diagnostics'
+  const request=await call('POST',admin,'owner-token',{userId:'player'}) as {id:string}
+  expect(await call('POST',admin,'owner-token',{userId:'player'})).toMatchObject({id:request.id})
+  expect(call('GET','/api/metrics/diagnostics','desktop-token')).toMatchObject({request:{id:request.id}})
+  expect(()=>call('GET',admin+'/:id','owner-token',undefined,{id:request.id})).toThrow()
+  const log={log:'[INFO] UDP timed out\nAuthorization: Bearer never-share-this\n[INFO] Disconnected'}
+  const path='/api/metrics/diagnostics/:id'
+  await expect(call('POST',path,'game-token',log,{id:request.id})).rejects.toMatchObject({status:403})
+  store.run('INSERT INTO sessions VALUES(?,?,?,?)',hash('other-desktop-token'),'owner','desktop',Date.now()+60000)
+  await expect(call('POST',path,'other-desktop-token',log,{id:request.id})).rejects.toMatchObject({status:409})
+  await call('POST',path,'desktop-token',log,{id:request.id})
+  await expect(call('POST',path,'desktop-token',log,{id:request.id})).rejects.toMatchObject({status:409})
+  expect(call('GET','/api/metrics/diagnostics','desktop-token')).toEqual({request:null})
+  const response=call('GET',admin+'/:id','owner-token',undefined,{id:request.id}) as Response
+  expect(await response.text()).toBe('[INFO] UDP timed out\n[INFO] Disconnected')
+})
 test('only owner can change policy and game sample is validated and aggregated',async()=>{
   const {call}=fixture()
   await expect(call('POST','/api/metrics/policy','game-token',{enabled:true,intervalSeconds:30,retentionDays:14})).rejects.toMatchObject({status:403})

@@ -2,12 +2,15 @@
 import { computed, ref, watch } from 'vue'
 import { ExternalLink, ImageOff, Sparkles } from 'lucide-vue-next'
 import { webUrl } from './api'
+import { useSite } from './store'
 import {
   chatImageUrl,
   chatPackItemUrl,
   type ChatMediaAttachment,
   type ChatSendMedia,
 } from './messengerApi'
+
+const site = useSite()
 
 const props = defineProps<{
   channelId: string
@@ -43,16 +46,13 @@ const imageUrl = computed(() => {
   return props.previewImageUrl ?? null
 })
 
+const isVideo = computed(() =>
+  props.attachment?.kind === 'image' && props.attachment.mime.startsWith('video/')
+)
+
 const imageName = computed(() => {
   if (props.attachment?.kind === 'image') return props.attachment.name
-  return props.previewImageName || 'Изображение'
-})
-
-const imageAspect = computed(() => {
-  if (props.attachment?.kind === 'image' && props.attachment.width > 0 && props.attachment.height > 0) {
-    return `${props.attachment.width} / ${props.attachment.height}`
-  }
-  return undefined
+  return props.previewImageName || site.t('Изображение', 'Image')
 })
 
 const packAttachment = computed(() => {
@@ -60,7 +60,7 @@ const packAttachment = computed(() => {
     return {
       kind: props.attachment.kind,
       itemId: props.attachment.itemId,
-      label: props.attachment.itemName || (props.attachment.kind === 'pack_sticker' ? 'Стикер' : 'Эмодзи'),
+      label: props.attachment.itemName || (props.attachment.kind === 'pack_sticker' ? site.t('Стикер', 'Sticker') : site.t('Эмодзи', 'Emoji')),
       packName: props.attachment.packName,
       url: chatPackItemUrl(props.attachment.itemId, props.channelId, props.messageId || undefined),
     }
@@ -69,7 +69,7 @@ const packAttachment = computed(() => {
     return {
       kind: props.pendingMedia.kind,
       itemId: props.pendingMedia.itemId,
-      label: props.pendingMedia.kind === 'pack_sticker' ? 'Стикер' : 'Эмодзи',
+      label: props.pendingMedia.kind === 'pack_sticker' ? site.t('Стикер', 'Sticker') : site.t('Эмодзи', 'Emoji'),
       packName: '',
       url: chatPackItemUrl(props.pendingMedia.itemId),
     }
@@ -91,24 +91,32 @@ function openImage() {
 
 <template>
   <button
-    v-if="imageUrl && !broken"
+    v-if="imageUrl && !broken && !isVideo"
     type="button"
     class="messenger-attach-image-btn"
-    :aria-label="`Открыть изображение ${imageName}`"
+    :aria-label="site.t(`Открыть изображение ${imageName}`, `Open image ${imageName}`)"
     @click="openImage"
   >
     <img
       :src="imageUrl"
       :alt="imageName"
-      :style="imageAspect ? { aspectRatio: imageAspect } : undefined"
       loading="lazy"
       decoding="async"
       @error="broken = true"
     >
   </button>
+  <div v-else-if="imageUrl && !broken && isVideo" class="messenger-attach-image-btn">
+    <video
+      :src="imageUrl"
+      :aria-label="imageName"
+      controls
+      preload="metadata"
+      @error="broken = true"
+    />
+  </div>
   <span v-else-if="imageUrl && broken" class="messenger-attach-sticker">
     <ImageOff :size="15" aria-hidden="true" />
-    <span>Изображение недоступно</span>
+    <span>{{ site.t('Медиа недоступно', 'Media unavailable') }}</span>
   </span>
 
   <div
@@ -135,7 +143,7 @@ function openImage() {
 
   <span v-if="stickerCode" class="messenger-attach-sticker">
     <Sparkles :size="15" aria-hidden="true" />
-    <span>Стикер #{{ stickerCode.replace('sticker/', '') }}</span>
+    <span>{{ site.t('Стикер', 'Sticker') }} #{{ stickerCode.replace('sticker/', '') }}</span>
   </span>
 
   <a

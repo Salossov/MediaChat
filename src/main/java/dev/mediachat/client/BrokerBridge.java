@@ -11,12 +11,17 @@ import java.nio.file.Path;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class BrokerBridge {
+    private static final Logger LOGGER = LoggerFactory.getLogger(BrokerBridge.class);
     private static final Path CONFIG = net.minecraft.client.Minecraft.getInstance().gameDirectory.toPath()
             .resolve("config").resolve("mediachat-broker.json");
 
@@ -49,14 +54,48 @@ final class BrokerBridge {
 
     static String trustedServer(SocketAddress remote) {
         if (!(remote instanceof InetSocketAddress address) || address.isUnresolved()) return null;
+        if (!Files.isRegularFile(CONFIG)) return null;
         try {
             JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
-            for (var entry : config.getAsJsonArray("trustedServers")) {
+            var trustedServers = config.getAsJsonArray("trustedServers");
+            if (trustedServers == null) return null;
+            for (var entry : trustedServers) {
+                if (entry == null || !entry.isJsonPrimitive() || !entry.getAsJsonPrimitive().isString()) continue;
                 String server = entry.getAsString();
                 if (GameTicketClient.matchesServer(server, remote)) return server.toLowerCase(java.util.Locale.ROOT);
             }
-        } catch (Exception ignored) { }
+        } catch (Exception failure) {
+            LOGGER.warn("MediaChat: failed to read broker config for trust check ({})", failure.getClass().getSimpleName());
+        }
         return null;
+    }
+
+    static String describeTrustFailure(SocketAddress remote) {
+        if (!(remote instanceof InetSocketAddress address) || address.isUnresolved()) {
+            return "remote address unresolved";
+        }
+        if (!Files.isRegularFile(CONFIG)) {
+            return "broker config missing";
+        }
+        try {
+            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+            if (!config.has("version") || config.get("version").getAsInt() != 1) {
+                return "broker config version mismatch";
+            }
+            var trustedServers = config.getAsJsonArray("trustedServers");
+            if (trustedServers == null || trustedServers.isEmpty()) {
+                return "broker trustedServers is empty";
+            }
+            List<String> entries = new ArrayList<>();
+            for (var entry : trustedServers) {
+                if (entry != null && entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) {
+                    entries.add(entry.getAsString());
+                }
+            }
+            return "remote " + GameTicketClient.formatRemote(remote) + " not in trustedServers " + entries;
+        } catch (Exception failure) {
+            return "broker config unreadable: " + failure.getClass().getSimpleName();
+        }
     }
 
     static CompletableFuture<String> requestSession(String server, String challengeNonce) {

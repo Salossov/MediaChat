@@ -98,6 +98,7 @@ public final class ClientEvents {
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         resetSession(null, null);
+        ChatConnectionStatus.reset();
         ChatVanillaBridge.clear();
         Minecraft.getInstance().execute(ChatImageCache::clear);
     }

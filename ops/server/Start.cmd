@@ -1,0 +1,5 @@
+@echo off
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0mediachat-server.ps1" start
+set "result=%errorlevel%"
+if not "%result%"=="0" pause
+exit /b %result%

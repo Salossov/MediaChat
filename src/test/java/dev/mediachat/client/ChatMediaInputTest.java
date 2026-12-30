@@ -11,6 +11,7 @@ public final class ChatMediaInputTest {
 
     public static void main(String[] args) throws Exception {
         defaultLimitIsTwentyMiBAndFormatsUnits();
+        systemMessageClassificationDistinguishesPublicService();
         Path dir = Files.createTempDirectory("mediachat-image-limit");
         try {
             readImageFileHonorsEffectiveServerLimitAtByteBoundary(dir);
@@ -25,6 +26,24 @@ public final class ChatMediaInputTest {
 
     private static void assertEquals(Object expected, Object actual) {
         if (!Objects.equals(expected, actual)) throw new AssertionError(expected + " != " + actual);
+    }
+
+    private static void systemMessageClassificationDistinguishesPublicService() {
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("death.attack.player"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("death.fell.accident.generic"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("chat.type.advancement.task"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("chat.type.advancement.challenge"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("multiplayer.player.joined"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("multiplayer.player.joined.renamed"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("multiplayer.player.left"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("chat.type.announcement"));
+        assertEquals(true, ChatVanillaBridge.isPublicServiceTranslationKey("sleep.skipping_night"));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey("commands.locate.structure.success"));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey("commands.gamemode.success.self"));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey("chat.type.admin"));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey("block.minecraft.set_spawn"));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey(null));
+        assertEquals(false, ChatVanillaBridge.isPublicServiceTranslationKey(""));
     }
 
     private static void defaultLimitIsTwentyMiBAndFormatsUnits() {

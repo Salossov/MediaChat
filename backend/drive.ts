@@ -1,6 +1,6 @@
 import {unlink} from 'node:fs/promises'
 import {join} from 'node:path'
-import {actor,check,json,now,ok,str,type Routes,type Store,type User} from './core'
+import {actor,avatarUrl,check,json,now,ok,str,type Routes,type Store,type User} from './core'
 
 type DriveFile={id:string,name:string,size:number,mime:string,ownerId:string,ownerName:string,createdAt:string,parentId:string|null,starred:number,trashedAt:string|null,share:string|null}
 type DriveFolder={id:string,name:string,ownerId:string,ownerName:string,parentId:string|null,starred:number,trashedAt:string|null,createdAt:string}
@@ -83,7 +83,7 @@ function underTrash(s:Store,type:'file'|'folder',row:DriveFile|DriveFolder){
 }
 
 type DrivePlayer={id:string,name:string}
-type DrivePickerPlayer=DrivePlayer&{skin:number|boolean,revision:number}
+type DrivePickerPlayer=DrivePlayer&{skin:number|boolean,revision:number,hasAvatar:number|boolean,avatarRevision:number}
 const trashedFolders=`WITH RECURSIVE trashed(id) AS (
   SELECT id FROM folders WHERE trashedAt IS NOT NULL
   UNION SELECT f.id FROM folders f JOIN trashed t ON f.parentId=t.id
@@ -92,8 +92,17 @@ const trashedFolders=`WITH RECURSIVE trashed(id) AS (
 export function drive(s:Store,route:Routes){
   route('GET','/api/admin/drive/users',req=>{
     actor(s,req,'files.manage')
-    const users=s.all<DrivePickerPlayer>('SELECT id,name,skin IS NOT NULL skin,revision FROM users ORDER BY name COLLATE NOCASE')
-      .map(({id,name,skin,revision})=>({id,name,avatarUrl:skin?'/api/looks/'+encodeURIComponent(id)+'/skin?v='+revision:null}))
+    const portraits=new URL(req.url).searchParams.get('portraits')==='1'
+    if(!portraits){
+      const users=s.all<Pick<DrivePickerPlayer,'id'|'name'|'skin'|'revision'>>(
+        'SELECT id,name,skin IS NOT NULL skin,revision FROM users ORDER BY name COLLATE NOCASE')
+        .map(({id,name,skin,revision})=>({id,name,avatarUrl:skin?'/api/looks/'+encodeURIComponent(id)+'/skin?v='+revision:null}))
+      return {users}
+    }
+    const users=s.all<DrivePickerPlayer>(`SELECT id,name,(skin IS NOT NULL OR minecraft IS NOT NULL AND officialSkin IS NOT NULL) skin,
+      revision,avatar IS NOT NULL hasAvatar,avatarRevision FROM users ORDER BY name COLLATE NOCASE`)
+      .map(({id,name,skin,revision,hasAvatar,avatarRevision})=>({id,name,avatarUrl:avatarUrl(id,hasAvatar,avatarRevision),
+        skinUrl:skin?'/api/looks/'+encodeURIComponent(id)+'/skin?v='+revision:null}))
     return {users}
   })
   route('GET','/api/admin/users/:id/drive',(req,{id})=>{

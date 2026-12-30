@@ -523,4 +523,45 @@ describe('non-blocking background enrichment and concurrency safety',()=>{
     expect(item.curseforge?.fileId).toBe('444555')
     expect(item.platformMatch?.method).toBe('fingerprint')
   })
+
+  it('fetches and persists Modrinth project title and iconUrl during enrichment and exposes them in admin draft',async()=>{
+    const modBytes=new TextEncoder().encode('modrinth-meta-jar')
+    const modSha512=sha(modBytes,'sha512')
+    const modUrl='https://cdn.modrinth.com/data/projMeta1/versions/verMeta1/sodium-0.6.jar'
+    const iconUrl='https://cdn.modrinth.com/data/projMeta1/icon.png'
+    await addMod('mods/sodium.jar',modBytes)
+
+    mockFetch(async(input:RequestInfo|URL)=>{
+      const url=String(input)
+      if(url==='https://api.modrinth.com/v2/version_files'){
+        return new Response(JSON.stringify({
+          [modSha512]:{
+            id:'verMeta1',project_id:'projMeta1',version_number:'0.6.0',
+            game_versions:['1.21.1'],loaders:['neoforge'],
+            files:[{url:modUrl,filename:'sodium-0.6.jar',primary:true,hashes:{sha512:modSha512}}],
+          },
+        }),{status:200})
+      }
+      if(url==='https://api.modrinth.com/v2/version_files/update'){
+        return new Response('{}',{status:200})
+      }
+      if(url.startsWith('https://api.modrinth.com/v2/projects?')){
+        return new Response(JSON.stringify([
+          {id:'projMeta1',title:'Sodium',icon_url:iconUrl},
+        ]),{status:200})
+      }
+      return new Response('unexpected '+url,{status:404})
+    })
+
+    await call('POST','/api/pack/admin/update/check',webReq('/api/pack/admin/update/check','POST'))
+    const draft=await call<DraftView>('GET','/api/pack/admin',webReq('/api/pack/admin'))
+    const sodium=draft.items.find(i=>i.path==='mods/sodium.jar')!
+    expect(sodium.title).toBe('Sodium')
+    expect(sodium.version).toBe('0.6.0')
+    expect(sodium.iconUrl).toBe(iconUrl)
+
+    const persisted=readDraftState().items.find(i=>i.path==='mods/sodium.jar')!
+    expect(persisted.title).toBe('Sodium')
+    expect(persisted.iconUrl).toBe(iconUrl)
+  })
 })

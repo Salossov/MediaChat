@@ -25,10 +25,15 @@ import {
   listItemVersions,
   registerPlatformStore,
   runPlatformEnrichment,
+  sanitizePlatformText,
   schedulePlatformEnrichment,
+  type CurseForgeMeta,
   type PackwizDescriptor,
   type PlatformDeps,
+  type PlatformIdentity,
+  type PlatformProvider,
 } from './pack-platform'
+import type {ModPresentation} from './pack-presentation'
 
 const MAX_FILE=512*1024*1024
 const MAX_ARCHIVE=2*1024**3
@@ -38,6 +43,7 @@ const MAX_ITEMS=16384
 const MAX_ARCHIVE_ENTRIES=25000
 const MAX_RESOURCEPACK_ENTRIES=5000
 const MAX_NOTE=240
+const MAX_PACK_NAME=80
 const MODRINTH_API='https://api.modrinth.com/v2'
 const MODRINTH_UA='MediaChat/0.1'
 const HASH_BATCH=100
@@ -68,12 +74,18 @@ type Item={
   path:string
   name:string
   filename:string
+  title?:string
+  version?:string
+  iconUrl?:string
   kind:Kind
   source:'upload'|'modrinth'|'manual'
   sourceUrl?:string
   modrinthUrl?:string
   projectId?:string
   versionId?:string
+  platform?:PlatformProvider
+  platformMatch?:PlatformIdentity
+  curseforge?:CurseForgeMeta
   sha256:string
   sha512:string
   size:number
@@ -89,6 +101,7 @@ type State={
   revision:number
   publishedRevision:number
   publishedVersion:string|null
+  name?:string
   neoForgeVersion?:string
   items:Item[]
   published:PublishedItem[]
@@ -121,6 +134,7 @@ type MrpackFile={
   fileSize?:number
 }
 type MrpackIndex={
+  name?:string
   dependencies?:Record<string,string>
   files?:MrpackFile[]
   game?:string
@@ -132,6 +146,7 @@ type ReleaseRow={
   id:string
   channel:ReleaseChannel
   version:string
+  packName:string|null
   neoForgeVersion:string|null
   revision:number
   manifest:string
@@ -148,6 +163,7 @@ type ReleaseSummary={
   id:string
   channel:ReleaseChannel
   version:string
+  name:string|null
   neoForgeVersion:string
   revision:number
   note:string
@@ -162,6 +178,7 @@ type ChannelSummary={
   channel:ReleaseChannel
   activeReleaseId:string|null
   version:string|null
+  name:string|null
   neoForgeVersion:string|null
   revision:number|null
   fileCount:number
@@ -530,6 +547,11 @@ const parseNote=(value:unknown)=>{
   check(typeof value==='string'&&!/[\x00-\x1f\x7f]/.test(value)&&value.trim().length<=MAX_NOTE,'Заметка к релизу не должна превышать '+MAX_NOTE+' символов.')
   return value.trim()
 }
+const parsePackName=(value:unknown):string=>{
+  if(value===undefined||value===null)return ''
+  check(typeof value==='string'&&!/[\x00-\x1f\x7f]/.test(value)&&value.trim().length<=MAX_PACK_NAME,'Название сборки не должно превышать '+MAX_PACK_NAME+' символов.')
+  return value.trim()
+}
 const initializedStores=new WeakSet<Store>()
 function validateOptionalManifest(items:PublishedItem[]){
   if(!items.some(item=>item.optionalGroup!==undefined||item.requires!==undefined))return
@@ -606,6 +628,7 @@ CREATE TABLE IF NOT EXISTS pack_releases(
   id text PRIMARY KEY,
   channel text NOT NULL CHECK(channel IN ('stable','test')),
   version text NOT NULL,
+  packName text,
   neoForgeVersion text,
   revision integer NOT NULL,
   manifest text NOT NULL,
@@ -630,8 +653,11 @@ CREATE TABLE IF NOT EXISTS pack_channel_access(
   updatedAt text NOT NULL,
   updatedBy text
 );`)
-  if(!dbAll<{name:string}>(s,'PRAGMA table_info(pack_releases)').some(column=>column.name==='neoForgeVersion'))
+  const releaseColumns=dbAll<{name:string}>(s,'PRAGMA table_info(pack_releases)').map(column=>column.name)
+  if(!releaseColumns.includes('neoForgeVersion'))
     s.db.exec('ALTER TABLE pack_releases ADD COLUMN neoForgeVersion text')
+  if(!releaseColumns.includes('packName'))
+    s.db.exec('ALTER TABLE pack_releases ADD COLUMN packName text')
   migrateLegacyStable(s)
   initializedStores.add(s)
 }
@@ -639,7 +665,7 @@ function activeReleaseFor(s:Store,channel:ReleaseChannel):ReleaseRow|null{
   ensureChannelTables(s)
   return dbOne<ReleaseRow>(
     s,
-    'SELECT r.id,r.channel,r.version,r.neoForgeVersion,r.revision,r.manifest,r.note,r.seq,r.createdAt,r.createdBy FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
+    'SELECT r.id,r.channel,r.version,r.packName,r.neoForgeVersion,r.revision,r.manifest,r.note,r.seq,r.createdAt,r.createdBy FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
     channel
   )
 }
@@ -677,7 +703,7 @@ function buildChannelsState(s:Store,state:State){
   )
   const releaseRows=dbAll<ReleaseMetaRow>(
     s,
-    'SELECT id,channel,version,neoForgeVersion,revision,note,seq,itemCount,totalSize,createdAt,createdBy FROM pack_releases ORDER BY seq DESC,createdAt DESC'
+    'SELECT id,channel,version,packName,neoForgeVersion,revision,note,seq,itemCount,totalSize,createdAt,createdBy FROM pack_releases ORDER BY seq DESC,createdAt DESC'
   )
   const accessRows=dbAll<{userId:string,name:string,email:string,linked:number,channel:ReleaseChannel,updatedAt:string,updatedBy:string|null}>(
     s,
@@ -698,6 +724,7 @@ function buildChannelsState(s:Store,state:State){
       channel,
       activeReleaseId:active?.id??null,
       version:active?.version??null,
+      name:active?.packName??null,
       neoForgeVersion:active?recommendedNeoForge(active.neoForgeVersion):null,
       revision:active?.revision??null,
       fileCount:active?.itemCount??0,
@@ -716,6 +743,7 @@ function buildChannelsState(s:Store,state:State){
     id:row.id,
     channel:row.channel,
     version:row.version,
+    name:row.packName??null,
     neoForgeVersion:recommendedNeoForge(row.neoForgeVersion),
     revision:row.revision,
     note:row.note,
@@ -737,10 +765,10 @@ function buildChannelsState(s:Store,state:State){
   }))
   return {channels:{stable,test},releases,testAccess}
 }
-const snapshot=(s:Store,state:State)=>({
-  version:state.publishedVersion??'',revision:state.revision,neoForgeVersion:recommendedNeoForge(state.neoForgeVersion),
+const snapshot=(s:Store,state:State,items:Item[]=state.items)=>({
+  name:state.name??'',version:state.publishedVersion??'',revision:state.revision,neoForgeVersion:recommendedNeoForge(state.neoForgeVersion),
   status:state.publishedVersion&&state.revision===state.publishedRevision?'published':'draft',
-  items:state.items,issues:[],bundled:!state.items.some(i=>isMediaChatJar(i.path)),
+  items,issues:[],bundled:!state.items.some(i=>isMediaChatJar(i.path)),
   optionalGroups:state.optionalGroups??[],
   ...buildChannelsState(s,state),
 })
@@ -787,12 +815,12 @@ function releaseDownloadIndex(s:Store,id:string){
 export function publishedPack(s:Store,userId?:string){
   const {assigned,effective,release}=resolveActiveRelease(s,userId,activeReleaseFor)
   if(!release)return null
-  return {version:release.version,neoForgeVersion:recommendedNeoForge(release.neoForgeVersion),channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
+  return {name:release.packName??null,version:release.version,neoForgeVersion:recommendedNeoForge(release.neoForgeVersion),channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
 }
 export function effectivePackRelease(s:Store,userId?:string){
-  return resolveActiveRelease(s,userId,(store,channel)=>dbOne<{id:string,version:string}>(
+  return resolveActiveRelease(s,userId,(store,channel)=>dbOne<{id:string,version:string,packName:string|null}>(
     store,
-    'SELECT r.id,r.version FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
+    'SELECT r.id,r.version,r.packName FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
     channel
   )).release
 }
@@ -808,16 +836,60 @@ export function modrinthProjectId(item:Pick<Item,'source'|'projectId'|'modrinthU
   return fromDownload??(item.source==='modrinth'&&typeof item.projectId==='string'&&/^[a-z0-9]{1,32}$/i.test(item.projectId)
     ?item.projectId:undefined)
 }
-export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?:string)=>void){
+export function registerPackAdmin(
+  s:Store,
+  route:Routes,
+  onReleaseChanged:(userId?:string)=>void,
+  readPresentation?:(item:Pick<Item,'sha256'|'size'>)=>Promise<ModPresentation>,
+){
   ensureChannelTables(s)
   const requireAdmin=(req:Request)=>{
     const user=actor(s,req)
     check(user.isOwner,'Только владелец сервера может управлять сборкой.',403)
     return user
   }
-  const draft=(state:State)=>snapshot(s,state)
-  route('GET','/api/pack/admin',req=>{
+  const enrichDraftItems=async(items:Item[])=>{
+    if(!readPresentation)return items
+    return await mapLimit(items,4,async item=>{
+      if(item.kind!=='mod'||(item.title&&item.iconUrl&&item.version))return item
+      const meta=await readPresentation(item)
+      const title=item.title??meta.title
+      const version=item.version??item.platformMatch?.version??meta.version
+      const iconUrl=item.iconUrl??(meta.icon?'/api/pack/admin/icons/'+item.sha256:undefined)
+      if(title===item.title&&version===item.version&&iconUrl===item.iconUrl)return item
+      return {
+        ...item,
+        ...(title?{title}:{}),
+        ...(version?{version}:{}),
+        ...(iconUrl?{iconUrl}:{}),
+      }
+    })
+  }
+  const draft=(state:State,items?:Item[])=>snapshot(s,state,items)
+  route('GET','/api/pack/admin',async req=>{
     requireAdmin(req);const state=readState(s)
+    return draft(state,await enrichDraftItems(state.items))
+  })
+  route('GET','/api/pack/admin/icons/:digest',async(req,{digest})=>{
+    requireAdmin(req)
+    check(/^[a-f0-9]{64}$/.test(digest),'Иконка мода не найдена.',404)
+    check(readPresentation,'Иконка мода не найдена.',404)
+    const item=readState(s).items.find(entry=>entry.kind==='mod'&&entry.sha256===digest)
+    check(item,'Иконка мода не найдена.',404)
+    const {icon}=await readPresentation(item)
+    check(icon,'Иконка мода не найдена.',404)
+    return new Response(icon,{headers:{'Content-Type':'image/png','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}})
+  })
+  route('POST','/api/pack/admin/name',async req=>{
+    const user=requireAdmin(req),body=await json(req),state=readState(s)
+    check(body.revision===state.revision,'Черновик изменился. Обновите список файлов.',409)
+    const nextName=parsePackName(body.name)
+    if((state.name??'')===nextName)return draft(state)
+    if(nextName)state.name=nextName
+    else delete state.name
+    state.revision+=1
+    saveState(s,state)
+    s.audit(user.id,'pack.name',nextName||'(cleared)')
     return draft(state)
   })
   route('POST','/api/pack/admin/loader',async req=>{
@@ -858,7 +930,33 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       check(kind==='mod'||kind==='config'||kind==='resourcepack'||kind==='shader','Недопустимый тип файла.')
       path=safePath(String(body.path||((kind==='mod'?'mods/':kind==='resourcepack'?'resourcepacks/':kind==='shader'?'shaderpacks/':'config/')+fileName)),kind)
       check(kindFor(path)===kind,'Тип файла не соответствует пути.')
-      item=makeItem(s,path,bytes,'modrinth',{sourceUrl:canonicalUrl,modrinthUrl:canonicalUrl,projectId:typeof body.projectId==='string'?body.projectId:undefined,versionId:typeof body.versionId==='string'?body.versionId:undefined})
+      const safeTitle=sanitizePlatformText(body.title,160)
+      const safeVersion=sanitizePlatformText(body.version,100)
+      const safeIconUrl=tryModrinthUrl(body.iconUrl)?.href
+      const projectId=typeof body.projectId==='string'&&body.projectId?body.projectId:undefined
+      const versionId=typeof body.versionId==='string'&&body.versionId?body.versionId:undefined
+      item=makeItem(s,path,bytes,'modrinth',{
+        sourceUrl:canonicalUrl,
+        modrinthUrl:canonicalUrl,
+        projectId,
+        versionId,
+        ...(safeTitle?{title:safeTitle}:{}),
+        ...(safeVersion?{version:safeVersion}:{}),
+        ...(safeIconUrl?{iconUrl:safeIconUrl}:{}),
+        ...(projectId?{
+          platform:'modrinth' as const,
+          platformMatch:{
+            provider:'modrinth' as const,
+            projectId,
+            ...(versionId?{versionId}:{}),
+            ...(safeVersion?{version:safeVersion}:{}),
+            url:canonicalUrl,
+            method:'hash' as const,
+            verified:true,
+            matchedAt:now(),
+          },
+        }:{}),
+      })
     }else{
       const form=await req.formData(),file=form.get('file')
       check(file instanceof File,'Нужен файл для загрузки.',400)
@@ -929,6 +1027,7 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
         const mrpack=files.get('modrinth.index.json')
         const mmcPack=!mrpack?files.get('mmc-pack.json'):undefined
         let suggestedNeoForgeVersion:string|undefined
+        let suggestedPackName:string|undefined
 
         if(mmcPack&&mmcPack.size>0&&mmcPack.size<=1024*1024){
           suggestedNeoForgeVersion=parseMmcPackNeoForge(await mmcPack.text())
@@ -988,6 +1087,10 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
           check(index.game==='minecraft'&&index.dependencies?.minecraft===TARGET_GAME&&typeof index.dependencies?.neoforge==='string'&&index.dependencies.neoforge.length>0,'mrpack должен быть для Minecraft 1.21.1 и NeoForge.',422)
           const rawNeoForge=index.dependencies.neoforge.trim()
           if(/^[A-Za-z0-9._+-]{1,64}$/.test(rawNeoForge))suggestedNeoForgeVersion=rawNeoForge
+          if(typeof index.name==='string'){
+            const cleanName=sanitizePlatformText(index.name,MAX_PACK_NAME)
+            if(cleanName)suggestedPackName=cleanName
+          }
           check(!index.files||Array.isArray(index.files),'Некорректный список файлов в modrinth.index.json.',400)
           const list=index.files||[]
           check(list.length<=MAX_ITEMS,'В mrpack слишком много файлов.',413)
@@ -1107,7 +1210,7 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
         const entries=[...finalItems.values()]
         check(entries.length>0,'В архиве нет подходящих файлов сборки.')
         check(entries.length<=MAX_ITEMS,'В сборке слишком много файлов.',413)
-        return {entries,suggestedNeoForgeVersion,packedResourcepacks}
+        return {entries,suggestedNeoForgeVersion,suggestedPackName,packedResourcepacks}
       })
 
       const state=readState(s)
@@ -1137,6 +1240,9 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       if(isNeoForgeVersion(imported.suggestedNeoForgeVersion)&&!state.neoForgeVersion){
         state.neoForgeVersion=imported.suggestedNeoForgeVersion
       }
+      if(imported.suggestedPackName&&!state.name){
+        state.name=imported.suggestedPackName
+      }
       saveState(s,state)
       s.audit(user.id,'pack.import',String(imported.entries.length))
       const importedModIds=imported.entries.filter(item=>item.kind==='mod').map(item=>item.id)
@@ -1155,8 +1261,11 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
     const user=requireAdmin(req),body=await json(req),version=String(body.version||'').trim()
     const channel=parseChannel(body.channel,'stable')
     const note=parseNote(body.note)
+    const hasName=body.name!==undefined
+    const explicitName=hasName?parsePackName(body.name):undefined
     check(/^[\p{L}\p{Nd}._+-]{1,64}$/u.test(version),'Недопустимая версия сборки.')
     const state=readState(s)
+    const effectivePackName=(hasName?(explicitName??''):(state.name??'')).trim()
     const publishedRevision=state.revision
     let media=state.items.find(item=>isMediaChatJar(item.path))
     if(!media){
@@ -1200,14 +1309,19 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       const seq=(dbOne<{m:number|null}>(s,'SELECT max(seq) AS m FROM pack_releases')?.m??0)+1
       dbRun(
         s,
-        'INSERT INTO pack_releases(id,channel,version,neoForgeVersion,revision,manifest,note,seq,itemCount,totalSize,createdAt,createdBy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-        releaseId,channel,version,recommendedNeoForge(state.neoForgeVersion),publishedRevision,manifestJson,note,seq,publishedItems.length,totalSize,timestamp,user.id
+        'INSERT INTO pack_releases(id,channel,version,packName,neoForgeVersion,revision,manifest,note,seq,itemCount,totalSize,createdAt,createdBy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        releaseId,channel,version,effectivePackName||null,recommendedNeoForge(state.neoForgeVersion),publishedRevision,manifestJson,note,seq,publishedItems.length,totalSize,timestamp,user.id
       )
       dbRun(s,'DELETE FROM pack_channels WHERE channel=?',channel)
       dbRun(s,'INSERT INTO pack_channels(channel,activeReleaseId,updatedAt,updatedBy) VALUES(?,?,?,?)',channel,releaseId,timestamp,user.id)
     })
     onReleaseChanged()
     let latestState=readState(s)
+    if(hasName){
+      if(effectivePackName)latestState.name=effectivePackName
+      else delete latestState.name
+      saveState(s,latestState)
+    }
     if(channel==='stable'){
       latestState.published=publishedItems
       latestState.publishedVersion=version
@@ -1400,6 +1514,9 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
     )
     const projectId=current.projectId||snap.projectId
     const updated=makeItem(s,current.path,bytes,'modrinth',{
+      ...(current.title?{title:current.title}:{}),
+      ...(current.iconUrl?{iconUrl:current.iconUrl}:{}),
+      version:next.version,
       sourceUrl:canonicalUrl,
       modrinthUrl:canonicalUrl,
       projectId,

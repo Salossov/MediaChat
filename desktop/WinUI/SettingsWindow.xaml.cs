@@ -99,6 +99,7 @@ public sealed partial class SettingsWindow : Window
             "build" => BuildPane,
             "mediachat" => MediaChatPane,
             "launcher" => LauncherPane,
+            "diagnostics" => DiagnosticsPane,
             _ => UpdatesPane
         };
         if (selectedPane != null) selectedPane.Visibility = Visibility.Collapsed;
@@ -106,6 +107,7 @@ public sealed partial class SettingsWindow : Window
         pane.Visibility = Visibility.Visible;
         SectionScroll.ChangeView(null, 0, null, disableAnimation: true);
         if (pane == LauncherPane) await Controller.EnsureJavaCatalogAsync();
+        if (pane == DiagnosticsPane && string.IsNullOrWhiteSpace(VoiceHost.Text)) VoiceHost.Text = Controller.VoiceChatHost();
     }
 
     private void ControllerChanged(object sender, PropertyChangedEventArgs args)
@@ -146,6 +148,7 @@ public sealed partial class SettingsWindow : Window
             case nameof(DesktopController.IsAuthenticated):
             case nameof(DesktopController.AccountHandle):
             case nameof(DesktopController.AccountId):
+            case nameof(DesktopController.PackName):
             case nameof(DesktopController.ServerReady):
             case nameof(DesktopController.SelectedPath):
             case nameof(DesktopController.SelectedLauncher):
@@ -168,6 +171,8 @@ public sealed partial class SettingsWindow : Window
     private void RefreshControls()
     {
         var canSelect = Controller.IsReady && Controller.IsAuthenticated;
+        SendDiagnosticLogButton.IsEnabled = canSelect;
+        PackNameText.Visibility = string.IsNullOrWhiteSpace(Controller.PackName) ? Visibility.Collapsed : Visibility.Visible;
         var launcherSelected = Controller.SelectedLauncher != null;
         var prism = Controller.IsPrismLauncher;
         var export = Controller.SupportsArchiveExport;
@@ -374,6 +379,12 @@ public sealed partial class SettingsWindow : Window
     private async void ChooseLauncher(object sender, RoutedEventArgs args) => await Controller.ChooseLauncherAsync();
     private async void ClearLauncher(object sender, RoutedEventArgs args) => await Controller.ClearLauncherAsync();
     private async void CheckAppUpdate(object sender, RoutedEventArgs args) => await Controller.CheckAppUpdateAsync();
+    private async void TestVoiceChat(object sender, RoutedEventArgs args)
+    {
+        var port = VoicePort.Value;
+        await Controller.TestVoiceChatAsync(VoiceHost.Text, double.IsFinite(port) && port == Math.Floor(port) ? (int)port : 0);
+    }
+    private async void SendDiagnosticLog(object sender, RoutedEventArgs args) => await Controller.SendMinecraftLogAsync();
     private void Cancel(object sender, RoutedEventArgs args) => Controller.Cancel();
     private void OpenAccountSection(object sender, RoutedEventArgs args) => Navigation.SelectedItem = AccountNav;
     private void OpenBuildSection(object sender, RoutedEventArgs args) => Navigation.SelectedItem = BuildNav;

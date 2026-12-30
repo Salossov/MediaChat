@@ -406,6 +406,7 @@ internal static class SelfUpdateApplier
 {
     internal const string ApplyArg = "--apply-self-update";
     internal const string ProbeArg = "--self-update-probe";
+    internal const string BackgroundArg = "--background";
 
     internal static bool TryHandleCommandLine(string[] args,
         IReadOnlyCollection<SelfUpdateKey> trustedKeys = null, Func<DateTimeOffset> clock = null)
@@ -416,7 +417,8 @@ internal static class SelfUpdateApplier
             SignalProbe(args[1]);
             return true;
         }
-        if (string.Equals(args[0], ApplyArg, StringComparison.Ordinal) && args.Length == 2)
+        if (string.Equals(args[0], ApplyArg, StringComparison.Ordinal) &&
+            (args.Length == 2 || args.Length == 3 && args[2] == BackgroundArg))
         {
             var planPath = Paths.Local(args[1], false);
             if (!Paths.Exists(planPath) || !File.Exists(planPath))
@@ -427,7 +429,11 @@ internal static class SelfUpdateApplier
             var result = Apply(plan, keys, now, target => ProbeExecutable(target, plan.healthTimeoutSeconds), WaitForProcessExit);
             if (plan.relaunch)
             {
-                try { Process.Start(new ProcessStartInfo(plan.targetPath) { UseShellExecute = true }); }
+                try
+                {
+                    using var process = Process.Start(new ProcessStartInfo(plan.targetPath, args.Length == 3 ? BackgroundArg : "")
+                    { UseShellExecute = false });
+                }
                 catch { }
             }
             SelfUpdateCodec.TryDelete(planPath);

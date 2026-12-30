@@ -18,7 +18,9 @@ public sealed class Account
     public string id { get; set; }
     public string name { get; set; }
     public string handle { get; set; }
+    public string avatarUrl { get; set; }
     public AccountLook look { get; set; }
+    public AccountLook effectiveLook { get; set; }
 }
 
 public sealed class AccountLook { public string skin { get; set; } }
@@ -40,6 +42,7 @@ public sealed class Login
 
 public sealed class Pack
 {
+    public string name { get; set; }
     public string version { get; set; }
     public string neoForgeVersion { get; set; }
     public Mod[] mods { get; set; }
@@ -71,6 +74,9 @@ public sealed class Mod
 }
 
 public sealed class Result { public bool ok { get; set; } }
+public sealed class DiagnosticRequest { public string id { get; set; } }
+public sealed class DiagnosticInbox { public DiagnosticRequest request { get; set; } }
+public sealed class DiagnosticLogBody { public string log { get; set; } }
 
 internal static class Json
 {
@@ -101,6 +107,13 @@ internal sealed class ApiError : Exception
         HttpStatusCode.Forbidden => "Нет доступа к этой операции.",
         _ => "Сервер вернул ошибку HTTP " + (int)status + "."
     }) => Status = status;
+}
+
+internal enum DownloadSource
+{
+    Modrinth,
+    Mirror,
+    MirrorFallback
 }
 
 internal sealed partial class Api : IDisposable
@@ -229,11 +242,20 @@ internal sealed partial class Api : IDisposable
     }
 
     internal Task<Account> Me(string token, CancellationToken ct) => Read<Account>("/api/me", token, null, ct);
+    internal Task<DiagnosticInbox> DiagnosticInbox(string token, CancellationToken ct) =>
+        Read<DiagnosticInbox>("/api/metrics/diagnostics", token, null, ct);
 
-    internal async Task<byte[]> Skin(Account account, string token, CancellationToken ct)
+    internal Task<Result> SendDiagnosticLog(Guid request, string log, string token, CancellationToken ct) =>
+        Read<Result>("/api/metrics/diagnostics/" + request, token,
+            Encoding.UTF8.GetString(Json.Encode(new DiagnosticLogBody { log = log })), ct);
+    internal Task<byte[]> Skin(Account account, string token, CancellationToken ct) => Avatar(account, token, true, ct);
+
+    internal async Task<byte[]> Avatar(Account account, string token, bool skin, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(account?.id) || string.IsNullOrWhiteSpace(account.look?.skin) ||
-            !TryResolve(account.look.skin, out var uri) || uri.AbsolutePath != "/api/looks/" + Uri.EscapeDataString(account.id) + "/skin")
+        var path = skin ? account?.effectiveLook?.skin ?? account?.look?.skin : account?.avatarUrl;
+        var part = skin ? "/skin" : "/avatar";
+        if (string.IsNullOrWhiteSpace(account?.id) || !TryResolve(path, out var uri) ||
+            uri.AbsolutePath != "/api/looks/" + Uri.EscapeDataString(account.id) + part)
             return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(8));
@@ -244,8 +266,8 @@ internal sealed partial class Api : IDisposable
         var png = data.ToArray();
         if (png.Length < 33 || png[0] != 137 || Encoding.ASCII.GetString(png, 1, 3) != "PNG" ||
             Encoding.ASCII.GetString(png, 12, 4) != "IHDR" ||
-            png[16] != 0 || png[17] != 0 || png[18] != 0 || png[19] != 64 ||
-            png[20] != 0 || png[21] != 0 || png[22] != 0 || (png[23] != 64 && png[23] != 32))
+            (skin && (png[16] != 0 || png[17] != 0 || png[18] != 0 || png[19] != 64 ||
+                png[20] != 0 || png[21] != 0 || png[22] != 0 || (png[23] != 64 && png[23] != 32))))
             return null;
         return png;
     }
@@ -291,7 +313,25 @@ internal sealed partial class Api : IDisposable
         return Write("/api/reports", token, "{\"text\":" + Encoding.UTF8.GetString(Json.Encode(text)) + "}", ct);
     }
 
-    internal async Task Download(Mod mod, string token, Stream output, CancellationToken ct, Action<long> onBytes = null)
+    private const int MinDownloadConnections = 8;
+
+    private static void EnsureConnectionLimit(Uri uri)
+    {
+#if !NET
+        if (uri == null || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return;
+        try
+        {
+            var servicePoint = ServicePointManager.FindServicePoint(uri);
+            if (servicePoint.ConnectionLimit < MinDownloadConnections)
+                servicePoint.ConnectionLimit = MinDownloadConnections;
+        }
+        catch (NotSupportedException) { }
+        catch (ArgumentException) { }
+#endif
+    }
+
+    internal async Task Download(Mod mod, string token, Stream output, CancellationToken ct,
+        Action<long> onBytes = null, Action<DownloadSource> onSource = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(5));
@@ -300,9 +340,12 @@ internal sealed partial class Api : IDisposable
         {
             try
             {
+                var modrinthUri = new Uri(mod.modrinthUrl);
+                EnsureConnectionLimit(modrinthUri);
+                onSource?.Invoke(DownloadSource.Modrinth);
                 using var primary = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 primary.CancelAfter(TimeSpan.FromMinutes(3));
-                using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(mod.modrinthUrl));
+                using var request = new HttpRequestMessage(HttpMethod.Get, modrinthUri);
                 using var response = await modrinth.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, primary.Token)
                     .ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
@@ -318,6 +361,8 @@ internal sealed partial class Api : IDisposable
         }
         try
         {
+            EnsureConnectionLimit(client.BaseAddress);
+            onSource?.Invoke(primaryFailure != null ? DownloadSource.MirrorFallback : DownloadSource.Mirror);
             timeout.CancelAfter(TimeSpan.FromMinutes(5));
             using var response = await Request(mod.url, token, null, timeout.Token).ConfigureAwait(false);
             await DownloadVerified(response.Content, mod, output, timeout.Token, onBytes).ConfigureAwait(false);

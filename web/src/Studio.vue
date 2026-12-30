@@ -26,7 +26,7 @@ import DriveFilePicker from './DriveFilePicker.vue'
 import type {DrivePickerAccept,DrivePickerFile} from './drivePicker'
 import './cut.css'
 const props=defineProps<{source?:File}>()
-const emit=defineEmits<{saved:[id:string]}>()
+const emit=defineEmits<{saved:[id:string];added:[packId:string,kind:'sticker'|'emoji']}>()
 const site=useSite()
 const quick=ref(!!props.source?.type.startsWith('image/'))
 const quickFile=shallowRef<File|undefined>(quick.value?props.source:undefined)
@@ -366,7 +366,7 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       <button class="cut-export" :disabled="!!busy||!hasPicture" @click="openExport"><Upload/>Экспорт</button>
     </template>
   </div>
-  <Converter v-if="quick" :source="quickFile" @saved="emit('saved',$event)"/>
+  <Converter v-if="quick" :source="quickFile" @saved="emit('saved',$event)" @added="(packId,kind)=>emit('added',packId,kind)"/>
   <div v-else class="cut" :data-sheet="sheet" :style="{'--cut-keyboard':keyboardInset+'px'}" @dragover.prevent @drop.prevent="load(Array.from($event.dataTransfer?.files??[]))">
     <div v-if="sheet" class="cut-shade" @click="closeSheet()"></div>
     <aside id="cut-bin" ref="binPanel" class="cut-bin" aria-label="Медиатека">
@@ -494,7 +494,7 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
         <label>Частота<select v-model="fps" :disabled="!!busy"><option v-for="v in [24,25,30,50,60]" :value="v">{{v}} к/с</option></select></label>
         <label>Контейнер<select v-model="container" :disabled="!!busy"><option v-for="c in CONTAINER_ORDER" :key="c" :value="c">{{VIDEO_CONTAINERS[c].label}}</option></select></label>
         <label>Видеокодек<select v-model="videoCodec" :disabled="!!busy">
-          <option v-for="c in availableCodecs" :key="c" :value="c">{{VIDEO_CODECS[c].label}}{{codecSupport[c]?.supported===false?' — недоступен':''}}</option>
+          <option v-for="c in availableCodecs" :key="c" :value="c">{{VIDEO_CODECS[c].label}}{{codecSupport[c]?.supported===false?' (недоступен)':''}}</option>
         </select></label>
         <p>{{width}} × {{height}} · {{time(duration)}} · {{exportSpec.label}} · {{exportSpec.codecLabel}} / {{exportSpec.audioLabel}}</p>
         <small>{{VIDEO_CODECS[exportSpec.codec].hint}}. На диск попадет только сохраненная копия.</small>

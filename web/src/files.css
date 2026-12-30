@@ -99,6 +99,11 @@
 .files-empty h2{font-size:21px}
 .drive-drop{pointer-events:none;position:fixed;inset:12px;display:grid;align-content:center;justify-items:center;gap:15px;background:#10221ef5;border:2px dashed var(--accent);color:var(--accent);border-radius:14px;z-index:10;font-size:23px}
 .drive-error,.drive-status{color:var(--accent);overflow-wrap:anywhere;font-size:14px}
+.drive-transfer{display:grid;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px}
+.drive-transfer-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+.drive-transfer-actions{display:flex;gap:8px}
+.drive-transfer-header strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.drive-transfer progress{width:100%;height:8px;accent-color:var(--accent)}
 .drive-error{justify-content:space-between;color:var(--error)}
 .drive dialog{max-height:88vh}
 .drive dialog p,.drive dialog label,.drive dialog small{overflow-wrap:anywhere;display:block;margin-top:15px}

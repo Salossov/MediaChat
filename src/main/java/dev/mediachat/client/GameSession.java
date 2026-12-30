@@ -64,7 +64,9 @@ final class GameSession {
         generation++;
         String old = token;
         token = null;
+        var previous = trustedConnection;
         trustedConnection = null;
+        ChatConnectionStatus.resetIfMatches(previous);
         WaterMediaBridge.clear();
         net.minecraft.client.Minecraft.getInstance().execute(ChatImageCache::ensureSession);
         if (old != null) GameApi.post("/api/logout", new JsonObject(), old);
@@ -112,7 +114,9 @@ final class GameSession {
         if (value == null || value.isBlank() || value.length() > 256) throw new IllegalArgumentException("Invalid broker game token");
         token = value;
         generation++;
+        var previous = trustedConnection;
         trustedConnection = null;
+        if (previous != null) ChatConnectionStatus.resetIfMatches(previous);
         WaterMediaBridge.refreshAfterLogin();
     }
 
@@ -135,7 +139,11 @@ final class GameSession {
     }
 
     static synchronized void setConnectedToNetwork(boolean connected) {
-        if (!connected) trustedConnection = null;
+        if (!connected) {
+            var previous = trustedConnection;
+            trustedConnection = null;
+            if (previous != null) ChatConnectionStatus.resetIfMatches(previous);
+        }
     }
 
     static synchronized CompletableFuture<WaterMediaBridge.Credential> requestWaterMediaCredential() {

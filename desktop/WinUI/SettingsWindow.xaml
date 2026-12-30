@@ -4,7 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:MediaChat"
     Title="Настройки MediaChat">
-    <Grid x:Name="Shell" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <Grid x:Name="Shell" Background="{ThemeResource MediaChatWindowSurface}">
         <Grid.Resources>
             <ResourceDictionary>
                 <ResourceDictionary.ThemeDictionaries>
@@ -63,8 +63,9 @@
             </Grid>
         </Grid>
 
-        <NavigationView x:Name="Navigation" Grid.Row="1" PaneDisplayMode="Left" OpenPaneLength="184"
-                        IsPaneOpen="True" IsPaneToggleButtonVisible="False"
+        <NavigationView x:Name="Navigation" Grid.Row="1" PaneDisplayMode="Auto" OpenPaneLength="184"
+                        CompactModeThresholdWidth="500" ExpandedModeThresholdWidth="712"
+                        IsPaneOpen="True" IsPaneToggleButtonVisible="True"
                         IsBackButtonVisible="Collapsed" IsSettingsVisible="False" AlwaysShowHeader="False"
                         SelectionChanged="Navigate">
             <NavigationView.MenuItems>
@@ -85,6 +86,9 @@
                 </NavigationViewItem>
                 <NavigationViewItem Content="Обновления" Tag="updates">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE895;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Диагностика" Tag="diagnostics">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE9D9;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
 
@@ -160,6 +164,8 @@
                             <TextBlock Text="Сборка Minecraft" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="10">
+                                    <TextBlock x:Name="PackNameText" Text="{x:Bind Controller.PackName, Mode=OneWay}"
+                                               Style="{StaticResource SectionHeading}" TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                                     <TextBlock Text="{x:Bind Controller.BuildStatus, Mode=OneWay}" Style="{StaticResource SectionHeading}"
                                                AutomationProperties.LiveSetting="Polite" />
                                     <HyperlinkButton x:Name="BuildSignInHint" Content="Перейти к аккаунту" Click="OpenAccountSection" Visibility="Collapsed" />
@@ -248,8 +254,6 @@
                                     <StackPanel x:Name="PrismImport" Spacing="6" Visibility="Collapsed">
                                         <Button Content="{x:Bind Controller.PrismImportLabel, Mode=OneWay}" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
                                                 Click="ImportPrism" />
-                                        <TextBlock Text="MediaChat подготовит ZIP и откроет окно импорта в выбранном лаунчере."
-                                                   Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
                                     <StackPanel x:Name="ArchiveExport" Spacing="6" Visibility="Collapsed">
                                         <Button Content="{x:Bind Controller.ExportArchiveLabel, Mode=OneWay}"
@@ -259,7 +263,7 @@
                                                    Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
                                     <TextBlock x:Name="DirectFolderHint" Visibility="Collapsed"
-                                               Text="Этот лаунчер не поддерживает импорт архивов сборки. Выберите папку игры и установите сборку напрямую (обновления поддерживаются)."
+                                               Text="Лаунчер не поддерживает импорт. Выберите папку игры."
                                                Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
@@ -308,8 +312,6 @@
                                                 IsEnabled="{x:Bind Controller.CanConfigureMediaChat, Mode=OneWay}"
                                                 Click="InstallMediaChat" />
                                     </StackPanel>
-                                    <TextBlock Text="Управляет только файлом mods/MediaChat.jar в выбранном инстансе. Остальные моды, конфиги и пользовательские файлы не изменяются."
-                                               Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
@@ -319,7 +321,7 @@
                                               IsChecked="{x:Bind Controller.AutomaticMediaChat, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.CanToggleAutomaticMediaChat, Mode=OneWay}"
                                               Click="SetAutomaticMediaChat" />
-                                    <TextBlock Text="Обновление выполняется только при закрытой игре и продолжается автоматически после выхода."
+                                    <TextBlock Text="Установка после выхода из игры"
                                                Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
@@ -437,6 +439,30 @@
                             </Border>
                         </StackPanel>
 
+                        <StackPanel x:Name="DiagnosticsPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Диагностика" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="12">
+                                    <TextBlock Text="Simple Voice Chat" Style="{StaticResource SectionHeading}" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="108" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="VoiceHost" Header="Сервер" />
+                                        <NumberBox x:Name="VoicePort" Grid.Column="1" Header="Порт UDP"
+                                                   Value="24454" Minimum="1" Maximum="65535" />
+                                    </Grid>
+                                    <Button Content="Проверить UDP" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="TestVoiceChat" />
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Журнал Minecraft" Style="{StaticResource SectionHeading}" />
+                                    <Button x:Name="SendDiagnosticLogButton" Content="Проверить запрос на журнал" Click="SendDiagnosticLog" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
                     </Grid>
                 </ScrollViewer>
                 <Border Grid.Row="1" x:Name="StatusBar" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
@@ -449,17 +475,10 @@
                         </Grid.ColumnDefinitions>
                         <ProgressRing x:Name="Activity" Height="16" Width="16" VerticalAlignment="Center" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
-                            <Grid ColumnSpacing="8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock x:Name="StatusText" Style="{StaticResource SecondaryText}"
-                                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
-                                <TextBlock x:Name="ProgressDetailText" Grid.Column="1" FontSize="12"
-                                           Style="{StaticResource SecondaryText}" TextWrapping="NoWrap"
-                                           VerticalAlignment="Center" Visibility="Collapsed" />
-                            </Grid>
+                            <TextBlock x:Name="StatusText" Style="{StaticResource SecondaryText}"
+                                       VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                            <TextBlock x:Name="ProgressDetailText" FontSize="12"
+                                       Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Visibility="Collapsed" />
                             <ProgressBar x:Name="OperationProgressBar" Minimum="0" Maximum="100"
                                          HorizontalAlignment="Stretch" Visibility="Collapsed" />
                         </StackPanel>

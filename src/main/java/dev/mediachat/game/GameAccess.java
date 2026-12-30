@@ -1,10 +1,15 @@
 package dev.mediachat.game;
 
 import com.google.gson.JsonObject;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.context.CommandContextBuilder;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import io.netty.util.AttributeKey;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -14,7 +19,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.commands.arguments.MessageArgument;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
@@ -54,6 +61,10 @@ public final class GameAccess {
     private static final long CONFIGURATION_TIMEOUT_SECONDS = 25;
     private static final String CHAT_SEND = "chat.send";
     private static final String CHAT_MODERATE = "chat.moderate";
+    private static final String DM_PATH = "/api/game/dm";
+    private static final int MAX_DM_TARGETS = 50;
+    private static final Set<String> PRIVATE_MESSAGE_COMMANDS = Set.of(
+            "msg", "tell", "w", "minecraft:msg", "minecraft:tell", "minecraft:w");
     private static final Component CHAT_DENIED = Component.literal("MediaChat: требуется право chat.send.");
     private static final Component TIMED_OUT = Component.literal("MediaChat: время проверки истекло.");
     private static MinecraftServer catalogueServer;
@@ -193,20 +204,116 @@ public final class GameAccess {
         }
     }
 
+    static boolean isPrivateMessageCommand(String literalName, String redirectTargetName) {
+        if (literalName != null && PRIVATE_MESSAGE_COMMANDS.contains(literalName)) return true;
+        return redirectTargetName != null && "msg".equals(redirectTargetName);
+    }
+
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onCommand(CommandEvent event) {
-        var context = event.getParseResults().getContext();
+        if (event.isCanceled()) return;
+        var parseResults = event.getParseResults();
+        var context = parseResults.getContext();
         ServerPlayer player = context.getSource().getPlayer();
         if (player == null || !isEnabled(player.server)) return;
+        boolean matchedPrivateMessage = false;
+        CommandContextBuilder<CommandSourceStack> dmContext = null;
+        boolean requiresChatPermission = false;
         for (var part = context; part != null; part = part.getChild()) {
             for (var parsed : part.getNodes()) {
                 var node = parsed.getNode();
+                String redirectName = node.getRedirect() == null ? null : node.getRedirect().getName();
+                if (isPrivateMessageCommand(node.getName(), redirectName)) {
+                    matchedPrivateMessage = true;
+                    requiresChatPermission = true;
+                }
                 if ((node instanceof ArgumentCommandNode<?, ?> argument && argument.getType() instanceof MessageArgument)
                         || node.getName().equals("tellraw") || node.getName().equals("minecraft:tellraw")) {
-                    if (blocksChat(player)) event.setCanceled(true);
-                    return;
+                    requiresChatPermission = true;
                 }
             }
+            if (matchedPrivateMessage && part.getArguments().containsKey("targets") && part.getArguments().containsKey("message")) {
+                dmContext = part;
+            }
+        }
+        if (!requiresChatPermission) return;
+        if (blocksChat(player)) {
+            event.setCanceled(true);
+            return;
+        }
+        if (dmContext != null) {
+            routePrivateMessage(event, parseResults.getReader().getString(), dmContext);
+        }
+    }
+
+    private static void routePrivateMessage(CommandEvent event, String input,
+                                            CommandContextBuilder<CommandSourceStack> dmContext) {
+        CommandContext<CommandSourceStack> cmdContext = dmContext.build(input);
+        ServerPlayer sender = cmdContext.getSource().getPlayer();
+        if (sender == null) return;
+        Session senderSession = session(sender);
+        if (senderSession == null || !senderSession.isFresh()) {
+            event.setCanceled(true);
+            sender.sendSystemMessage(Component.literal("MediaChat: нет актуального сеанса."));
+            return;
+        }
+        Collection<ServerPlayer> rawTargets;
+        String text;
+        try {
+            rawTargets = EntityArgument.getPlayers(cmdContext, "targets");
+            text = MessageArgument.getMessage(cmdContext, "message").getString();
+        } catch (CommandSyntaxException ignored) {
+            // Let vanilla report selector/syntax errors (e.g. player not found or selector permission denied).
+            return;
+        }
+        if (rawTargets.isEmpty()) return;
+        event.setCanceled(true);
+        if (text == null || text.isBlank()) {
+            sender.sendSystemMessage(Component.literal("MediaChat: пустое сообщение."));
+            return;
+        }
+        Set<ServerPlayer> targets = new LinkedHashSet<>(rawTargets);
+        int sentCount = 0;
+        boolean sawSelf = false;
+        for (ServerPlayer target : targets) {
+            if (target.getUUID().equals(sender.getUUID())) {
+                sawSelf = true;
+                continue;
+            }
+            if (sentCount >= MAX_DM_TARGETS) {
+                sender.sendSystemMessage(Component.literal("MediaChat: достигнут лимит получателей за одну команду."));
+                break;
+            }
+            Session targetSession = session(target);
+            String targetName = target.getScoreboardName();
+            if (targetSession == null || !targetSession.isFresh()) {
+                sender.sendSystemMessage(Component.literal("MediaChat: у игрока " + targetName + " нет активного сеанса."));
+                continue;
+            }
+            sentCount++;
+            UUID senderAccountId = senderSession.account.id();
+            UUID recipientAccountId = targetSession.account.id();
+            String clientId = UUID.randomUUID().toString();
+            JsonObject payload = new JsonObject();
+            payload.addProperty("senderId", senderAccountId.toString());
+            payload.addProperty("recipientId", recipientAccountId.toString());
+            payload.addProperty("clientId", clientId);
+            payload.addProperty("text", text);
+            MinecraftServer server = sender.server;
+            UUID senderUuid = sender.getUUID();
+            GameApi.post(DM_PATH, payload, SERVER_KEY).whenComplete((result, error) -> server.execute(() -> {
+                ServerPlayer onlineSender = server.getPlayerList().getPlayer(senderUuid);
+                if (onlineSender == null) return;
+                if (error != null) {
+                    LOGGER.warn("MediaChat: failed to route DM from {} to {}", senderAccountId, recipientAccountId, error);
+                    onlineSender.sendSystemMessage(Component.literal("MediaChat: не удалось отправить личное сообщение для " + targetName + "."));
+                    return;
+                }
+                onlineSender.sendSystemMessage(Component.literal("MediaChat: сообщение для " + targetName + " отправлено в переписку."));
+            }));
+        }
+        if (sentCount == 0 && sawSelf) {
+            sender.sendSystemMessage(Component.literal("MediaChat: нельзя отправить личное сообщение самому себе."));
         }
     }
 
@@ -354,7 +461,7 @@ public final class GameAccess {
         return SERVER_KEY != null && !SERVER_KEY.isBlank();
     }
 
-    private static boolean isEnabled(MinecraftServer server) {
+    static boolean isEnabled(MinecraftServer server) {
         return GamePolicy.isServerIntegrationEnabled(server.isDedicatedServer(), SERVER_KEY);
     }
 

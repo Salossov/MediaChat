@@ -10,7 +10,7 @@ const angle=ref(0),pitch=ref(DEFAULT_PITCH),spin=ref(false)
 const canvas=ref<HTMLCanvasElement>()
 const emptyCopy={
   skin:{icon:UserRound,title:'Скин не задан',hint:'Загрузите PNG или привяжите Microsoft'},
-  cape:{icon:Bookmark,title:'Плащ не задан',hint:'Загрузите PNG размером 64 × 32'},
+  cape:{icon:Bookmark,title:'Плащ не задан',hint:'PNG 2:1 (от 64 × 32 до 1024 × 512)'},
   wings:{icon:Feather,title:'Элитры не заданы',hint:'Загрузите PNG размером 64 × 32'},
 } as const
 const hasVisual=computed(()=>{

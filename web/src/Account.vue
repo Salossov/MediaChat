@@ -1,17 +1,29 @@
 <script setup lang="ts">
 import {computed,onMounted,ref,watch} from 'vue'
-import {Copy,Download,Lock,LogOut,Trash2,Upload,UserRound,X} from 'lucide-vue-next'
+import {ArrowLeft,BarChart3,Copy,Download,Lock,LogOut,Trash2,Upload,UserRound,X} from 'lucide-vue-next'
 import { useSite } from './store'
 import { errorText, get, post, siteUrl, type User } from './api'
 import Avatar from './Avatar.vue'
 import Player from './Player.vue'
 import PlayerStats from './PlayerStats.vue'
 import Microsoft from './Microsoft.vue'
+import MicrosoftDeviceLink from './MicrosoftDeviceLink.vue'
 import Security from './Security.vue'
 import Field from './Field.vue'
 import './profile.css'
 
+type StatsSummary = {
+  online: boolean
+  onlineServerName: string | null
+  totals: {
+    playtimeSec: number
+    sessionsCount: number
+    achievementsCount: number
+  }
+}
+
 const site=useSite()
+const t=site.t
 defineEmits<{logout:[],'open-download':[]}>()
 const user=site.account
 const profile=computed(()=>site.user)
@@ -30,9 +42,52 @@ const avatarSrc=computed(()=>{
   const raw=profile.value?.avatarUrl
   return raw?siteUrl(raw)??null:null
 })
-const avatarBroken=ref(false)
-watch(avatarSrc,()=>{avatarBroken.value=false})
-watch(()=>user.id,()=>{demoHandle.value=user.name.toLowerCase();demoMcName.value=user.name;demoAvatar.value=null;avatarError.value=''})
+const effectiveSkinUrl=computed(()=>{
+  if(!site.online)return null
+  const raw=profile.value?.effectiveLook?.skin??profile.value?.look?.skin??profile.value?.officialLook?.skin
+  return raw?siteUrl(raw)??null:null
+})
+const overviewView=ref<'overview'|'stats'>('overview')
+const summary=ref<StatsSummary|null>(null)
+const summaryError=ref('')
+let summaryReq=0
+
+watch(()=>site.page,()=>{
+  if(site.page!=='overview')overviewView.value='overview'
+})
+watch(()=>user.id,()=>{
+  demoHandle.value=user.name.toLowerCase()
+  demoMcName.value=user.name
+  demoAvatar.value=null
+  avatarError.value=''
+  overviewView.value='overview'
+  summary.value=null
+  summaryError.value=''
+  if(site.online)void loadSummary()
+})
+
+function formatDuration(sec:number){
+  const total=Math.max(0,Math.floor(sec))
+  const hours=Math.floor(total/3600)
+  const minutes=Math.floor((total%3600)/60)
+  if(hours>0)return `${hours} ч ${minutes} мин`
+  if(minutes>0)return `${minutes} мин`
+  return `${total} сек`
+}
+
+async function loadSummary(){
+  if(!site.online)return
+  const seq=++summaryReq
+  summaryError.value=''
+  try{
+    const res=await get<StatsSummary>('/api/stats/me')
+    if(seq!==summaryReq)return
+    summary.value=res
+  }catch{
+    if(seq!==summaryReq)return
+    summaryError.value='Нет данных'
+  }
+}
 
 const nowMs=ref(Date.now())
 function cooldownUntil(iso?:string|null){
@@ -62,6 +117,7 @@ const mfaEnabled=ref(false),mfaCode=ref('')
 onMounted(async()=>{
   if(!site.online)return
   if(site.user?.linked)void site.refreshLook()
+  void loadSummary()
   try{mfaEnabled.value=(await get<{enabled:boolean}>('/api/security')).enabled}catch{}
 })
 
@@ -200,102 +256,109 @@ async function copy(){
 }
 </script>
 <template>
-  <div class="profile-layout" :class="{'profile-overview':site.page==='overview'}">
+  <div class="profile-layout" :class="{'profile-overview':site.page==='overview'&&overviewView==='overview','profile-stats-screen':site.page==='overview'&&overviewView==='stats'}">
     <input ref="avatarInput" class="profile-avatar-input" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Загрузить аватар" @change="onAvatarPick">
-    <Player v-if="site.page==='overview'" :look="user.look" part="skin"/>
-    <section v-if="site.page==='overview'" class="profile-info" aria-label="Обзор профиля">
-      <div class="profile-identity">
-        <div class="profile-identity-head">
-          <div class="profile-avatar-frame">
-            <img v-if="avatarSrc&&!avatarBroken" :src="avatarSrc" :alt="`Аватар ${displayName}`" @error="avatarBroken=true">
-            <Avatar v-else :look="user.look"/>
-          </div>
-          <div class="profile-name-row">
-            <p class="profile-field-label">Отображаемое имя</p>
-            <h2>{{displayName}}</h2>
-            <p v-if="displayCooldown" class="profile-meta">Можно изменить после {{displayCooldown}}</p>
-          </div>
-        </div>
-        <div class="profile-avatar-controls">
-          <button type="button" class="secondary" :disabled="avatarPending" @click="avatarInput?.click()">
-            <Upload :size="16" aria-hidden="true"/>{{avatarSrc?'Сменить аватар':'Загрузить аватар'}}
-          </button>
-          <button v-if="avatarSrc" type="button" class="subtle" :disabled="avatarPending" @click="applyAvatar(null)">
-            <Trash2 :size="16" aria-hidden="true"/>Удалить
-          </button>
-        </div>
-        <span v-if="avatarError" class="error" role="alert">{{avatarError}}</span>
-        <div class="profile-identity-fields">
-          <div class="profile-detail">
-            <div>
-              <h3>Постоянный ник</h3>
-              <p class="profile-handle">{{handle||'Не задан'}}</p>
-            </div>
-            <span class="profile-meta">Неизменяемый</span>
-          </div>
-          <div class="profile-detail">
-            <div>
-              <h3>Ник Minecraft</h3>
-              <p class="profile-value">{{minecraftName||(minecraftLocked?'По лицензии Microsoft':'Не указан')}}</p>
-              <p v-if="minecraftLocked" class="profile-meta"><Lock :size="14" aria-hidden="true"/>Подтвержден лицензией Microsoft</p>
-              <p v-else-if="minecraftCooldown" class="profile-meta">Можно изменить после {{minecraftCooldown}}</p>
-            </div>
-            <button v-if="!minecraftLocked" type="button" class="secondary" :disabled="!!minecraftCooldown" @click="edit('minecraft')">Изменить</button>
-          </div>
-        </div>
-        <div class="profile-actions">
-          <button type="button" class="primary" @click="site.page='wardrobe'">Открыть гардероб</button>
-          <button type="button" class="secondary" :disabled="!!displayCooldown" @click="edit('name')">Изменить имя</button>
-        </div>
+    <template v-if="site.page==='overview'&&overviewView==='stats'">
+      <div class="profile-stats-bar">
+        <button type="button" class="secondary" data-action="back-overview" @click="overviewView='overview';loadSummary()">
+          <ArrowLeft :size="16" aria-hidden="true"/>{{t('К обзору','Back to overview')}}
+        </button>
       </div>
-    </section>
-    <PlayerStats v-if="site.page==='overview'&&site.online" class="profile-stats"/>
+      <PlayerStats v-if="site.online" class="profile-stats"/>
+      <p v-else class="profile-empty-note">{{t('Войдите, чтобы увидеть статистику.','Sign in to see your stats.')}}</p>
+    </template>
+    <template v-else-if="site.page==='overview'">
+      <Player :look="user.look" part="skin"/>
+      <section class="profile-info" aria-label="Обзор профиля">
+        <div class="profile-identity">
+          <div class="profile-identity-head">
+            <div class="profile-avatar-frame">
+              <Avatar :look="user.look" :url="avatarSrc" :skin-url="effectiveSkinUrl"/>
+            </div>
+            <div class="profile-name-row">
+              <h2>{{displayName}}</h2>
+              <p class="profile-subline">
+                <span v-if="handle" class="profile-handle">{{handle}}</span>
+                <span v-if="minecraftName&&minecraftName!==displayName" class="profile-meta">{{minecraftName}}</span>
+              </p>
+              <p v-if="summary?.online&&summary.onlineServerName" class="profile-live">
+                <span class="profile-live-dot" aria-hidden="true"></span>
+                {{t('На сервере','Playing on')}} {{summary.onlineServerName}}
+              </p>
+            </div>
+          </div>
+          <div v-if="site.online" class="profile-summary" aria-label="Краткая статистика">
+            <template v-if="summary">
+              <div class="profile-summary-item">
+                <strong>{{formatDuration(summary.totals.playtimeSec)}}</strong>
+                <span>{{t('В игре','Playtime')}}</span>
+              </div>
+              <div class="profile-summary-item">
+                <strong>{{summary.totals.sessionsCount.toLocaleString(site.locale)}}</strong>
+                <span>{{t('Сеансы','Sessions')}}</span>
+              </div>
+              <div class="profile-summary-item">
+                <strong>{{summary.totals.achievementsCount.toLocaleString(site.locale)}}</strong>
+                <span>{{t('Достижения','Advancements')}}</span>
+              </div>
+            </template>
+            <span v-else-if="summaryError" class="profile-meta">{{summaryError}}</span>
+            <span v-else class="profile-meta">{{t('Загрузка…','Loading…')}}</span>
+          </div>
+          <div class="profile-actions">
+            <button type="button" class="primary" @click="site.page='wardrobe'">{{t('Гардероб','Wardrobe')}}</button>
+            <button v-if="site.online" type="button" class="secondary" data-action="open-stats" @click="overviewView='stats'">
+              <BarChart3 :size="16" aria-hidden="true"/>{{t('Статистика','Stats')}}
+            </button>
+            <button type="button" class="secondary" @click="site.page='profile'">{{t('Данные профиля','Profile details')}}</button>
+          </div>
+        </div>
+      </section>
+    </template>
     <section v-else-if="site.page==='profile'" class="profile-info" aria-label="Данные профиля">
       <section class="profile-details" aria-label="Учетная запись">
         <div class="profile-detail">
           <div class="profile-avatar-row">
             <div class="profile-avatar-frame compact">
-              <img v-if="avatarSrc&&!avatarBroken" :src="avatarSrc" :alt="`Аватар ${displayName}`" @error="avatarBroken=true">
-              <Avatar v-else :look="user.look"/>
+              <Avatar :look="user.look" :url="avatarSrc" :skin-url="effectiveSkinUrl"/>
             </div>
             <div>
-              <h3>Аватар</h3>
-              <p>{{avatarSrc?'Пользовательское изображение':(user.look.skin?'Портрет из текущего скина':'Аватар и скин не заданы')}}</p>
+              <h3>{{t('Аватар','Avatar')}}</h3>
               <span v-if="avatarError" class="error" role="alert">{{avatarError}}</span>
             </div>
           </div>
           <div class="profile-avatar-controls">
             <button type="button" class="secondary" :disabled="avatarPending" @click="avatarInput?.click()">
-              <Upload :size="16" aria-hidden="true"/>{{avatarSrc?'Сменить':'Загрузить'}}
+              <Upload :size="16" aria-hidden="true"/>{{avatarSrc?t('Сменить','Change'):t('Загрузить','Upload')}}
             </button>
             <button v-if="avatarSrc" type="button" class="subtle" :disabled="avatarPending" @click="applyAvatar(null)">
-              <Trash2 :size="16" aria-hidden="true"/>Удалить
+              <Trash2 :size="16" aria-hidden="true"/>{{t('Удалить','Remove')}}
             </button>
           </div>
         </div>
         <div class="profile-detail">
           <div>
-            <h3>Отображаемое имя</h3>
+            <h3>{{t('Отображаемое имя','Display name')}}</h3>
             <p class="profile-value">{{displayName}}</p>
             <p v-if="displayCooldown" class="profile-meta">Можно изменить после {{displayCooldown}}</p>
           </div>
-          <button type="button" class="secondary" :disabled="!!displayCooldown" @click="edit('name')">Изменить</button>
+          <button type="button" class="secondary" :disabled="!!displayCooldown" @click="edit('name')">{{t('Изменить','Edit')}}</button>
         </div>
         <div class="profile-detail">
           <div>
-            <h3>Постоянный ник</h3>
+            <h3>{{t('Постоянный ник','Permanent handle')}}</h3>
             <p class="profile-handle">{{handle||'Не задан'}}</p>
           </div>
           <span class="profile-meta">Неизменяемый</span>
         </div>
         <div class="profile-detail">
           <div>
-            <h3>Ник Minecraft</h3>
+            <h3>{{t('Ник Minecraft','Minecraft username')}}</h3>
             <p class="profile-value">{{minecraftName||(minecraftLocked?'По лицензии Microsoft':'Не указан')}}</p>
             <p v-if="minecraftLocked" class="profile-meta"><Lock :size="14" aria-hidden="true"/>Подтвержден лицензией Microsoft</p>
             <p v-else-if="minecraftCooldown" class="profile-meta">Можно изменить после {{minecraftCooldown}}</p>
           </div>
-          <button v-if="!minecraftLocked" type="button" class="secondary" :disabled="!!minecraftCooldown" @click="edit('minecraft')">Изменить</button>
+          <button v-if="!minecraftLocked" type="button" class="secondary" :disabled="!!minecraftCooldown" @click="edit('minecraft')">{{t('Изменить','Edit')}}</button>
         </div>
         <div class="profile-detail">
           <div><h3>UUID сети</h3><p class="profile-uuid">{{user.id}}</p></div>
@@ -318,7 +381,17 @@ async function copy(){
     </section>
     <div v-else-if="site.page==='security'" class="profile-settings">
       <section class="profile-details" aria-label="Способы входа">
-        <div class="profile-detail"><div><h3 class="profile-detail-label"><Microsoft/>Microsoft</h3><p>{{user.linked?'Аккаунт привязан':'Аккаунт не привязан'}}</p><p v-if="site.online&&!user.linked&&!site.config?.microsoft">Привязка сейчас недоступна.</p></div><button class="secondary" :disabled="site.online&&!user.linked&&!site.config?.microsoft" @click="edit(user.linked?'unlink':'link')">{{user.linked?'Отвязать':'Привязать'}}</button></div>
+        <div class="profile-detail">
+          <div>
+            <h3 class="profile-detail-label"><Microsoft/>Microsoft</h3>
+            <p>{{user.linked?'Аккаунт привязан':'Аккаунт не привязан'}}</p>
+            <p v-if="site.online&&!user.linked&&!site.config?.microsoft">Привязка сейчас недоступна.</p>
+          </div>
+          <div class="notice-actions">
+            <MicrosoftDeviceLink v-if="site.online&&site.config?.microsoft&&!user.linked"/>
+            <button type="button" class="secondary" :disabled="site.online&&!user.linked&&!site.config?.microsoft" @click="edit(user.linked?'unlink':'link')">{{user.linked?'Отвязать':'Привязать'}}</button>
+          </div>
+        </div>
         <div class="profile-detail"><div><h3>Пароль</h3><p>Для входа по электронной почте</p></div><button class="secondary" @click="edit('pass')">Сменить пароль</button></div>
       </section>
     <Security v-if="site.online"/>

@@ -53,7 +53,7 @@ export function createService(config:Config){
     }
     if((request.method==='POST'||url.pathname==='/api/microsoft/start'||url.pathname==='/api/pack/events'||url.pathname==='/api/chat/events')&&foreignOrigin(request))
       return error('Откройте страницу MediaChat.',403)
-    if(['/api/login','/api/register','/api/device/start','/api/microsoft/start','/api/broker/code','/api/broker/redeem'].includes(url.pathname)){
+    if(['/api/login','/api/register','/api/device/start','/api/microsoft/start','/api/microsoft/device/start','/api/broker/code','/api/broker/redeem'].includes(url.pathname)){
       const key=(server?.requestIP(request)?.address||'local')+url.pathname
       const now=Date.now()
       let rate=limits.get(key)

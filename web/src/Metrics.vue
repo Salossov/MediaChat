@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RefreshCw, X } from 'lucide-vue-next'
+import MetricsPlayers from './MetricsPlayers.vue'
+import { useSite } from './store'
 import './admin.css'
 
 type Policy = {
@@ -80,6 +82,9 @@ const refreshing = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+const section=ref<'players'|'alerts'|'settings'>('players')
+const playerRefresh=ref(0)
+const {t}=useSite()
 const draft = ref({
   enabled: false,
   intervalSeconds: 60,
@@ -116,6 +121,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 async function load(quiet = false) {
+  if(quiet)playerRefresh.value++
   if (quiet) refreshing.value = true
   else loading.value = true
   error.value = ''
@@ -185,8 +191,7 @@ onMounted(() => void load())
     <template v-else>
       <div class="admin-heading">
         <div>
-          <h2 id="metrics-title">Мониторинг MediaChat</h2>
-          <p>Показатели Windows-клиента и Minecraft в доверенной сети</p>
+          <h2 id="metrics-title">{{t('Мониторинг','Monitoring')}}</h2>
         </div>
         <button
           class="admin-button admin-button-quiet admin-button-small"
@@ -195,8 +200,16 @@ onMounted(() => void load())
           @click="load(true)"
         >
           <RefreshCw :size="14" :class="{ 'adm-spin': refreshing }" aria-hidden="true" />
-          Обновить
+          {{t('Обновить','Refresh')}}
         </button>
+      </div>
+      <div class="metrics-metric-tabs" role="group" :aria-label="t('Раздел мониторинга','Monitoring view')">
+        <button type="button" class="metrics-pill" :class="{active:section==='players'}" :aria-pressed="section==='players'"
+                @click="section='players'">{{t('Игроки и устройства','Players and devices')}}</button>
+        <button type="button" class="metrics-pill" :class="{active:section==='alerts'}" :aria-pressed="section==='alerts'"
+                @click="section='alerts'">{{t('Сбои','Incidents')}}</button>
+        <button type="button" class="metrics-pill" :class="{active:section==='settings'}" :aria-pressed="section==='settings'"
+                @click="section='settings'">{{t('Настройки','Settings')}}</button>
       </div>
 
       <div v-if="error" class="admin-alert" role="alert">
@@ -212,8 +225,9 @@ onMounted(() => void load())
         </button>
       </div>
 
-      <form class="metrics-card" @submit.prevent="save">
-        <h3>Политика сети</h3>
+      <MetricsPlayers v-if="section==='players'" :refresh="playerRefresh"/>
+      <form v-else-if="section==='settings'" class="metrics-card" @submit.prevent="save">
+        <h3>{{t('Сбор показателей','Metrics collection')}}</h3>
         <label class="admin-check metrics-toggle">
           <input v-model="draft.enabled" type="checkbox">
           Включить сбор показателей
@@ -240,9 +254,6 @@ onMounted(() => void load())
             <input v-model.number="draft.alertCooldownMinutes" type="number" min="5" max="1440" step="1">
           </label>
         </div>
-        <p class="admin-hint">
-          Windows-клиент передает версию Windows, число логических процессоров, объем ОЗУ и нагрузку приложения. Minecraft передает FPS, задержку, ЦП, память JVM, время запуска и входа и категории ошибок.
-        </p>
         <div>
           <button class="admin-button admin-button-small" type="submit" :disabled="busy">
             {{ busy ? 'Сохранение…' : 'Сохранить политику' }}
@@ -250,6 +261,7 @@ onMounted(() => void load())
         </div>
       </form>
 
+      <template v-else>
       <section class="metrics-card" aria-label="Сравнение по версиям">
         <div class="adm-section-head">
           <h3>{{ activeOption.label }} по версиям</h3>
@@ -321,7 +333,7 @@ onMounted(() => void load())
                 <span v-if="item.alert" class="adm-chip danger">Тревога</span>
               </div>
               <span class="admin-muted adm-mono">
-                {{ item.samples }} замеров · {{ item.distinctSessions }} сеансов · {{ item.affectedSessions }} с ошибками · {{ formatTime(item.lastSampleAt) }}
+                {{ formatTime(item.lastSampleAt) }}
               </span>
             </div>
 
@@ -359,6 +371,7 @@ onMounted(() => void load())
           </article>
         </div>
       </section>
+      </template>
     </template>
   </section>
 </template>

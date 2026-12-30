@@ -29,6 +29,7 @@ public sealed class MetricsSample
 {
     public string version { get; set; }
     public string session { get; set; }
+    public string deviceId { get; set; }
     public Dictionary<string, double> values { get; set; } = new();
     public string[] errors { get; set; } = Array.Empty<string>();
 }

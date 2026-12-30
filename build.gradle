@@ -76,6 +76,14 @@ def chatMediaInputTest = tasks.register('chatMediaInputTest', JavaExec) {
 }
 tasks.named('check') { dependsOn chatMediaInputTest }
 
+def chatOpenDiagnosticsTest = tasks.register('chatOpenDiagnosticsTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = files(sourceSets.main.output, sourceSets.test.output)
+    mainClass = 'dev.mediachat.client.ChatOpenDiagnosticsTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') { dependsOn chatOpenDiagnosticsTest }
+
 def gamePolicyTest = tasks.register('gamePolicyTest', JavaExec) {
     dependsOn tasks.named('testClasses')
     classpath = sourceSets.test.runtimeClasspath

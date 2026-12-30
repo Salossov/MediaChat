@@ -118,6 +118,8 @@ final class AccountPreview extends Screen {
     private static final int LOGIN_WIDTH = 232;
     private static final int LOGIN_HEIGHT = 120;
     private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
+    private static final int MAX_CAPE_WIDTH = 1024;
+    private static final int MAX_CAPE_HEIGHT = 512;
     private static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
     private static final int IHDR_LENGTH = 13;
     private static final int IHDR_TYPE = 0x49484452;
@@ -173,14 +175,23 @@ final class AccountPreview extends Screen {
         return matcher.matches() && expectedPart.equals(matcher.group(1)) ? value : null;
     }
 
-    private static boolean validPngDimensions(byte[] data, int expectedHeight) {
+    private static boolean validTextureDimensions(int width, int height, Tab part) {
+        if (part == Tab.CAPE) {
+            return width >= 64 && height >= 32
+                    && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
+                    && width == height * 2;
+        }
+        int expectedHeight = part == Tab.SKIN ? 64 : 32;
+        return width == 64 && height == expectedHeight;
+    }
+
+    private static boolean validPngDimensions(byte[] data, Tab part) {
         if (data.length < 24 || data.length > MAX_TEXTURE_BYTES) return false;
         ByteBuffer header = ByteBuffer.wrap(data);
         return header.getLong() == PNG_SIGNATURE
                 && header.getInt() == IHDR_LENGTH
                 && header.getInt() == IHDR_TYPE
-                && header.getInt() == 64
-                && header.getInt() == expectedHeight;
+                && validTextureDimensions(header.getInt(), header.getInt(), part);
     }
 
     private void show(Page next) {
@@ -357,7 +368,7 @@ final class AccountPreview extends Screen {
             if (path.equals(loadedRemotePaths[index]) && remoteTextures[index] != null) {
                 continue;
             }
-            final int expectedHeight = index == Tab.SKIN.ordinal() ? 64 : 32;
+            final Tab part = Tab.values()[index];
             URI uri;
             try {
                 URI origin = GameApi.origin();
@@ -385,7 +396,7 @@ final class AccountPreview extends Screen {
                                 || !Objects.equals(path, profile.lookPaths[index])) {
                             return;
                         }
-                        if (failure != null || data == null || !validPngDimensions(data, expectedHeight)) {
+                        if (failure != null || data == null || !validPngDimensions(data, part)) {
                             releaseRemoteTexture(index);
                             remoteFailed[index] = true;
                             if (minecraft.screen == this) rebuildWidgets();
@@ -546,12 +557,12 @@ final class AccountPreview extends Screen {
 
     private void importFile(Path path) {
         int i = tab.ordinal();
-        int h = tab == Tab.SKIN ? 64 : 32;
         try (var input = Files.newInputStream(path)) {
             byte[] data = input.readNBytes(MAX_TEXTURE_BYTES + 1);
-            if (!validPngDimensions(data, h)) {
+            if (!validPngDimensions(data, tab)) {
                 status = "";
-                error = "Нужен PNG 64×" + h + " до 1 МБ";
+                error = tab == Tab.CAPE ? "Нужен PNG 2:1 (64×32..1024×512) до 1 МБ"
+                        : "Нужен PNG 64×" + (tab == Tab.SKIN ? 64 : 32) + " до 1 МБ";
                 rebuildWidgets();
                 return;
             }
@@ -719,7 +730,7 @@ final class AccountPreview extends Screen {
             if (tab != Tab.SKIN) {
                 line(g, tab == Tab.WINGS ? "Вид с надетыми элитрами" : "Плащ виден без элитр", SIDE, 76, TEXT);
             }
-            String format = tab == Tab.SKIN ? "64×64" : "64×32";
+            String format = tab == Tab.CAPE ? "2:1 (64×32..1024×512)" : tab == Tab.SKIN ? "64×64" : "64×32";
             String hint = !error.isEmpty() ? error : !status.isEmpty() ? status : "PNG " + format + " до 1 МБ";
             line(g, font.plainSubstrByWidth(hint, RIGHT), SIDE, 169, error.isEmpty() ? TEXT : 0x9c2020);
         }

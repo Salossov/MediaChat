@@ -7,6 +7,7 @@ import {createService} from './service'
 import {hash,secret,type Params,type Routes,type Store} from './core'
 import {
   isAllowedOfficialTextureUrl,
+  isValidCapeDimensions,
   looks,
   MAX_LOOK_PROFILES,
   parseOfficialTextures,
@@ -726,5 +727,120 @@ describe('custom skin history API',()=>{
       headers:{Cookie:'mc_session='+tokens.aliceWeb}
     }),{id:ids.alice,part:'skin'}) as Response
     expect(new Uint8Array(await offResp.arrayBuffer())).toEqual(new Uint8Array(officialPng))
+  })
+
+  it('deduplicates repeated saves of the same visible skin across PNG encodings and stale duplicate rows',async()=>{
+    // Create a 64x64 skin with transparent corner pixels whose RGB differs across re-encodes
+    const makeSkinWithTransparentRgb=async(r:number,g:number,b:number,compressionLevel=6)=>{
+      const raw=Buffer.alloc(64*64*4)
+      for(let y=0;y<64;y++){
+        for(let x=0;x<64;x++){
+          const i=(y*64+x)*4
+          if(x<8&&y<8){
+            raw[i]=r;raw[i+1]=g;raw[i+2]=b;raw[i+3]=0
+          }else{
+            raw[i]=30;raw[i+1]=160;raw[i+2]=210;raw[i+3]=255
+          }
+        }
+      }
+      return await sharp(raw,{raw:{width:64,height:64,channels:4}}).png({compressionLevel}).toBuffer()
+    }
+    const v1=await makeSkinWithTransparentRgb(0,0,0,1)
+    const v2=await makeSkinWithTransparentRgb(255,0,128,6)
+    const v3=await makeSkinWithTransparentRgb(12,240,80,9)
+
+    // Save the same visible skin three times with different transparent RGB and compression
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(v1),cape:null,wings:null,thin:false})
+    }))
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(v2),cape:null,wings:null,thin:false})
+    }))
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(v3),cape:null,wings:null,thin:false})
+    }))
+
+    const afterThree=await call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(afterThree.items).toHaveLength(1)
+    expect(afterThree.items[0]!.active).toBe(true)
+    const rawCount=db.one<{cnt:number}>('SELECT count(*) cnt FROM skin_history WHERE userId=?',ids.bob)!
+    expect(Number(rawCount.cnt)).toBe(1)
+
+    // Simulate pre-existing stale duplicate rows in DB (different sha256, identical visible pixels & thin=0)
+    const baseTs=Date.now()+10_000
+    const dupOldId='dup-old-id'
+    const dupMidId='dup-mid-id'
+    const dupNewId='dup-new-id'
+    db.run('INSERT INTO skin_history(id,userId,sha256,thin,data,createdAt,lastUsedAt) VALUES(?,?,?,?,?,?,?)',
+      dupOldId,ids.bob,'stale-sha-1',0,v1,baseTs-2000,baseTs-2000)
+    db.run('INSERT INTO skin_history(id,userId,sha256,thin,data,createdAt,lastUsedAt) VALUES(?,?,?,?,?,?,?)',
+      dupMidId,ids.bob,'stale-sha-2',0,v2,baseTs-1000,baseTs-1000)
+    db.run('INSERT INTO skin_history(id,userId,sha256,thin,data,createdAt,lastUsedAt) VALUES(?,?,?,?,?,?,?)',
+      dupNewId,ids.bob,'stale-sha-3',0,v3,baseTs,baseTs)
+
+    // GET /api/look/history must show only ONE entry (the newest) without deleting DB rows destructively
+    const deduped=await call('GET','/api/look/history',new Request(origin+'/api/look/history?limit=10',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(deduped.items).toHaveLength(1)
+    expect(deduped.items[0]!.id).toBe(dupNewId)
+    expect(deduped.items[0]!.active).toBe(true)
+
+    // Restoration endpoint still serves the row
+    const pngResp=await call('GET','/api/look/history/:id',new Request(origin+deduped.items[0]!.url,{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }),{id:dupNewId}) as Response
+    expect(pngResp.status).toBe(200)
+  })
+})
+
+describe('proportional HD cape validation',()=>{
+  it('accepts valid proportional 2:1 capes and rejects non-proportional or oversized textures',async()=>{
+    expect(isValidCapeDimensions(64,32)).toBe(true)
+    expect(isValidCapeDimensions(128,64)).toBe(true)
+    expect(isValidCapeDimensions(256,128)).toBe(true)
+    expect(isValidCapeDimensions(512,256)).toBe(true)
+    expect(isValidCapeDimensions(1024,512)).toBe(true)
+    expect(isValidCapeDimensions(32,16)).toBe(false)
+    expect(isValidCapeDimensions(64,64)).toBe(false)
+    expect(isValidCapeDimensions(128,32)).toBe(false)
+    expect(isValidCapeDimensions(2048,1024)).toBe(false)
+    expect(isValidCapeDimensions(100,49)).toBe(false)
+
+    const hdCape=await sharp({create:{width:256,height:128,channels:4,background:{r:180,g:40,b:90,alpha:1}}}).png().toBuffer()
+    const saved=await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:await dataUrl(hdCape),wings:null,thin:false})
+    })) as {look:{cape:string}}
+    expect(saved.look.cape).toBeTruthy()
+    const served=await call('GET','/api/looks/:id/:part',new Request(origin+saved.look.cape,{
+      headers:{Authorization:'Bearer '+tokens.aliceGame}
+    }),{id:ids.bob,part:'cape'}) as Response
+    const meta=await sharp(Buffer.from(await served.arrayBuffer())).metadata()
+    expect(meta.width).toBe(256)
+    expect(meta.height).toBe(128)
+
+    const wrongRatio=await sharp({create:{width:128,height:32,channels:4,background:{r:10,g:20,b:30,alpha:1}}}).png().toBuffer()
+    await expect(call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:await dataUrl(wrongRatio),wings:null,thin:false})
+    }))).rejects.toMatchObject({status:400})
+
+    const tooBig=await sharp({create:{width:2048,height:1024,channels:4,background:{r:10,g:20,b:30,alpha:1}}}).png().toBuffer()
+    await expect(call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:await dataUrl(tooBig),wings:null,thin:false})
+    }))).rejects.toMatchObject({status:400})
   })
 })

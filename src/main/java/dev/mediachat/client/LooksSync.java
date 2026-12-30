@@ -63,6 +63,8 @@ public final class LooksSync {
     private static final int MAX_IN_FLIGHT_DOWNLOADS = 4;
     private static final int MAX_JSON_BYTES = 256 * 1024;
     private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
+    private static final int MAX_CAPE_WIDTH = 1024;
+    private static final int MAX_CAPE_HEIGHT = 512;
     private static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
     private static final int IHDR_LENGTH = 13;
     private static final int IHDR_TYPE = 0x49484452;
@@ -481,7 +483,7 @@ public final class LooksSync {
         HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
                 .thenApply(response -> {
                     byte[] bytes = readBoundedBody(response, MAX_TEXTURE_BYTES);
-                    if (!hasValidPngHeader(bytes, part.height)) {
+                    if (!hasValidPngHeader(bytes, part)) {
                         throw new IllegalArgumentException("Invalid PNG dimensions");
                     }
                     return bytes;
@@ -513,7 +515,7 @@ public final class LooksSync {
             recordFailure(url, System.currentTimeMillis());
             return;
         }
-        if (image.getWidth() != 64 || image.getHeight() != part.height) {
+        if (!isValidTextureDimensions(image.getWidth(), image.getHeight(), part)) {
             image.close();
             recordFailure(url, System.currentTimeMillis());
             return;
@@ -658,14 +660,22 @@ public final class LooksSync {
         }
     }
 
-    private static boolean hasValidPngHeader(byte[] data, int expectedHeight) {
+    private static boolean isValidTextureDimensions(int width, int height, Part part) {
+        if (part == Part.CAPE) {
+            return width >= 64 && height >= 32
+                    && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
+                    && width == height * 2;
+        }
+        return width == 64 && height == part.height;
+    }
+
+    private static boolean hasValidPngHeader(byte[] data, Part part) {
         if (data.length < 24 || data.length > MAX_TEXTURE_BYTES) return false;
         ByteBuffer header = ByteBuffer.wrap(data);
         return header.getLong() == PNG_SIGNATURE
                 && header.getInt() == IHDR_LENGTH
                 && header.getInt() == IHDR_TYPE
-                && header.getInt() == 64
-                && header.getInt() == expectedHeight;
+                && isValidTextureDimensions(header.getInt(), header.getInt(), part);
     }
 
     private enum Part {

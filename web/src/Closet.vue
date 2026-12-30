@@ -4,7 +4,7 @@ import {Shirt,Bookmark,Feather,Upload,Check,Download,Ban,Undo2,UserRound,Refresh
 import Player from './Player.vue'
 import Preview from './Preview.vue'
 import EntityPicker from './EntityPicker.vue'
-import {Wardrobe,type Part,type Custom} from './model'
+import {isValidCapeDimensions,Wardrobe,type Part,type Custom} from './model'
 import {useSite} from './store'
 import {errorText,get,lookImage,type SkinHistoryItem,type SkinHistoryPage} from './api'
 
@@ -72,6 +72,7 @@ const skinOptions=computed(()=>choices.value.map(({label,detail},index)=>({
   detail,
 })))
 const height=computed(()=>part.value==='skin'?64:32)
+const sizeHint=computed(()=>part.value==='cape'?'PNG 2:1 от 64 × 32 до 1024 × 512, до 1 МБ':'64 × '+height.value+', до 1 МБ')
 const resetLabel=computed(()=>officialChoice.value?'К лицензии':'Сбросить')
 const canReset=computed(()=>{
   const base=officialChoice.value
@@ -285,7 +286,12 @@ async function load(file?:File){
     if(file.size>1024*1024)throw Error('Размер файла превышает 1 МБ.')
     const data=new DataView(await file.slice(0,24).arrayBuffer())
     if(data.byteLength<24||data.getUint32(0)!==0x89504e47||data.getUint32(4)!==0x0d0a1a0a)throw Error('Выберите текстуру PNG.')
-    if(data.getUint32(16)!==64||data.getUint32(20)!==height.value)throw Error('Нужен PNG размером 64 × '+height.value+' пикселей.')
+    const width=data.getUint32(16),texHeight=data.getUint32(20)
+    if(part.value==='cape'){
+      if(!isValidCapeDimensions(width,texHeight))throw Error('Нужен PNG 2:1 от 64 × 32 до 1024 × 512 пикселей.')
+    }else if(width!==64||texHeight!==height.value){
+      throw Error('Нужен PNG размером 64 × '+height.value+' пикселей.')
+    }
     const image=await createImageBitmap(file)
     if(token!==version){image.close();return}
     const choice:Custom={name:file.name.replace(/\.png$/i,''),image,kind:'custom'}
@@ -379,7 +385,7 @@ async function save(){
       <p v-else class="hint">{{part==='cape'?'Плащ виден, когда элитры сняты.':'Текстура применяется к надетым элитрам. Сам предмет нужно получить в игре.'}}</p>
       <div>
         <label class="upload" :class="{over}" @dragover.prevent="over=true" @dragleave="over=false" @drop.prevent="load($event.dataTransfer?.files[0])">
-          <Upload :size="20" aria-hidden="true"/><span>Выберите PNG или перетащите сюда<span class="hint">64 × {{height}} пикселей, до 1 МБ</span></span>
+          <Upload :size="20" aria-hidden="true"/><span>Выберите PNG или перетащите сюда<span class="hint">{{sizeHint}}</span></span>
           <input type="file" accept=".png,image/png" aria-label="Загрузить PNG" @change="select">
         </label>
         <span class="error" role="alert">{{error}}</span>

@@ -16,7 +16,10 @@ import dev.mediachat.client.MediaPicker.CustomPack;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.Style;
 import net.minecraft.util.FormattedCharSequence;
 import dev.mediachat.client.InlineEmoji.Span;
 import net.minecraft.resources.ResourceLocation;
@@ -52,6 +55,7 @@ public final class ChatPreview extends ModularUIScreen {
         }
     }
     private record Target(Box bounds, Runnable action) {}
+    private record SystemLine(Box bounds, FormattedCharSequence text, boolean isPrivate) {}
     private record PendingUpload(String mediaId, String channelId, String name, int width, int height) {}
     private record MessageMedia(String kind, String refId, String packId, String packName,
                                 String ownerName, String name, boolean official, int width, int height) {
@@ -108,8 +112,11 @@ public final class ChatPreview extends ModularUIScreen {
     private static final int WHITE = 0xf3f6fa;
     private static final int LINE = 10;
     private static final int ROW = 30;
-    private static final int DEFAULT_PANEL_WIDTH = 280;
-    private static final int DEFAULT_PANEL_HEIGHT = 232;
+    private static final int DEFAULT_PANEL_WIDTH = 360;
+    private static final int DEFAULT_PANEL_HEIGHT = 212;
+    private static final int PRIVATE_SYSTEM_COLOR = 0x9aa3ae;
+    private static final int SERVICE_BAR_COLOR = 0x88adc2cf;
+    private static final int SERVICE_LABEL_COLOR = 0x9fb4c4;
     private static final int HISTORY_PAGE_SIZE = 60;
     private static final int HISTORY_TOP_BAR = 18;
     private static final int HISTORY_SCROLLBAR_W = 8;
@@ -196,6 +203,7 @@ public final class ChatPreview extends ModularUIScreen {
     private final List<Target> targets = new ArrayList<>();
     private final List<Target> reactionTargets = new ArrayList<>();
     private final List<Target> senderTargets = new ArrayList<>();
+    private final List<SystemLine> systemLines = new ArrayList<>();
     private final ChatPlayerPicker directPicker;
     private List<JsonObject> publicGroups = List.of();
     private int groupsScroll;
@@ -1261,6 +1269,7 @@ public final class ChatPreview extends ModularUIScreen {
         if (text.isEmpty() && image.isEmpty() && pendingUpload == null) return;
         if (current == local && text.startsWith("/") && pendingUpload == null) {
             if (text.length() > 1 && minecraft.player != null) {
+                vanilla.recordCommand(text);
                 minecraft.player.connection.sendCommand(text.substring(1));
             }
             input.setValue("");
@@ -1388,6 +1397,7 @@ public final class ChatPreview extends ModularUIScreen {
         targets.clear();
         reactionTargets.clear();
         senderTargets.clear();
+        systemLines.clear();
         super.render(g, x, y, partialTick);
         boolean sessionReady = syncSession();
         long now = System.currentTimeMillis();
@@ -1420,6 +1430,8 @@ public final class ChatPreview extends ModularUIScreen {
         } else if (popup == Popup.NONE && !listing && box("attach").contains(x, y)) {
             g.renderTooltip(font, Component.literal("Изображение (до "
                     + ChatMediaInput.formatLimit(ChatMediaInput.effectiveMaxImageBytes()) + ") или ссылка"), x, y);
+        } else if (popup == Popup.NONE && !listing && current == local && !vanilla.isSuggestionAt(x, y)) {
+            renderSystemHover(g, x, y);
         }
         if (!listing && current == local && popup == Popup.NONE) {
             g.pose().pushPose();
@@ -2333,17 +2345,38 @@ public final class ChatPreview extends ModularUIScreen {
         for (int i = messages.size() - 1; i >= 0 || systemIndex >= 0;) {
             if (systemIndex >= 0 && (i < 0 || system.get(systemIndex).receivedAtMs() >= messages.get(i).createdAt())) {
                 var entry = system.get(systemIndex--);
-                var content = Component.empty()
-                        .append(Component.literal(entry.label() + " · ").withColor(MUTED))
-                        .append(entry.message());
-                var lines = font.split(content, lineWidth);
-                int rowHeight = lines.size() * LINE + 4;
-                y -= rowHeight;
-                if (y + rowHeight > area.y && y < area.bottom()) {
-                    int top = y + 2;
-                    for (var line : lines) {
-                        g.drawString(font, line, area.x + inset, top, WHITE);
+                int systemLineWidth = Math.max(50, area.w - 10);
+                int left = area.x + 4;
+                if (entry.isPublicService()) {
+                    var content = Component.empty().withColor(WHITE).append(entry.message());
+                    var lines = font.split(content, Math.max(46, systemLineWidth - 4));
+                    int rowHeight = LINE + lines.size() * LINE + 4;
+                    y -= rowHeight;
+                    if (y + rowHeight > area.y && y < area.bottom()) {
+                        g.fill(area.x + 2, y + 2, area.x + 4, y + rowHeight - 2, SERVICE_BAR_COLOR);
+                        int top = y + 2;
+                        g.drawString(font, ChatVanillaBridge.SERVICE_LABEL, left + 2, top, SERVICE_LABEL_COLOR, false);
                         top += LINE;
+                        for (var line : lines) {
+                            g.drawString(font, line, left + 2, top, WHITE);
+                            Box lineBounds = new Box(left + 2, top, Math.min(systemLineWidth - 4, font.width(line)), LINE).clippedTo(area);
+                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, line, false));
+                            top += LINE;
+                        }
+                    }
+                } else {
+                    var content = Component.empty().withColor(PRIVATE_SYSTEM_COLOR).append(entry.message());
+                    var lines = font.split(content, systemLineWidth);
+                    int rowHeight = lines.size() * LINE + 2;
+                    y -= rowHeight;
+                    if (y + rowHeight > area.y && y < area.bottom()) {
+                        int top = y + 1;
+                        for (var line : lines) {
+                            g.drawString(font, line, left, top, PRIVATE_SYSTEM_COLOR);
+                            Box lineBounds = new Box(left, top, Math.min(systemLineWidth, font.width(line)), LINE).clippedTo(area);
+                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, line, true));
+                            top += LINE;
+                        }
                     }
                 }
                 continue;
@@ -2957,6 +2990,16 @@ public final class ChatPreview extends ModularUIScreen {
                 return true;
             }
             if (!listing && box("field").contains(x, y)) return clickDraft(x, y, button);
+            if (!listing && current == local) {
+                Style clickedStyle = systemStyleAt(x, y);
+                if (handleComponentClicked(clickedStyle)) {
+                    if (clickedStyle != null && clickedStyle.getClickEvent() != null
+                            && clickedStyle.getClickEvent().getAction() == ClickEvent.Action.COPY_TO_CLIPBOARD) {
+                        setStatus("Скопировано в буфер", 2000);
+                    }
+                    return true;
+                }
+            }
         }
         for (Target t : targets) {
             if (t.bounds.contains(x, y)) {
@@ -2966,6 +3009,55 @@ public final class ChatPreview extends ModularUIScreen {
         }
         if (popup == Popup.PHOTO || popup == Popup.CHANNELS || popup == Popup.REACTION || popup == Popup.PERSON) popup = Popup.NONE;
         return true;
+    }
+
+    private SystemLine systemLineAt(double x, double y) {
+        for (SystemLine line : systemLines) {
+            if (line.bounds.contains(x, y)) {
+                return line;
+            }
+        }
+        return null;
+    }
+
+    private Style systemStyleAt(double x, double y) {
+        SystemLine line = systemLineAt(x, y);
+        return line == null ? null : font.getSplitter().componentStyleAtWidth(line.text, (int) (x - line.bounds.x));
+    }
+
+    private void renderSystemHover(GuiGraphics g, int x, int y) {
+        SystemLine line = systemLineAt(x, y);
+        if (line == null) return;
+        Style style = font.getSplitter().componentStyleAtWidth(line.text, x - line.bounds.x);
+        HoverEvent hover = style != null ? style.getHoverEvent() : null;
+        if (hover != null) {
+            if (hover.getAction() == HoverEvent.Action.SHOW_TEXT && line.isPrivate) {
+                Component inner = hover.getValue(HoverEvent.Action.SHOW_TEXT);
+                List<Component> tooltip = new ArrayList<>();
+                if (inner != null) tooltip.add(inner);
+                tooltip.add(Component.literal(ChatVanillaBridge.PRIVATE_TOOLTIP).withColor(PRIVATE_SYSTEM_COLOR));
+                g.renderTooltip(font, tooltip, java.util.Optional.empty(), x, y);
+            } else {
+                g.renderComponentHoverEffect(font, style, x, y);
+            }
+            return;
+        }
+        if (line.isPrivate) {
+            g.renderTooltip(font, Component.literal(ChatVanillaBridge.PRIVATE_TOOLTIP), x, y);
+        }
+    }
+
+    @Override
+    protected void insertText(String text, boolean replace) {
+        if (replace) {
+            input.setValue(text);
+            input.moveCursorToEnd(false);
+        } else {
+            input.insertText(text);
+        }
+        input.setFocused(true);
+        if (replace) vanilla.onProgrammaticInputChanged();
+        else vanilla.onInputChanged();
     }
 
     @Override

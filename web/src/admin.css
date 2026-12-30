@@ -2,28 +2,28 @@
    Uses the existing graphite-slate ramp and single mint accent from theme.css. */
 
 .admin {
-  --adm-bg-sunken: #0f1315;
-  --adm-surface: #161b1e;
-  --adm-surface-raised: #1c2226;
-  --adm-surface-hover: #232a2f;
-  --adm-line: rgba(240, 245, 244, 0.08);
-  --adm-line-strong: rgba(240, 245, 244, 0.16);
-  --adm-text: var(--text, #f0f5f4);
-  --adm-text-2: var(--dim, #a5b4b1);
-  --adm-text-3: #839491;
-  --adm-accent: var(--accent, #82dfbf);
-  --adm-accent-soft: rgba(130, 223, 191, 0.1);
-  --adm-accent-line: rgba(130, 223, 191, 0.34);
-  --adm-accent-ink: var(--ink, #0b3027);
-  --adm-ok: #6fd4ad;
-  --adm-warn: #e5bf6e;
-  --adm-danger: #e07b88;
-  --adm-danger-soft: rgba(224, 123, 136, 0.12);
-  --adm-danger-line: rgba(224, 123, 136, 0.34);
+  --adm-bg-sunken: var(--night);
+  --adm-surface: var(--well);
+  --adm-surface-raised: var(--surface);
+  --adm-surface-hover: var(--control-hover);
+  --adm-line: color-mix(in srgb, var(--text) 9%, transparent);
+  --adm-line-strong: var(--line);
+  --adm-text: var(--text);
+  --adm-text-2: var(--dim);
+  --adm-text-3: color-mix(in srgb, var(--dim) 86%, var(--night));
+  --adm-accent: var(--accent);
+  --adm-accent-soft: var(--active);
+  --adm-accent-line: var(--active-line);
+  --adm-accent-ink: var(--ink);
+  --adm-ok: var(--ok);
+  --adm-warn: var(--warn);
+  --adm-danger: var(--error);
+  --adm-danger-soft: var(--error-bg);
+  --adm-danger-line: var(--error-line);
   --adm-radius-xs: 6px;
   --adm-radius-sm: 8px;
   --adm-radius-md: 12px;
-  --adm-radius-lg: 14px;
+  --adm-radius-lg: 12px;
   --adm-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* Compatibility aliases for Metrics.vue / Moderation.vue */
@@ -32,9 +32,12 @@
   --admin-border: var(--adm-line-strong);
   --admin-radius: var(--adm-radius-md);
 
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
   width: 100%;
   min-width: 0;
+  min-height: calc(100dvh - 69px);
   color: var(--adm-text);
   font-size: 14px;
   line-height: 1.45;
@@ -80,13 +83,14 @@
 
 .adm-shell {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: 236px minmax(0, 1fr);
+  flex: 1 1 auto;
   width: 100%;
   min-width: 0;
-  min-height: 600px;
+  min-height: 100%;
   background: var(--adm-surface);
-  border: 1px solid var(--adm-line);
-  border-radius: var(--adm-radius-lg);
+  border: 0;
+  border-radius: 0;
   overflow: visible;
 }
 
@@ -101,16 +105,12 @@
   padding: 16px 12px;
   background: var(--adm-bg-sunken);
   border-right: 1px solid var(--adm-line);
-  border-radius: var(--adm-radius-lg) 0 0 var(--adm-radius-lg);
+  border-radius: 0;
   min-width: 0;
 }
 
 .adm-rail-brand {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 4px;
+  display: none;
 }
 
 .adm-rail-brand > div {
@@ -196,7 +196,7 @@
 
 .adm-nav-item:hover {
   color: var(--adm-text);
-  background: rgba(240, 245, 244, 0.04);
+  background: var(--adm-surface-hover);
 }
 
 .adm-nav-item:hover svg {
@@ -290,13 +290,13 @@
 }
 
 .admin-alert {
-  color: #f6c4cb;
+  color: var(--adm-danger);
   background: var(--adm-danger-soft);
   border: 1px solid var(--adm-danger-line);
 }
 
 .admin-notice {
-  color: #b9f0db;
+  color: var(--adm-accent);
   background: var(--adm-accent-soft);
   border: 1px solid var(--adm-accent-line);
 }
@@ -363,7 +363,7 @@
 }
 
 .admin-button:hover:enabled {
-  background: #9ce8ce;
+  background: var(--accent-hover);
 }
 
 .admin-button:active:enabled,
@@ -393,18 +393,18 @@
 .admin-button-quiet:hover:enabled {
   color: var(--adm-text);
   background: var(--adm-surface-hover);
-  border-color: rgba(240, 245, 244, 0.24);
+  border-color: var(--adm-line-strong);
 }
 
 .admin-button-danger {
-  color: #f6c4cb;
+  color: var(--adm-danger);
   background: var(--adm-danger-soft);
   border-color: var(--adm-danger-line);
   box-shadow: none;
 }
 
 .admin-button-danger:hover:enabled {
-  background: rgba(224, 123, 136, 0.22);
+  background: color-mix(in srgb, var(--adm-danger-soft), var(--adm-danger) 14%);
 }
 
 .admin-icon-button {
@@ -516,6 +516,13 @@
   color: var(--adm-text-2);
   font-size: 12px;
   font-weight: 600;
+}
+
+.adm-face-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .adm-face-canvas {
@@ -1416,6 +1423,14 @@
     display: flex;
   }
 
+  .adm-rail.is-open .adm-rail-brand {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 0 4px;
+  }
+
   .adm-rail .adm-rail-close {
     display: grid;
     place-items: center;
@@ -1425,8 +1440,7 @@
     position: fixed;
     inset: 0;
     z-index: 50;
-    background: rgba(0, 0, 0, 0.56);
-    backdrop-filter: blur(6px);
+    background: var(--backdrop);
   }
 
   .adm-workspace {

@@ -247,13 +247,12 @@ internal static class PackArchive
         var totalBytes = entries.Sum(entry => entry.Mod.size);
         var totalFiles = entries.Count;
         var tempArchive = Path.Combine(parent, ".mediachat-archive-" + Guid.NewGuid().ToString("N") + ".tmp");
-        var stagingFile = Path.Combine(parent, ".mediachat-entry-" + Guid.NewGuid().ToString("N") + ".tmp");
         var completed = false;
         try
         {
-            onProgress?.Invoke(OperationProgress.Bytes(0, totalBytes, 0, totalFiles));
             using (var archiveStream = new FileStream(tempArchive, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
             using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create))
+            using (var zipGate = new SemaphoreSlim(1, 1))
             {
                 var neoForgeVersion = ResolveNeoForgeVersion(pack);
                 if (format == LauncherArchiveFormat.MultiMcZip)
@@ -263,35 +262,66 @@ internal static class PackArchive
 
                 var prefix = format == LauncherArchiveFormat.MultiMcZip ? ".minecraft/" : "overrides/";
                 archive.CreateEntry(prefix + markerFileName);
-                long completedBytes = 0;
-                int completedFiles = 0;
 
-                using (var staging = new FileStream(stagingFile, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, true))
+                var tracker = new DownloadProgressTracker(onProgress, totalBytes, totalFiles);
+                var modEntries = entries.Where(entry => entry.IsMod).ToList();
+                var fileEntries = entries.Where(entry => !entry.IsMod).ToList();
+
+                async Task WriteEntryAsync((Mod Mod, bool IsMod, string Relative) entry, CancellationToken workerCt)
                 {
-                    foreach (var entry in entries)
+                    var tempEntry = Path.Combine(parent, ".mediachat-entry-" + Guid.NewGuid().ToString("N") + ".tmp");
+                    var handle = tracker.Start(entry.Mod);
+                    var entryDone = false;
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        staging.SetLength(0);
-                        staging.Position = 0;
-                        var baseBytes = completedBytes;
-                        var currentFiles = completedFiles;
-                        await api.Download(entry.Mod, token, staging, ct,
-                            fileBytes => onProgress?.Invoke(OperationProgress.Bytes(baseBytes + fileBytes, totalBytes, currentFiles, totalFiles)))
-                            .ConfigureAwait(false);
-                        staging.Flush(true);
-                        VerifyStream(staging, entry.Mod);
-                        staging.Position = 0;
-
-                        var zipEntry = archive.CreateEntry(prefix + entry.Relative, CompressionLevel.Optimal);
-                        using (var entryStream = zipEntry.Open())
+                        using (var staging = new FileStream(tempEntry, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, true))
                         {
-                            await staging.CopyToAsync(entryStream, 65536, ct).ConfigureAwait(false);
+                            await api.Download(entry.Mod, token, staging, workerCt,
+                                fileBytes => tracker.SetBytes(handle, fileBytes, entry.Mod.size),
+                                source => tracker.SetSource(handle, source)).ConfigureAwait(false);
+                            staging.Flush(true);
+                            VerifyStream(staging, entry.Mod);
+                            staging.Position = 0;
+
+                            await zipGate.WaitAsync(workerCt).ConfigureAwait(false);
+                            try
+                            {
+                                workerCt.ThrowIfCancellationRequested();
+                                var alreadyCompressed = entry.IsMod || entry.Relative.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                                var zipEntry = archive.CreateEntry(prefix + entry.Relative,
+                                    alreadyCompressed ? CompressionLevel.NoCompression : CompressionLevel.Fastest);
+                                using (var entryStream = zipEntry.Open())
+                                {
+                                    await staging.CopyToAsync(entryStream, 65536, workerCt).ConfigureAwait(false);
+                                }
+                                filesMap[entry.Relative] = entry.Mod.sha256.ToLowerInvariant();
+                            }
+                            finally
+                            {
+                                zipGate.Release();
+                            }
                         }
-                        filesMap[entry.Relative] = entry.Mod.sha256.ToLowerInvariant();
-                        completedBytes += entry.Mod.size;
-                        completedFiles++;
-                        onProgress?.Invoke(OperationProgress.Bytes(completedBytes, totalBytes, completedFiles, totalFiles));
+                        tracker.Complete(handle, entry.Mod.size);
+                        entryDone = true;
                     }
+                    finally
+                    {
+                        if (!entryDone) tracker.Cancel(handle);
+                        TryDelete(tempEntry);
+                    }
+                }
+
+                if (modEntries.Count > 0)
+                {
+                    tracker.BeginStage(DownloadProgressTracker.ModsStage, modEntries.Count);
+                    await ParallelDownload.RunAsync(modEntries, Installer.MaxParallelDownloads, ct, WriteEntryAsync)
+                        .ConfigureAwait(false);
+                }
+                if (fileEntries.Count > 0)
+                {
+                    tracker.BeginStage(DownloadProgressTracker.OtherFilesStage, fileEntries.Count);
+                    await ParallelDownload.RunAsync(fileEntries, Installer.MaxParallelDownloads, ct, WriteEntryAsync)
+                        .ConfigureAwait(false);
                 }
             }
             ct.ThrowIfCancellationRequested();
@@ -302,7 +332,6 @@ internal static class PackArchive
         }
         finally
         {
-            TryDelete(stagingFile);
             if (!completed) TryDelete(tempArchive);
         }
     }

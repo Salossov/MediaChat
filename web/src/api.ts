@@ -86,11 +86,12 @@ export function errorText(error: unknown) {
   return error instanceof Error ? error.message : 'Не удалось выполнить запрос.'
 }
 
-async function request(path: string, init?: RequestInit) {
+export async function request(path: string, init?: RequestInit) {
   let response: Response
   try {
     response = await fetch(path, { ...init, credentials: 'same-origin', cache: 'no-store', mode: 'same-origin' })
-  } catch {
+  } catch (error) {
+    if (init?.signal?.aborted) throw error
     throw new Error('Сервер MediaChat недоступен. Повторите попытку.')
   }
   if (!response.ok) {

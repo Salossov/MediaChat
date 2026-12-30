@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Award, Clock, Compass, Hammer, MessageSquare, Pickaxe, RefreshCw, Server, Skull, Swords, Wrench } from 'lucide-vue-next'
-import { errorText, get } from './api'
+import { Award, ChevronDown, Clock, Compass, Hammer, MessageSquare, Pickaxe, RefreshCw, Server, Skull, Swords, Wrench } from 'lucide-vue-next'
+import { errorText, get, siteUrl } from './api'
+import { useSite } from './store'
+
+const site=useSite()
+const t=site.t
 
 type Totals = {
   playtimeSec: number
@@ -44,6 +48,8 @@ type AchievementItem = {
   title: string
   category: string
   earnedAt: number
+  iconItem?: string | null
+  iconUrl?: string | null
 }
 
 type StatsPayload = {
@@ -61,6 +67,7 @@ const data = ref<StatsPayload | null>(null)
 const loading = ref(true)
 const error = ref('')
 const categoryFilter = ref('all')
+const brokenIcons = ref<Record<string, boolean>>({})
 
 const categoryLabels: Record<string, string> = {
   story: 'Сюжет',
@@ -81,6 +88,96 @@ const filteredAchievements = computed(() => {
   if (categoryFilter.value === 'all') return items
   return items.filter(item => item.category === categoryFilter.value)
 })
+
+const serverSessionGroups = computed(() => {
+  const payload = data.value
+  if (!payload) return []
+  const byServer = new Map<string, {
+    serverId: string
+    serverName: string
+    serverAddress: string
+    serverOnline: boolean
+    playerOnline: boolean
+    playtimeSec: number
+    sessionsCount: number
+    achievementsCount: number
+    lastSeenAt: number
+    sessions: SessionItem[]
+  }>()
+  for (const srv of payload.servers) {
+    byServer.set(srv.serverId, {
+      serverId: srv.serverId,
+      serverName: srv.serverName,
+      serverAddress: srv.serverAddress,
+      serverOnline: srv.serverOnline,
+      playerOnline: srv.playerOnline,
+      playtimeSec: srv.playtimeSec,
+      sessionsCount: srv.sessionsCount,
+      achievementsCount: srv.achievementsCount,
+      lastSeenAt: srv.lastSeenAt,
+      sessions: [],
+    })
+  }
+  for (const sess of payload.recentSessions) {
+    let group = byServer.get(sess.serverId)
+    if (!group) {
+      group = {
+        serverId: sess.serverId,
+        serverName: sess.serverName,
+        serverAddress: '',
+        serverOnline: sess.active,
+        playerOnline: sess.active,
+        playtimeSec: sess.durationSec,
+        sessionsCount: 1,
+        achievementsCount: 0,
+        lastSeenAt: sess.lastSeenAt,
+        sessions: [],
+      }
+      byServer.set(sess.serverId, group)
+    }
+    group.sessions.push(sess)
+  }
+  return [...byServer.values()].sort((a, b) =>
+    Number(b.playerOnline) - Number(a.playerOnline)
+    || b.lastSeenAt - a.lastSeenAt
+    || b.playtimeSec - a.playtimeSec
+  )
+})
+
+const achievementGroups = computed(() => {
+  const byServer = new Map<string, {
+    serverId: string
+    serverName: string
+    items: AchievementItem[]
+  }>()
+  for (const ach of filteredAchievements.value) {
+    let group = byServer.get(ach.serverId)
+    if (!group) {
+      group = {
+        serverId: ach.serverId,
+        serverName: ach.serverName,
+        items: [],
+      }
+      byServer.set(ach.serverId, group)
+    }
+    group.items.push(ach)
+  }
+  return [...byServer.values()]
+})
+
+function safeIconUrl(ach: AchievementItem) {
+  if (!ach.iconUrl) return null
+  const key = ach.serverId + ':' + ach.key
+  if (brokenIcons.value[key]) return null
+  return siteUrl(ach.iconUrl) ?? null
+}
+
+function markIconBroken(ach: AchievementItem) {
+  const key = ach.serverId + ':' + ach.key
+  if (!brokenIcons.value[key]) {
+    brokenIcons.value = { ...brokenIcons.value, [key]: true }
+  }
+}
 
 const metrics = computed(() => {
   const t = data.value?.totals
@@ -122,6 +219,7 @@ function formatDate(ts: number) {
 async function load() {
   loading.value = true
   error.value = ''
+  brokenIcons.value = {}
   try {
     data.value = await get<StatsPayload>('/api/stats/me')
   } catch (cause) {
@@ -135,31 +233,23 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="pstats" aria-label="Статистика игрока">
+  <section class="pstats" :aria-label="t('Статистика игрока','Player stats')">
     <div class="pstats-head">
       <div>
-        <h2>Игровая статистика</h2>
-        <p class="pstats-status">
-          <span class="pstats-dot" :class="{ online: data?.online }" aria-hidden="true"></span>
-          <template v-if="data?.online">
-            В сети на сервере <strong>{{ data.onlineServerName }}</strong>
-          </template>
-          <template v-else-if="data">
-            Сейчас не в сети
-          </template>
-          <template v-else>
-            Загружаем статус...
-          </template>
+        <h2>{{t('Статистика','Stats')}}</h2>
+        <p v-if="data?.online" class="pstats-status">
+          <span class="pstats-dot online" aria-hidden="true"></span>
+          {{t('На сервере','Playing on')}} {{ data.onlineServerName }}
         </p>
       </div>
       <button class="pstats-refresh" type="button" :disabled="loading" @click="load">
-        <RefreshCw :size="15" />
-        Обновить
+        <RefreshCw :size="15" aria-hidden="true" />
+        {{t('Обновить','Refresh')}}
       </button>
     </div>
 
     <div v-if="error" class="pstats-alert" role="alert">{{ error }}</div>
-    <div v-else-if="loading && !data" class="pstats-empty" role="status">Загружаем статистику...</div>
+    <div v-else-if="loading && !data" class="pstats-empty" role="status">{{t('Загрузка…','Loading…')}}</div>
 
     <template v-else-if="data">
       <div class="pstats-grid">
@@ -172,61 +262,65 @@ onMounted(load)
         </article>
       </div>
 
-      <section class="pstats-block" aria-labelledby="pstats-servers-title">
-        <div class="pstats-block-head">
-          <h3 id="pstats-servers-title">По серверам</h3>
-          <span>{{ data.servers.length }}</span>
-        </div>
-        <div v-if="!data.servers.length" class="pstats-empty compact">
-          Вы еще не заходили на игровые серверы MediaChat.
-        </div>
-        <div v-else class="pstats-list">
-          <article v-for="srv in data.servers" :key="srv.serverId" class="pstats-row">
-            <div class="pstats-row-main">
-              <div class="pstats-row-title">
-                <span class="pstats-dot" :class="{ online: srv.playerOnline }" aria-hidden="true"></span>
-                <strong>{{ srv.serverName }}</strong>
-                <span v-if="srv.playerOnline" class="pstats-pill">Сейчас здесь</span>
-                <span v-else-if="!srv.serverOnline" class="pstats-pill muted">Сервер офлайн</span>
-              </div>
-              <small>{{ srv.serverAddress || srv.serverId }} · {{ srv.sessionsCount }} сеансов · {{ srv.achievementsCount }} достижений</small>
-            </div>
-            <div class="pstats-row-side">
-              <strong>{{ formatDuration(srv.playtimeSec) }}</strong>
-              <small>{{ srv.lastSeenAt ? formatDate(srv.lastSeenAt) : 'Нет активности' }}</small>
-            </div>
-          </article>
-        </div>
-      </section>
-
       <section class="pstats-block" aria-labelledby="pstats-sessions-title">
         <div class="pstats-block-head">
-          <h3 id="pstats-sessions-title">Последние сеансы</h3>
-          <span>{{ data.recentSessions.length }}</span>
+          <h3 id="pstats-sessions-title">{{t('Сеансы по серверам','Sessions by server')}}</h3>
+          <span>{{ serverSessionGroups.length }}</span>
         </div>
-        <div v-if="!data.recentSessions.length" class="pstats-empty compact">
-          Записанных сеансов пока нет.
+        <div v-if="!serverSessionGroups.length" class="pstats-empty compact">
+          {{t('Сеансов пока нет','No sessions yet')}}
         </div>
-        <div v-else class="pstats-list">
-          <article v-for="sess in data.recentSessions" :key="sess.id" class="pstats-row">
-            <div class="pstats-row-main">
-              <div class="pstats-row-title">
-                <strong>{{ sess.serverName }}</strong>
-                <span v-if="sess.active" class="pstats-pill">Идет сейчас</span>
+        <div v-else class="pstats-server-groups">
+          <details
+            v-for="(group, index) in serverSessionGroups"
+            :key="group.serverId"
+            class="pstats-server-card"
+            :open="group.playerOnline || index === 0"
+          >
+            <summary class="pstats-server-summary">
+              <div class="pstats-row-main">
+                <div class="pstats-row-title">
+                  <span v-if="group.playerOnline" class="pstats-dot online" aria-hidden="true"></span>
+                  <strong>{{ group.serverName }}</strong>
+                  <span v-if="group.playerOnline" class="pstats-pill">{{t('В сети','Online')}}</span>
+                  <span v-else-if="!group.serverOnline" class="pstats-pill muted">{{t('Офлайн','Offline')}}</span>
+                </div>
+                <small>{{ group.serverAddress || group.serverId }}</small>
               </div>
-              <small>Начало: {{ formatDate(sess.startedAt) }}</small>
+              <div class="pstats-summary-side">
+                <div class="pstats-row-side">
+                  <strong>{{ formatDuration(group.playtimeSec) }}</strong>
+                  <small>{{ group.sessionsCount }} {{t('сеанс.','sessions')}}</small>
+                </div>
+                <ChevronDown class="pstats-chevron" :size="16" aria-hidden="true" />
+              </div>
+            </summary>
+            <div class="pstats-server-body">
+              <div v-if="!group.sessions.length" class="pstats-empty compact">
+                {{t('Сеансов пока нет','No sessions yet')}}
+              </div>
+              <div v-else class="pstats-list">
+                <article v-for="sess in group.sessions" :key="sess.id" class="pstats-row">
+                  <div class="pstats-row-main">
+                    <div class="pstats-row-title">
+                      <strong>{{ formatDate(sess.startedAt) }}</strong>
+                      <span v-if="sess.active" class="pstats-pill">{{t('Идет','Active')}}</span>
+                    </div>
+                    <small v-if="!sess.active && sess.endedAt">{{t('Завершен','Ended')}} {{ formatDate(sess.endedAt) }}</small>
+                  </div>
+                  <div class="pstats-row-side">
+                    <strong>{{ formatDuration(sess.durationSec) }}</strong>
+                  </div>
+                </article>
+              </div>
             </div>
-            <div class="pstats-row-side">
-              <strong>{{ formatDuration(sess.durationSec) }}</strong>
-              <small>{{ sess.active ? 'Активный сеанс' : 'Завершен' }}</small>
-            </div>
-          </article>
+          </details>
         </div>
       </section>
 
       <section class="pstats-block" aria-labelledby="pstats-ach-title">
         <div class="pstats-block-head">
-          <h3 id="pstats-ach-title">Достижения</h3>
+          <h3 id="pstats-ach-title">{{t('Достижения','Advancements')}}</h3>
           <div v-if="categories.length > 2" class="pstats-filters" role="group" aria-label="Категория достижений">
             <button
               v-for="cat in categories"
@@ -235,21 +329,45 @@ onMounted(load)
               :class="{ active: categoryFilter === cat }"
               @click="categoryFilter = cat"
             >
-              {{ cat === 'all' ? 'Все' : (categoryLabels[cat] ?? cat) }}
+              {{ cat === 'all' ? t('Все','All') : (categoryLabels[cat] ?? cat) }}
             </button>
           </div>
         </div>
-        <div v-if="!filteredAchievements.length" class="pstats-empty compact">
-          Достижения еще не получены.
+        <div v-if="!achievementGroups.length" class="pstats-empty compact">
+          {{t('Достижений пока нет','No advancements yet')}}
         </div>
-        <div v-else class="pstats-ach-grid">
-          <article v-for="ach in filteredAchievements" :key="ach.serverId + ':' + ach.key" class="pstats-ach" :title="ach.key">
-            <Award :size="18" aria-hidden="true" />
-            <div>
-              <strong>{{ ach.title }}</strong>
-              <small>{{ categoryLabels[ach.category] ?? ach.category }} · {{ ach.serverName }} · {{ formatDate(ach.earnedAt) }}</small>
+        <div v-else class="pstats-ach-groups">
+          <div v-for="group in achievementGroups" :key="group.serverId" class="pstats-ach-group">
+            <div class="pstats-ach-group-head">
+              <h4>{{ group.serverName }}</h4>
+              <span>{{ group.items.length }}</span>
             </div>
-          </article>
+            <div class="pstats-ach-grid">
+              <article
+                v-for="ach in group.items"
+                :key="ach.serverId + ':' + ach.key"
+                class="pstats-ach"
+                :title="ach.iconItem || ach.key"
+              >
+                <span class="pstats-ach-icon">
+                  <img
+                    v-if="safeIconUrl(ach)"
+                    :src="safeIconUrl(ach)!"
+                    :alt="ach.title"
+                    loading="lazy"
+                    decoding="async"
+                    @error="markIconBroken(ach)"
+                  >
+                  <Award v-else :size="18" aria-hidden="true" />
+                </span>
+                <div>
+                  <strong>{{ ach.title }}</strong>
+                  <small>{{ categoryLabels[ach.category] ?? ach.category }}</small>
+                  <small>{{ formatDate(ach.earnedAt) }}</small>
+                </div>
+              </article>
+            </div>
+          </div>
         </div>
       </section>
     </template>
@@ -259,15 +377,17 @@ onMounted(load)
 <style scoped>
 .pstats {
   display: grid;
-  gap: 18px;
+  gap: 20px;
   min-width: 0;
   color: var(--text);
 }
 
 .pstats-head,
 .pstats-block-head,
+.pstats-ach-group-head,
 .pstats-row,
-.pstats-row-title {
+.pstats-row-title,
+.pstats-summary-side {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -275,6 +395,7 @@ onMounted(load)
 
 .pstats-head,
 .pstats-block-head,
+.pstats-ach-group-head,
 .pstats-row {
   justify-content: space-between;
 }
@@ -284,68 +405,61 @@ onMounted(load)
 }
 
 .pstats-head h2 {
-  margin: 0 0 5px;
+  margin: 0;
   font-size: 20px;
+  font-weight: 600;
 }
 
 .pstats-status {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin: 0;
+  margin: 6px 0 0;
   color: var(--dim);
   font-size: 13px;
 }
 
-.pstats-status strong {
-  color: var(--text);
-}
-
 .pstats-dot {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   flex: none;
   border-radius: 50%;
-  background: #6b767a;
-}
-
-.pstats-dot.online {
   background: var(--accent);
 }
 
 .pstats-refresh {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-height: 36px;
   padding: 0 12px;
   color: var(--text);
   background: var(--night);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
   font: inherit;
   font-size: 13px;
   cursor: pointer;
 }
 
 .pstats-refresh:hover:enabled {
-  background: #273035;
+  background: var(--surface);
 }
 
 .pstats-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .pstats-kpi {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 13px 14px;
+  gap: 12px;
+  padding: 12px 14px;
   background: var(--well);
   border: 1px solid var(--line);
-  border-radius: 13px;
+  border-radius: 12px;
   color: var(--accent);
 }
 
@@ -358,6 +472,7 @@ onMounted(load)
 .pstats-kpi strong {
   color: var(--text);
   font-size: 18px;
+  font-weight: 600;
   line-height: 1.15;
 }
 
@@ -368,11 +483,11 @@ onMounted(load)
 
 .pstats-block {
   display: grid;
-  gap: 10px;
+  gap: 12px;
   padding: 16px;
   background: var(--well);
   border: 1px solid var(--line);
-  border-radius: 15px;
+  border-radius: 16px;
 }
 
 .pstats-block-head {
@@ -382,11 +497,63 @@ onMounted(load)
 .pstats-block-head h3 {
   margin: 0;
   font-size: 16px;
+  font-weight: 600;
 }
 
-.pstats-block-head > span {
+.pstats-block-head > span,
+.pstats-ach-group-head > span {
   color: var(--dim);
   font-size: 13px;
+}
+
+.pstats-server-groups {
+  display: grid;
+  gap: 10px;
+}
+
+.pstats-server-card {
+  background: var(--night);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.pstats-server-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.pstats-server-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pstats-server-summary:hover {
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+
+.pstats-server-summary small {
+  color: var(--dim);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pstats-chevron {
+  color: var(--dim);
+  transition: transform 150ms ease-out;
+}
+
+.pstats-server-card[open] .pstats-chevron {
+  transform: rotate(180deg);
+}
+
+.pstats-server-body {
+  padding: 0 14px 12px;
+  border-top: 1px solid var(--line);
 }
 
 .pstats-list {
@@ -394,15 +561,18 @@ onMounted(load)
 }
 
 .pstats-row {
-  padding: 11px 0;
+  padding: 10px 0;
+  gap: 12px;
+}
+
+.pstats-row + .pstats-row {
   border-top: 1px solid var(--line);
-  gap: 14px;
 }
 
 .pstats-row-main,
 .pstats-row-side {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -428,7 +598,7 @@ onMounted(load)
 
 .pstats-pill.muted {
   color: var(--dim);
-  background: #2b3539;
+  background: var(--well);
 }
 
 .pstats-filters {
@@ -452,35 +622,78 @@ onMounted(load)
 .pstats-filters button.active {
   color: var(--accent);
   background: var(--active);
-  border-color: #2f5b4d;
+  border-color: var(--accent);
+}
+
+.pstats-ach-groups {
+  display: grid;
+  gap: 16px;
+}
+
+.pstats-ach-group {
+  display: grid;
+  gap: 10px;
+}
+
+.pstats-ach-group + .pstats-ach-group {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.pstats-ach-group-head h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .pstats-ach-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 9px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
 }
 
 .pstats-ach {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 11px 12px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
   background: var(--night);
   border: 1px solid var(--line);
-  border-radius: 11px;
+  border-radius: 12px;
+}
+
+.pstats-ach-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--line);
   color: var(--accent);
+  overflow: hidden;
+}
+
+.pstats-ach-icon img {
+  display: block;
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  image-rendering: pixelated;
 }
 
 .pstats-ach div {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 
 .pstats-ach strong {
   color: var(--text);
   font-size: 13px;
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 
@@ -496,17 +709,18 @@ onMounted(load)
   color: var(--dim);
   background: var(--well);
   border: 1px dashed var(--line);
-  border-radius: 13px;
+  border-radius: 12px;
   font-size: 13px;
 }
 
 .pstats-empty.compact {
-  padding: 16px;
+  padding: 14px;
+  margin-top: 10px;
   background: var(--night);
 }
 
 .pstats-alert {
-  padding: 11px 14px;
+  padding: 12px 14px;
   border-radius: 10px;
   color: #ffd7dd;
   background: #552532;
@@ -515,9 +729,14 @@ onMounted(load)
 }
 
 @media (max-width: 560px) {
+  .pstats-server-summary,
   .pstats-row {
     flex-direction: column;
     align-items: flex-start;
+  }
+  .pstats-summary-side {
+    width: 100%;
+    justify-content: space-between;
   }
   .pstats-row-side {
     text-align: left;

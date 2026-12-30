@@ -8,6 +8,8 @@ const minecraftBase = "https://api.minecraftservices.com";
 const scope = "XboxLive.signin";
 const uuid = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 const javaEntitlements = new Set(["game_minecraft", "product_minecraft"]);
+export type MinecraftProfile = { id: string; name: string };
+export type MicrosoftDevice = { deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number };
 
 function config() {
   const clientId = process.env.MICROSOFT_CLIENT_ID?.trim();
@@ -95,7 +97,7 @@ export function microsoftEnabled(): boolean {
   return config() !== undefined;
 }
 
-export function microsoftUrl(redirectUri: string, state: string, verifier: string): string {
+export function microsoftUrl(redirectUri: string, state: string, verifier: string, selectAccount = false): string {
   const { clientId } = requireConfig();
   validateCallback(redirectUri, verifier);
   if (!state.trim()) throw new Error("Отсутствует OAuth state Microsoft.");
@@ -111,10 +113,11 @@ export function microsoftUrl(redirectUri: string, state: string, verifier: strin
     code_challenge_method: "S256",
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
   }).toString();
+  if (selectAccount) url.searchParams.set("prompt", "select_account");
   return url.href;
 }
 
-export async function microsoftProfile(redirectUri: string, code: string, verifier: string): Promise<{ id: string; name: string }> {
+export async function microsoftProfile(redirectUri: string, code: string, verifier: string): Promise<MinecraftProfile> {
   const { clientId, clientSecret } = requireConfig();
   validateCallback(redirectUri, verifier);
   if (!code.trim()) throw new Error("Отсутствует код авторизации Microsoft.");
@@ -132,13 +135,51 @@ export async function microsoftProfile(redirectUri: string, code: string, verifi
       scope,
     }),
   }, { 400: "Начните вход заново. Если ошибка повторится, проверьте настройки приложения и redirect URI." });
+  return minecraftProfile(token(microsoft.access_token, "Microsoft OAuth"));
+}
 
+export async function microsoftDeviceStart(): Promise<MicrosoftDevice> {
+  const {clientId}=requireConfig();
+  const {device_code,user_code,verification_uri,expires_in,interval}=await requestObject(`${oauthBase}/devicecode`,"Microsoft",{
+    method:"POST",
+    body:new URLSearchParams({client_id:clientId,scope}),
+  });
+  const url=typeof verification_uri==="string"?URL.parse(verification_uri):null;
+  if(typeof device_code!=="string"||device_code.length>4096||!device_code||typeof user_code!=="string"||!/^[A-Z\d-]{4,24}$/.test(user_code)||
+    !url||url.protocol!=="https:"||url.username||url.password||url.port||url.search||url.hash||
+    !["www.microsoft.com","microsoft.com"].includes(url.hostname)||!["/link","/devicelogin"].includes(url.pathname)||
+    typeof expires_in!=="number"||!Number.isInteger(expires_in)||expires_in<5||expires_in>1800||
+    typeof interval!=="number"||!Number.isInteger(interval)||interval<1||interval>60){
+    throw new Error("Microsoft вернул некорректный запрос для входа по коду.");
+  }
+  return {deviceCode:device_code,userCode:user_code,verificationUrl:url.href,expiresIn:expires_in,interval};
+}
+
+export async function microsoftDevicePoll(deviceCode: string): Promise<MinecraftProfile | "pending" | "slow_down"> {
+  const {clientId}=requireConfig();
+  let response:Response;
+  try{
+    response=await outboundFetch("microsoft",`${oauthBase}/token`,{
+      method:"POST",signal:AbortSignal.timeout(10_000),
+      body:new URLSearchParams({client_id:clientId,grant_type:"urn:ietf:params:oauth:grant-type:device_code",device_code:deviceCode}),
+    });
+  }catch{throw new Error("Microsoft недоступен. Повторите вход по коду.");}
+  const result=object(await response.json().catch(()=>null));
+  if(response.ok)return minecraftProfile(token(result?.access_token,"Microsoft OAuth"));
+  if(result?.error==="authorization_pending")return "pending";
+  if(result?.error==="slow_down"||response.status===429)return "slow_down";
+  if(result?.error==="authorization_declined"||result?.error==="access_denied")throw new Error("Доступ Microsoft не разрешен.");
+  if(result?.error==="expired_token"||result?.error==="bad_verification_code")throw new Error("Код Microsoft истек. Запросите новый.");
+  throw new Error(`Microsoft отклонил вход по коду (HTTP ${response.status}).`);
+}
+
+async function minecraftProfile(accessToken: string): Promise<MinecraftProfile> {
   const xboxHeaders = { "x-xbl-contract-version": "1" };
   const xboxUser = await requestObject(xboxUserUrl, "Xbox Live", jsonPost({
     Properties: {
       AuthMethod: "RPS",
       SiteName: "user.auth.xboxlive.com",
-      RpsTicket: `d=${token(microsoft.access_token, "Microsoft OAuth")}`,
+      RpsTicket: `d=${accessToken}`,
     },
     RelyingParty: "http://auth.xboxlive.com",
     TokenType: "JWT",

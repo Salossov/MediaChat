@@ -50,7 +50,7 @@ function packEvents(s:Store,route:Routes){
   }
   function sendRelease(sub:PackSubscriber,release:ReturnType<typeof effectivePackRelease>){
     sub.releaseId=release?.id??null
-    send(sub,'event: pack\ndata: '+JSON.stringify({version:release?.version??null})+'\n\n')
+    send(sub,'event: pack\ndata: '+JSON.stringify({version:release?.version??null,name:release?.packName??null})+'\n\n')
   }
   route('GET','/api/pack/events',req=>{
     check(req.headers.has('authorization'),'Войдите в аккаунт.',401)
@@ -180,7 +180,7 @@ export function pack(s:Store,route:Routes){
       const files=snapshot.items.filter(item=>item.kind!=='mod')
       const entries=snapshot.items.filter(item=>item.kind==='mod')
       if(!withOptional){
-        const mods=entries.map(({path,optionalGroup,requires,...entry})=>entry)
+        const mods=entries.map(({path,optionalGroup,requires,title,version,iconUrl,platform,platformMatch,curseforge,...entry})=>entry)
         return {version:snapshot.version,mods,files}
       }
       type Mod=Omit<(typeof entries)[number],'path'|'optionalGroup'>&{
@@ -189,8 +189,16 @@ export function pack(s:Store,route:Routes){
       const mods:Mod[]=[]
       const groups=new Map<string,{id:string,name:string,mods:Mod[]}>()
       for(const {path,optionalGroup,...entry} of entries){
+        const mrId=modrinthProjectId(entry)
         if(!optionalGroup){
-          mods.push(entry)
+          const version=entry.version??entry.platformMatch?.version
+          mods.push({
+            ...entry,
+            ...(entry.title?{title:entry.title}:{}),
+            ...(version?{version}:{}),
+            ...(entry.iconUrl?{iconUrl:entry.iconUrl}:{}),
+            ...(mrId?{modrinthProjectId:mrId}:{}),
+          })
           continue
         }
         let group=groups.get(optionalGroup.id)
@@ -199,14 +207,19 @@ export function pack(s:Store,route:Routes){
           groups.set(group.id,group)
         }
         const {title,version,icon}=await presentation(entry)
-        group.mods.push({...entry,title,version,iconUrl:icon?'/api/pack/icons/'+entry.sha256:undefined,
-          modrinthProjectId:modrinthProjectId(entry)})
+        group.mods.push({
+          ...entry,
+          title:title??entry.title,
+          version:version??entry.version??entry.platformMatch?.version,
+          iconUrl:icon?'/api/pack/icons/'+entry.sha256:entry.iconUrl,
+          modrinthProjectId:mrId,
+        })
       }
-      return {version:snapshot.version,neoForgeVersion:snapshot.neoForgeVersion,mods,files,optionalGroups:[...groups.values()]}
+      return {name:snapshot.name,version:snapshot.version,neoForgeVersion:snapshot.neoForgeVersion,mods,files,optionalGroups:[...groups.values()]}
     }
     const mods=(await manifest()).map(({path,...entry})=>entry)
     const version=hash(JSON.stringify(mods)).slice(0,16)
-    if(withOptional)return {version,neoForgeVersion:DEFAULT_NEOFORGE_VERSION,mods,files:[],optionalGroups:[]}
+    if(withOptional)return {name:null,version,neoForgeVersion:DEFAULT_NEOFORGE_VERSION,mods,files:[],optionalGroups:[]}
     return {version,mods}
   })
   route('GET','/api/pack/icons/:digest',async(req,{digest})=>{
@@ -230,5 +243,5 @@ export function pack(s:Store,route:Routes){
     check(entry,'Версия сборки изменилась. Обновите список.',404)
     return stream(req,entry.path,entry.name,'application/java-archive')
   })
-  registerPackAdmin(s,route,packEvents(s,route))
+  registerPackAdmin(s,route,packEvents(s,route),presentation)
 }

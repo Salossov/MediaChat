@@ -76,7 +76,7 @@ defineExpose({focus:()=>input.value?.focus()})
   <div class="entity-picker">
     <span v-if="hasSelectedAvatar" class="entity-selected-avatar">
       <slot v-if="$slots.selected" name="selected" :option="selected!" />
-      <PlayerAvatar v-else :name="selected!.avatar?.name??selected!.label" :skin-url="selected!.avatar?.skinUrl??selected!.avatarUrl" :size="24" />
+      <PlayerAvatar v-else :name="selected!.avatar?.name??selected!.label" :avatar-url="selected!.avatarUrl" :skin-url="selected!.avatar?.skinUrl??selected!.avatarUrl" :size="24" />
     </span>
     <input :id="id" ref="input" type="text" role="combobox" autocomplete="off" spellcheck="false"
       :required="required" :disabled="disabled" :placeholder="placeholder" :value="selected?.label??(freeText?model:query)"
@@ -90,7 +90,7 @@ defineExpose({focus:()=>input.value?.focus()})
         <div v-for="(item,index) in matches" :id="id+'-option-'+index" :key="item.value"
           role="option" :aria-selected="model===item.value" :class="{highlighted:active===index}" @click="choose(item)">
           <slot name="option" :option="item">
-            <PlayerAvatar v-if="item.avatar||item.avatarUrl!==undefined" :name="item.avatar?.name??item.label" :skin-url="item.avatar?.skinUrl??item.avatarUrl" :size="24" />
+            <PlayerAvatar v-if="item.avatar||item.avatarUrl!==undefined" :name="item.avatar?.name??item.label" :avatar-url="item.avatarUrl" :skin-url="item.avatar?.skinUrl??item.avatarUrl" :size="24" />
             <span class="entity-copy">
               <span>{{item.label}}</span>
               <span v-if="item.detail" class="entity-detail">{{item.detail}}</span>

@@ -239,27 +239,40 @@ function upgradeLegacySkinRaw(raw32:Uint8Array):Uint8Array{
   return out
 }
 
+export const MAX_CAPE_WIDTH=1024
+export const MAX_CAPE_HEIGHT=512
+export const MAX_CAPE_PIXELS=MAX_CAPE_WIDTH*MAX_CAPE_HEIGHT
+export function isValidCapeDimensions(width:unknown,height:unknown):boolean{
+  return typeof width==='number'&&typeof height==='number'
+    &&Number.isSafeInteger(width)&&Number.isSafeInteger(height)
+    &&width>=64&&height>=32&&width<=MAX_CAPE_WIDTH&&height<=MAX_CAPE_HEIGHT
+    &&width===height*2
+}
+
 async function normalizeOfficialPng(data:Uint8Array,part:'skin'|'cape'|'wings'):Promise<Uint8Array<ArrayBuffer>>{
   if(data.byteLength<8||Buffer.from(data.subarray(0,8)).toString('hex')!=='89504e470d0a1a0a'){
     throw new Error('Official texture is not PNG')
   }
-  const probe=sharp(data,{limitInputPixels:4096,animated:true,failOn:'error'})
+  const pixelLimit=part==='cape'?MAX_CAPE_PIXELS:4096
+  const probe=sharp(data,{limitInputPixels:pixelLimit,animated:true,failOn:'error'})
   const meta=await probe.metadata()
-  if(meta.format!=='png'||(meta.pages??1)!==1||meta.width!==64){
+  if(meta.format!=='png'||(meta.pages??1)!==1){
     throw new Error('Invalid official texture format')
   }
   if(part==='skin'){
-    if(meta.height!==64&&meta.height!==32)throw new Error('Invalid official skin dimensions')
+    if(meta.width!==64||(meta.height!==64&&meta.height!==32))throw new Error('Invalid official skin dimensions')
     if(meta.height===32){
       const raw32=await sharp(data,{limitInputPixels:4096,pages:1,failOn:'error'}).ensureAlpha().raw().toBuffer()
       const raw64=upgradeLegacySkinRaw(raw32)
       const encoded=await sharp(raw64,{raw:{width:64,height:64,channels:4}}).png().toBuffer()
       return new Uint8Array(encoded.buffer.slice(encoded.byteOffset,encoded.byteOffset+encoded.byteLength) as ArrayBuffer)
     }
-  }else if(meta.height!==32){
+  }else if(part==='cape'){
+    if(!isValidCapeDimensions(meta.width,meta.height))throw new Error('Invalid official cape dimensions')
+  }else if(meta.width!==64||meta.height!==32){
     throw new Error('Invalid official accessory dimensions')
   }
-  const encoded=await sharp(data,{limitInputPixels:4096,pages:1,failOn:'error'}).png().toBuffer()
+  const encoded=await sharp(data,{limitInputPixels:pixelLimit,pages:1,failOn:'error'}).png().toBuffer()
   return new Uint8Array(encoded.buffer.slice(encoded.byteOffset,encoded.byteOffset+encoded.byteLength) as ArrayBuffer)
 }
 

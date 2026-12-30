@@ -2,6 +2,14 @@ export type Part = 'skin' | 'cape' | 'wings'
 export type LookSource = 'custom' | 'official'
 export type Custom = { image: ImageBitmap, name: string, source?: string, kind?: LookSource }
 export type Look = Record<Part, Custom | null> & { thin: boolean }
+export const MAX_CAPE_WIDTH = 1024
+export const MAX_CAPE_HEIGHT = 512
+export function isValidCapeDimensions(width: number, height: number): boolean {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height)
+    && width >= 64 && height >= 32
+    && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
+    && width === height * 2
+}
 type Point = [number,number,number]
 type Texture = ImageBitmap | HTMLCanvasElement
 export const Wardrobe = (() => {
@@ -15,7 +23,8 @@ export const Wardrobe = (() => {
     if (part === 'skin') {
       for (const x of [8, 40]) g.drawImage(img, x, 8, 8, 8, 0, 0, canvas.width, canvas.height)
     } else if (part === 'cape') {
-      g.drawImage(img, 1, 1, 10, 16, 7, 0, 18, 32)
+      const ux = img.width / 64, uy = img.height / 32
+      g.drawImage(img, ux, uy, 10 * ux, 16 * uy, 7, 0, 18, 32)
     } else {
       for (let j = 0; j < 2; j++) {
         g.save()
@@ -53,7 +62,7 @@ export const Wardrobe = (() => {
       return [x1, y * cp + z1 * sp, z1 * cp - y * sp]
     }
     const faces: { depth: number, paint: () => void }[] = []
-    function box(img: Texture, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false) {
+    function box(img: Texture, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false, uvScaleX = 1, uvScaleY = 1) {
       const X = w / 2 + extra, Y = h / 2 + extra, Z = d / 2 + extra
       const point = (x: number, y: number, z: number) => project([center[0] + x * Math.cos(roll) - y * Math.sin(roll), center[1] + y * Math.cos(roll) + x * Math.sin(roll), center[2] + z])
       function face(a: Point, b: Point, e: Point, tx: number, ty: number, tw: number, th: number, shade: number) {
@@ -65,7 +74,7 @@ export const Wardrobe = (() => {
             g.save()
             g.transform((bx - ax) / tw, (by - ay) / tw, (ex - ax) / th, (ey - ay) / th, ax, ay)
             if (mirror) { g.translate(tw, 0); g.scale(-1, 1) }
-            g.drawImage(img, u + tx, v + ty, tw, th, 0, 0, tw, th)
+            g.drawImage(img, (u + tx) * uvScaleX, (v + ty) * uvScaleY, tw * uvScaleX, th * uvScaleY, 0, 0, tw, th)
             if (shade && !extra) { g.fillStyle = 'rgba(12,10,32,' + shade + ')'; g.fillRect(0, 0, tw, th) }
             g.restore()
           }
@@ -77,6 +86,33 @@ export const Wardrobe = (() => {
       face([X, -Y, Z], [X, -Y, -Z], [X, Y, Z], w + d, d, d, h, .2)
       face([-X, -Y, -Z], [X, -Y, -Z], [-X, -Y, Z], d, 0, w, d, 0)
       face([-X, Y, Z], [X, Y, Z], [-X, Y, -Z], d + w, 0, w, d, .3)
+    }
+    // Minecraft rotates cloak 180 deg around Y: outer visible face (-Z in player space) maps to (1,1,10,16),
+    // inner face (+Z against player back) maps to (12,1,10,16), sides swap, and UVs scale proportionally for 2:1 HD capes.
+    function capeBox(img: Texture, center: Point, w: number, h: number, d: number) {
+      const X = w / 2, Y = h / 2, Z = d / 2
+      const ux = img.width / 64, uy = img.height / 32
+      const point = (x: number, y: number, z: number) => project([center[0] + x, center[1] + y, center[2] + z])
+      function face(a: Point, b: Point, e: Point, tx: number, ty: number, tw: number, th: number, shade: number) {
+        const [ax, ay, az] = point(...a), [bx, by, bz] = point(...b), [ex, ey, ez] = point(...e)
+        if ((bx - ax) * (ey - ay) - (by - ay) * (ex - ax) <= 0.001) return
+        faces.push({
+          depth: (bz + ez) / 2,
+          paint() {
+            g.save()
+            g.transform((bx - ax) / tw, (by - ay) / tw, (ex - ax) / th, (ey - ay) / th, ax, ay)
+            g.drawImage(img, tx * ux, ty * uy, tw * ux, th * uy, 0, 0, tw, th)
+            if (shade) { g.fillStyle = 'rgba(12,10,32,' + shade + ')'; g.fillRect(0, 0, tw, th) }
+            g.restore()
+          }
+        })
+      }
+      face([X, -Y, -Z], [-X, -Y, -Z], [X, Y, -Z], d, d, w, h, .04)
+      face([-X, -Y, Z], [X, -Y, Z], [-X, Y, Z], 2 * d + w, d, w, h, 0)
+      face([X, -Y, Z], [X, -Y, -Z], [X, Y, Z], 0, d, d, h, .2)
+      face([-X, -Y, -Z], [-X, -Y, Z], [-X, Y, -Z], w + d, d, d, h, .24)
+      face([X, -Y, Z], [-X, -Y, Z], [X, -Y, -Z], d, 0, w, d, 0)
+      face([X, Y, -Z], [-X, Y, -Z], [X, Y, Z], d + w, 0, w, d, .3)
     }
     if (body) {
       const thin = look.thin ? 3 : 4
@@ -91,11 +127,12 @@ export const Wardrobe = (() => {
       layer([-2, 10, 0], 4, 12, 4, 0, 16, 0, 32)
       layer([2, 10, 0], 4, 12, 4, 16, 48, 0, 48)
     }
+    // Never show cape and wings at the same time
     if (part === 'wings' && wings) {
       const z = body ? -4 : 0
       for (const side of [-1, 1]) box(wings, [side * 6.4, 2, z], 10, 20, 2, 22, 0, 0, -side * .28, side === 1)
     } else if (cape) {
-      box(cape, [0, 0, body ? -3.3 : 0], 10, 16, 1, 0, 0)
+      capeBox(cape, [0, 0, body ? -3.3 : 0], 10, 16, 1)
     }
     faces.sort((a, b) => a.depth - b.depth).forEach(f => f.paint())
     return true

@@ -5,8 +5,9 @@ import {createHash,randomBytes,randomInt} from 'node:crypto'
 import sharp from 'sharp'
 import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,type Routes,type User} from './core'
 import {drive,driveAccess,uploadFolder} from './drive'
+import {diskUploads} from './disk-uploads'
 import {publishLookEvent} from './events'
-import {resolveOfficialLook} from './looks'
+import {isValidCapeDimensions,MAX_CAPE_PIXELS,resolveOfficialLook} from './looks'
 import {preparePackAnimation} from './chat-media'
 import {
   DEFAULT_SHARED_DRIVE_QUOTA_BYTES,
@@ -132,6 +133,36 @@ function publicMediaHeaders(){
   }
 }
 type UploadOptions={resolveUser?:()=>User,rawName?:boolean,onCommit?:(fileId:string,user:User)=>void,shared?:boolean}
+function fileName(value:unknown){
+  const name=str(value,180)
+  check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя файла.')
+  return name
+}
+function checkDiskLimit(s:Store,size:number){
+  const max=getDiskFileMaxBytes(s)
+  if(max!==null)check(size<=max,`Файл превышает лимит ${formatBytesLimit(max)}.`,413)
+}
+function commitUpload(s:Store,identity:()=>User,userId:string,id:string,name:string,size:number,mime:string,parentId:string|null,shared:boolean,onCommit?:UploadOptions['onCommit']){
+  return s.atomic(()=>{
+    const current=identity()
+    permit(current,'files.upload')
+    check(current.id===userId,'Аккаунт изменился.',403)
+    checkDiskLimit(s,size)
+    if(shared){
+      lockSharedCapacity(s)
+      const {quota,used}=sharedCapacity(s)
+      check(used+size<=quota,'Недостаточно места на общем диске.',413)
+      s.run('INSERT INTO shared_drive_files(id,ownerId,name,size,mime,createdAt) VALUES(?,?,?,?,?,?)',id,userId,name,size,mime,now())
+      s.audit(userId,'shared-drive.upload',id)
+      return sharedItem(s,sharedFile(s,id))
+    }
+    const currentParent=uploadFolder(s,current,parentId)
+    check(current.used+size<=current.quota,'Недостаточно места в хранилище.',413)
+    s.run('INSERT INTO files(id,ownerId,name,size,mime,createdAt,parentId) VALUES(?,?,?,?,?,?,?)',id,userId,name,size,mime,now(),currentParent)
+    onCommit?.(id,current)
+    return item(s,oneFile(s,id))
+  })
+}
 async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:UploadOptions={}){
   const identity=()=>resolveUser?resolveUser():actor(s,req,'files.upload')
   const user=identity()
@@ -141,12 +172,10 @@ async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:
   let name:string
   const rawFilename=req.headers.get(rawName?'x-watermedia-filename':'x-file-name')||''
   try{name=rawName?rawFilename:decodeURIComponent(rawFilename)}catch{name=''}
-  name=str(name,180)
-  check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя файла.')
+  name=fileName(name)
   const size=Number(req.headers.get('content-length'))
   check(Number.isSafeInteger(size)&&size>0&&req.body,'Укажите непустой файл с известным размером.')
-  const diskFileMax=getDiskFileMaxBytes(s)
-  if(diskFileMax!==null)check(size<=diskFileMax,`Файл превышает лимит ${formatBytesLimit(diskFileMax)}.`,413)
+  checkDiskLimit(s,size)
   const capacity=shared?sharedCapacity(s):user
   check(size<=capacity.quota-capacity.used,'Недостаточно места в хранилище.',413)
   const id=uuid(),path=blob(s,id),writer=Bun.file(path).writer()
@@ -162,26 +191,7 @@ async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:
     ended=true
     check(size===received&&Bun.file(path).size===size,'Загрузка прервана.')
     const mime=classify(Buffer.from(await Bun.file(path).slice(0,512).arrayBuffer()))
-    return s.atomic(()=>{
-      const current=identity()
-      permit(current,'files.upload')
-      check(current.id===user.id,'Аккаунт изменился.',403)
-      const currentDiskFileMax=getDiskFileMaxBytes(s)
-      if(currentDiskFileMax!==null)check(size<=currentDiskFileMax,`Файл превышает лимит ${formatBytesLimit(currentDiskFileMax)}.`,413)
-      if(shared){
-        lockSharedCapacity(s)
-        const {quota,used}=sharedCapacity(s)
-        check(used+size<=quota,'Недостаточно места на общем диске.',413)
-        s.run('INSERT INTO shared_drive_files(id,ownerId,name,size,mime,createdAt) VALUES(?,?,?,?,?,?)',id,user.id,name,size,mime,now())
-        s.audit(current.id,'shared-drive.upload',id)
-        return sharedItem(s,sharedFile(s,id))
-      }
-      const currentParent=uploadFolder(s,current,parentId)
-      check(current.used+size<=current.quota,'Недостаточно места в хранилище.',413)
-      s.run('INSERT INTO files(id,ownerId,name,size,mime,createdAt,parentId) VALUES(?,?,?,?,?,?,?)',id,user.id,name,size,mime,now(),currentParent)
-      onCommit?.(id,current)
-      return item(s,oneFile(s,id))
-    })
+    return commitUpload(s,identity,user.id,id,name,size,mime,parentId,!!shared,onCommit)
   }catch(error){
     if(!ended)await Promise.resolve(writer.end()).catch(()=>{})
     await unlink(path).catch(()=>{})
@@ -243,22 +253,69 @@ function packSource(s:Store,id:string,ownerId:string){
 async function validatePackSource(s:Store,file:FileRow,kind:'emoji'|'sticker'){
   return validatePackFile(s,file,kind,preparePackAnimation)
 }
-async function texture(raw:unknown,height:number){
+async function texture(raw:unknown,height:number,allowProportionalCape=false){
   if(raw===null)return null
   check(typeof raw==='string'&&raw.startsWith('data:image/png;base64,'),'Нужно изображение PNG.')
   const data=Buffer.from(raw.slice(22),'base64')
   check(data.length<=1048576&&classify(data)==='image/png','Нужен статический PNG до 1 МБ.')
   try{
-    const image=sharp(data,{limitInputPixels:4096})
+    const limit=allowProportionalCape?MAX_CAPE_PIXELS:4096
+    const image=sharp(data,{limitInputPixels:limit,animated:true,failOn:'error'})
     const meta=await image.metadata()
-    check(meta.width===64&&meta.height===height)
-    return await image.png().toBuffer()
-  }catch{check(false,'Нужен корректный PNG 64 × '+height+'.')}
+    check(meta.format==='png'&&(meta.pages??1)===1)
+    if(allowProportionalCape){
+      check(isValidCapeDimensions(meta.width,meta.height))
+    }else{
+      check(meta.width===64&&meta.height===height)
+    }
+    return await sharp(data,{limitInputPixels:limit,pages:1,failOn:'error'}).png().toBuffer()
+  }catch{
+    check(false,allowProportionalCape?'Нужен корректный PNG 2:1 (от 64×32 до 1024×512).':'Нужен корректный PNG 64 × '+height+'.')
+  }
 }
 const MAX_SKIN_HISTORY_LIMIT=48
 const DEFAULT_SKIN_HISTORY_LIMIT=12
+const MAX_SKIN_HISTORY_SCAN=500
 const SKIN_HISTORY_CURSOR_RE=/^(\d{1,16}):([0-9a-f-]{1,64})$/i
 const sha256Bytes=(data:Uint8Array)=>createHash('sha256').update(data).digest('hex')
+const SKIN_PIXEL_KEY_CACHE_MAX=512
+const skinPixelKeyCache=new Map<string,string>()
+function cacheSkinPixelKey(rawSha:string,pixelKey:string){
+  if(skinPixelKeyCache.has(rawSha))skinPixelKeyCache.delete(rawSha)
+  skinPixelKeyCache.set(rawSha,pixelKey)
+  while(skinPixelKeyCache.size>SKIN_PIXEL_KEY_CACHE_MAX){
+    const oldest=skinPixelKeyCache.keys().next().value
+    if(oldest===undefined)break
+    skinPixelKeyCache.delete(oldest)
+  }
+}
+async function canonicalSkinPixelKey(data:Uint8Array):Promise<string>{
+  const rawSha=sha256Bytes(data)
+  const cached=skinPixelKeyCache.get(rawSha)
+  if(cached)return cached
+  try{
+    const {data:raw,info}=await sharp(data,{limitInputPixels:4096,pages:1,failOn:'error'})
+      .ensureAlpha()
+      .raw()
+      .toBuffer({resolveWithObject:true})
+    if(info.width!==64||info.height!==64||info.channels!==4){
+      cacheSkinPixelKey(rawSha,rawSha)
+      return rawSha
+    }
+    // Zero RGB where alpha is 0 so encoders/canvas premultiplication differences match
+    for(let i=0;i<raw.length;i+=4){
+      if(raw[i+3]===0){
+        raw[i]=0;raw[i+1]=0;raw[i+2]=0
+      }
+    }
+    const key='px:'+createHash('sha256').update(raw).digest('hex')
+    cacheSkinPixelKey(rawSha,key)
+    return key
+  }catch{
+    cacheSkinPixelKey(rawSha,rawSha)
+    return rawSha
+  }
+}
 function parseSkinHistoryCursor(raw:string|null){
   if(!raw)return null
   const match=SKIN_HISTORY_CURSOR_RE.exec(raw.trim())
@@ -267,30 +324,61 @@ function parseSkinHistoryCursor(raw:string|null){
   check(Number.isSafeInteger(ts)&&ts>=0,'Некорректный курсор истории скинов.')
   return {ts,id:match[2]!}
 }
-function recordSkinHistory(s:Store,userId:string,data:Uint8Array,thin:boolean,atMs:number,bumpExisting:boolean){
-  const sha256=sha256Bytes(data)
+type ExistingSkinHistoryRow={id:string,sha256:string,data:Uint8Array<ArrayBuffer>,lastUsedAt:number|string|bigint}
+async function findMatchingHistoryRow(s:Store,userId:string,thin:boolean,rawSha:string,pixelKey:string):Promise<ExistingSkinHistoryRow|null>{
   const thinInt=thin?1:0
+  const exact=s.one<ExistingSkinHistoryRow>(
+    'SELECT id,sha256,data,lastUsedAt FROM skin_history WHERE userId=? AND sha256=? AND thin=?',
+    userId,rawSha,thinInt
+  )
+  if(exact)return exact
+  const candidates=s.all<ExistingSkinHistoryRow>(
+    'SELECT id,sha256,data,lastUsedAt FROM skin_history WHERE userId=? AND thin=? ORDER BY lastUsedAt DESC,id DESC LIMIT ?',
+    userId,thinInt,MAX_SKIN_HISTORY_SCAN
+  )
+  for(const row of candidates){
+    if(await canonicalSkinPixelKey(row.data)===pixelKey)return row
+  }
+  return null
+}
+function recordSkinHistoryResolved(
+  s:Store,userId:string,data:Uint8Array,rawSha:string,thin:boolean,atMs:number,
+  bumpExisting:boolean,existing:ExistingSkinHistoryRow|null
+){
+  const thinInt=thin?1:0
+  if(existing){
+    if(bumpExisting&&Number(existing.lastUsedAt)<atMs){
+      s.run('UPDATE skin_history SET lastUsedAt=? WHERE id=? AND userId=?',atMs,existing.id,userId)
+    }
+    return existing.id
+  }
+  const id=uuid()
   s.run(
     'INSERT INTO skin_history(id,userId,sha256,thin,data,createdAt,lastUsedAt) VALUES(?,?,?,?,?,?,?) ON CONFLICT(userId,sha256,thin) DO NOTHING',
-    uuid(),userId,sha256,thinInt,data,atMs,atMs
+    id,userId,rawSha,thinInt,data,atMs,atMs
   )
   if(bumpExisting){
     s.run(
       'UPDATE skin_history SET lastUsedAt=? WHERE userId=? AND sha256=? AND thin=? AND lastUsedAt<?',
-      atMs,userId,sha256,thinInt,atMs
+      atMs,userId,rawSha,thinInt,atMs
     )
   }
-  return sha256
+  return id
 }
-function ensureActiveSkinHistory(s:Store,userId:string){
+async function ensureActiveSkinHistory(s:Store,userId:string){
   const active=s.one<{skin:Uint8Array<ArrayBuffer>|null,thin:boolean|number}>(
     'SELECT skin,thin FROM users WHERE id=?',
     userId
   )
-  if(!active?.skin)return {sha256:null as string|null,thin:0}
+  if(!active?.skin)return {pixelKey:null as string|null,rawSha:null as string|null,thin:0}
   const thin=Boolean(active.thin)
-  const sha256=recordSkinHistory(s,userId,active.skin,thin,Date.now(),false)
-  return {sha256,thin:thin?1:0}
+  const rawSha=sha256Bytes(active.skin)
+  const pixelKey=await canonicalSkinPixelKey(active.skin)
+  const existing=await findMatchingHistoryRow(s,userId,thin,rawSha,pixelKey)
+  if(!existing){
+    recordSkinHistoryResolved(s,userId,active.skin,rawSha,thin,Date.now(),false,null)
+  }
+  return {pixelKey,rawSha,thin:thin?1:0}
 }
 function latestSkinHistoryTs(s:Store,userId:string){
   const row=s.one<{ts:number|string|bigint|null}>('SELECT max(lastUsedAt) ts FROM skin_history WHERE userId=?',userId)
@@ -364,38 +452,64 @@ export function media(s:Store,route:Routes){
     await resolveOfficialLook(s,userId,false)
     return s.user(userId)
   })
-  route('GET','/api/look/history',req=>{
+  route('GET','/api/look/history',async req=>{
     const {userId}=session(s,req,'web')
     const url=new URL(req.url)
     const rawLimit=url.searchParams.get('limit')
     const limit=rawLimit===null?DEFAULT_SKIN_HISTORY_LIMIT:Number(rawLimit)
     check(Number.isSafeInteger(limit)&&limit>=1&&limit<=MAX_SKIN_HISTORY_LIMIT,'Укажите лимит от 1 до '+MAX_SKIN_HISTORY_LIMIT+'.')
     const cursor=parseSkinHistoryCursor(url.searchParams.get('before'))
-    const active=ensureActiveSkinHistory(s,userId)
-    type HistoryRow={id:string,sha256:string,thin:boolean|number,createdAt:number|string|bigint,lastUsedAt:number|string|bigint}
-    const rows=cursor
+    const active=await ensureActiveSkinHistory(s,userId)
+    type HistoryRow={id:string,sha256:string,thin:boolean|number,data:Uint8Array<ArrayBuffer>,createdAt:number|string|bigint,lastUsedAt:number|string|bigint}
+    // Deduplicate non-destructively by canonical decoded skin pixels + arm model, keeping newest entry.
+    // First collect keys already seen strictly newer than cursor so pages never repeat the same skin.
+    const seenKeys=new Set<string>()
+    if(cursor){
+      const newerRows=s.all<{sha256:string,thin:boolean|number,data:Uint8Array<ArrayBuffer>}>(
+        `SELECT sha256,thin,data FROM skin_history
+         WHERE userId=? AND (lastUsedAt>? OR (lastUsedAt=? AND id>?))
+         ORDER BY lastUsedAt DESC,id DESC LIMIT ?`,
+        userId,cursor.ts,cursor.ts,cursor.id,MAX_SKIN_HISTORY_SCAN
+      )
+      for(const row of newerRows){
+        const pixelKey=await canonicalSkinPixelKey(row.data)
+        seenKeys.add(`${pixelKey}:${Number(row.thin)}`)
+      }
+    }
+    const candidates=cursor
       ?s.all<HistoryRow>(
-        `SELECT id,sha256,thin,createdAt,lastUsedAt FROM skin_history
+        `SELECT id,sha256,thin,data,createdAt,lastUsedAt FROM skin_history
          WHERE userId=? AND (lastUsedAt<? OR (lastUsedAt=? AND id<?))
          ORDER BY lastUsedAt DESC,id DESC LIMIT ?`,
-        userId,cursor.ts,cursor.ts,cursor.id,limit+1
+        userId,cursor.ts,cursor.ts,cursor.id,MAX_SKIN_HISTORY_SCAN
       )
       :s.all<HistoryRow>(
-        `SELECT id,sha256,thin,createdAt,lastUsedAt FROM skin_history
+        `SELECT id,sha256,thin,data,createdAt,lastUsedAt FROM skin_history
          WHERE userId=? ORDER BY lastUsedAt DESC,id DESC LIMIT ?`,
-        userId,limit+1
+        userId,MAX_SKIN_HISTORY_SCAN
       )
-    const hasMore=rows.length>limit
-    const page=hasMore?rows.slice(0,limit):rows
-    const last=hasMore?page[page.length-1]:null
+    const distinct:Array<{row:HistoryRow,pixelKey:string}>=[]
+    let hasMore=false
+    for(const row of candidates){
+      const pixelKey=await canonicalSkinPixelKey(row.data)
+      const dedupKey=`${pixelKey}:${Number(row.thin)}`
+      if(seenKeys.has(dedupKey))continue
+      seenKeys.add(dedupKey)
+      if(distinct.length>=limit){
+        hasMore=true
+        break
+      }
+      distinct.push({row,pixelKey})
+    }
+    const last=hasMore?distinct[distinct.length-1]?.row:null
     return {
-      items:page.map(row=>({
+      items:distinct.map(({row,pixelKey})=>({
         id:row.id,
         url:'/api/look/history/'+encodeURIComponent(row.id),
         thin:Boolean(row.thin),
         createdAt:new Date(Number(row.createdAt)).toISOString(),
         lastUsedAt:new Date(Number(row.lastUsedAt)).toISOString(),
-        active:active.sha256!==null&&row.sha256===active.sha256&&Number(row.thin)===active.thin
+        active:active.pixelKey!==null&&pixelKey===active.pixelKey&&Number(row.thin)===active.thin
       })),
       nextCursor:last?`${Number(last.lastUsedAt)}:${last.id}`:null
     }
@@ -409,11 +523,26 @@ export function media(s:Store,route:Routes){
     return serveLookPng(row?.data??null)
   })
   route('POST','/api/look',async req=>{
-    session(s,req,'web')
+    const initial=session(s,req,'web')
     const b=await json(req,4300000)
     check(typeof b.thin==='boolean')
     const thin=b.thin
-    const skin=await texture(b.skin,64),cape=await texture(b.cape,32),wings=await texture(b.wings,32)
+    const skin=await texture(b.skin,64,false),cape=await texture(b.cape,32,true),wings=await texture(b.wings,32,false)
+    const newSha=skin?sha256Bytes(skin):null
+    const newPixelKey=skin?await canonicalSkinPixelKey(skin):null
+    const prevSnapshot=s.one<{skin:Uint8Array<ArrayBuffer>|null,thin:boolean|number}>(
+      'SELECT skin,thin FROM users WHERE id=?',
+      initial.userId
+    )
+    const prevSha=prevSnapshot?.skin?sha256Bytes(prevSnapshot.skin):null
+    const prevPixelKey=prevSnapshot?.skin?await canonicalSkinPixelKey(prevSnapshot.skin):null
+    const prevThinSnapshot=Boolean(prevSnapshot?.thin)
+    const existingPrev=prevSnapshot?.skin&&prevSha&&prevPixelKey
+      ?await findMatchingHistoryRow(s,initial.userId,prevThinSnapshot,prevSha,prevPixelKey)
+      :null
+    const existingNew=skin&&newSha&&newPixelKey
+      ?await findMatchingHistoryRow(s,initial.userId,thin,newSha,newPixelKey)
+      :null
     const userId=s.atomic(()=>{
       const current=session(s,req,'web')
       const prev=s.one<{skin:Uint8Array<ArrayBuffer>|null,thin:boolean|number}>(
@@ -421,14 +550,15 @@ export function media(s:Store,route:Routes){
         current.userId
       )
       const nowMs=Date.now()
-      const prevSha=prev?.skin?recordSkinHistory(s,current.userId,prev.skin,Boolean(prev.thin),nowMs,false):null
       const prevThin=Boolean(prev?.thin)
+      if(prev?.skin&&prevSha&&prevThin===prevThinSnapshot&&sha256Bytes(prev.skin)===prevSha){
+        recordSkinHistoryResolved(s,current.userId,prev.skin,prevSha,prevThin,nowMs,false,existingPrev)
+      }
       s.run('UPDATE users SET skin=?,cape=?,wings=?,thin=?,revision=revision+1 WHERE id=?',skin,cape,wings,+thin,current.userId)
-      if(skin){
-        const newSha=sha256Bytes(skin)
-        const changed=prevSha!==newSha||prevThin!==thin
+      if(skin&&newSha){
+        const changed=prevPixelKey!==newPixelKey||prevThin!==thin
         const ts=changed?Math.max(nowMs,latestSkinHistoryTs(s,current.userId)+1):nowMs
-        recordSkinHistory(s,current.userId,skin,thin,ts,changed)
+        recordSkinHistoryResolved(s,current.userId,skin,newSha,thin,ts,changed,existingNew)
       }
       return current.userId
     })
@@ -471,6 +601,27 @@ export function media(s:Store,route:Routes){
   })
   route('POST','/api/files',req=>upload(s,req))
   drive(s,route)
+  diskUploads(s,route,{
+    validate:(user,upload)=>{
+      fileName(upload.name)
+      checkDiskLimit(s,upload.size)
+      if(!upload.shared)uploadFolder(s,user,upload.parentId)
+      const {quota,used}=upload.shared?sharedCapacity(s):user
+      check(upload.size<=quota-used,'Недостаточно места в хранилище.',413)
+      return quota-used
+    },
+    completed:({id,userId,shared})=>{
+      if(shared){
+        const row=s.one<SharedFile>(sharedFilesQuery+' WHERE f.id=? AND f.ownerId=?',id,userId)
+        if(row)return sharedItem(s,row)
+      }else{
+        const row=s.one<FileRow>(filesQuery+' WHERE f.id=? AND f.ownerId=?',id,userId)
+        if(row)return item(s,row)
+      }
+    },
+    commit:(identity,{id,userId,name,size,parentId,shared},head)=>
+      commitUpload(s,identity,userId,id,fileName(name),size,classify(head),parentId,shared),
+  })
   route('GET','/api/shared-drive',req=>{
     actor(s,req)
     return {...sharedCapacity(s),files:s.all<SharedFile>(sharedFilesQuery+' ORDER BY f.createdAt DESC').map(row=>sharedItem(s,row))}

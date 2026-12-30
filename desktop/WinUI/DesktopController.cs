@@ -35,6 +35,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private readonly string storageRoot;
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueueTimer gameTimer;
+    private readonly DispatcherQueueTimer profileTimer;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim dialogs = new(1);
     private Api api;
@@ -42,6 +43,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private Installer installer;
     private Broker broker;
     private MetricsClient metricsClient;
+    private string deviceId;
     private SelfUpdateManager selfUpdater;
     private DesktopPreferences preferences;
     private CancellationTokenSource telemetryLifetime;
@@ -85,6 +87,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private string recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
     private LoaderCompatibilityResult loaderCompatibility;
     private int accountGeneration;
+    private int avatarGeneration;
+    private (string custom, string skin) avatarSource;
+    private bool refreshingProfile;
+    private long nextProfileRefresh;
     private string status = "";
     private string serverError = "";
     private string connectionStatus = "";
@@ -93,6 +99,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private string accountHandle = "";
     private string accountId = "";
     private string buildStatus = "Сборка не выбрана";
+    private string packName = "";
     private string mediaChatStatus = "Инстанс не выбран";
     private string javaStatus = "";
     private string javaCatalogStatus = "";
@@ -121,6 +128,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         gameTimer = window.DispatcherQueue.CreateTimer();
         gameTimer.Interval = TimeSpan.FromSeconds(2);
         gameTimer.Tick += async (_, _) => await ObserveGameAsync();
+        profileTimer = window.DispatcherQueue.CreateTimer();
+        profileTimer.Interval = TimeSpan.FromMinutes(1);
+        profileTimer.Tick += async (_, _) => await RefreshProfileAsync();
         var configured = origin ?? Environment.GetEnvironmentVariable(OriginVariable) ?? Storage.PreferredOrigin(this.storageRoot);
         string normalized = null;
         if (configured != null)
@@ -144,6 +154,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string AccountHandle { get => accountHandle; private set => Set(ref accountHandle, value); }
     public string AccountId { get => accountId; private set => Set(ref accountId, value); }
     public string BuildStatus { get => buildStatus; private set => Set(ref buildStatus, value); }
+    public string PackName { get => packName; private set => Set(ref packName, value); }
     public string MediaChatStatus { get => mediaChatStatus; private set => Set(ref mediaChatStatus, value); }
     public string JavaStatus { get => javaStatus; private set => Set(ref javaStatus, value); }
     public string JavaCatalogStatus { get => javaCatalogStatus; private set => Set(ref javaCatalogStatus, value); }
@@ -328,6 +339,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         api = new Api(origin);
         storage = new Storage(storageRoot, api.Origin);
+        deviceId = null;
         try { preferences = storage.LoadPreferences(automaticAppUpdatesForNew: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or SerializationException)
         { preferences = new DesktopPreferences(); }
@@ -625,9 +637,55 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private void SetAccount(Account account)
     {
-        var generation = ++accountGeneration;
+        accountGeneration++;
         authenticated = !string.IsNullOrWhiteSpace(account?.id);
         if (!authenticated) launchedGameFolder = null;
+        Avatar = null;
+        avatarSource = default;
+        avatarGeneration++;
+        nextProfileRefresh = 0;
+        UpdateProfile(account);
+        if (authenticated) profileTimer.Start();
+        else profileTimer.Stop();
+        telemetryLifetime?.Cancel();
+        telemetryLifetime?.Dispose();
+        telemetryLifetime = null;
+        if (authenticated && session != null)
+        {
+            try { deviceId ??= storage.DeviceId(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            telemetryLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
+            _ = DesktopTelemetry.RunAsync(metricsClient, session.Token, typeof(DesktopController).Assembly.GetName().Version.ToString(),
+                deviceId, telemetryLifetime.Token);
+        }
+        else PackName = "";
+        RefreshPackEvents();
+        Changed(nameof(IsAuthenticated));
+        Changed(nameof(LoginLabel));
+    }
+
+    internal async Task RefreshProfileAsync()
+    {
+        var current = session;
+        if (exiting || switchingOrigin || !ServerReady || !IsAuthenticated || current == null ||
+            refreshingProfile || Environment.TickCount64 < nextProfileRefresh) return;
+        var generation = accountGeneration;
+        var ct = originLifetime.Token;
+        refreshingProfile = true;
+        nextProfileRefresh = Environment.TickCount64 + 5000;
+        try
+        {
+            var account = await api.Me(current.Token, ct);
+            if (!ct.IsCancellationRequested && generation == accountGeneration && account.id == AccountId)
+                UpdateProfile(account);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or ApiError or IOException or
+            OperationCanceledException or SerializationException or ObjectDisposedException) { }
+        finally { refreshingProfile = false; }
+    }
+
+    private void UpdateProfile(Account account)
+    {
         AccountName = account == null ? "Вход не выполнен"
             : string.IsNullOrWhiteSpace(account.name) ? "Аккаунт MediaChat" : account.name;
         AccountHandle = string.IsNullOrWhiteSpace(account?.handle) ? "" : "@" + account.handle;
@@ -635,35 +693,40 @@ internal sealed class DesktopController : INotifyPropertyChanged
         AvatarInitials = string.IsNullOrWhiteSpace(account?.name) ? "?" : string.Concat(
             account.name.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Take(2)
                 .Select(word => StringInfo.GetNextTextElement(word).ToUpperInvariant()));
-        Avatar = null;
-        telemetryLifetime?.Cancel();
-        telemetryLifetime?.Dispose();
-        telemetryLifetime = null;
-        if (authenticated && session != null)
-        {
-            telemetryLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
-            _ = DesktopTelemetry.RunAsync(metricsClient, session.Token, typeof(DesktopController).Assembly.GetName().Version.ToString(),
-                telemetryLifetime.Token);
-        }
-        RefreshPackEvents();
-        Changed(nameof(IsAuthenticated));
-        Changed(nameof(LoginLabel));
-        if (account?.look?.skin != null && session != null)
-            _ = LoadAvatarAsync(account, session.Token, generation, originLifetime.Token);
+        var source = (account?.avatarUrl, account?.effectiveLook?.skin ?? account?.look?.skin);
+        if (avatarSource == source) return;
+        avatarSource = source;
+        var generation = ++avatarGeneration;
+        if (source == default || session == null) Avatar = null;
+        else _ = LoadAvatarAsync(account, session.Token, generation, originLifetime.Token);
     }
 
     private async Task LoadAvatarAsync(Account account, string token, int generation, CancellationToken ct)
     {
         try
         {
+            if (!string.IsNullOrEmpty(account.avatarUrl))
+            {
+                var custom = await api.Avatar(account, token, false, ct);
+                if (custom != null && !ct.IsCancellationRequested && generation == avatarGeneration)
+                {
+                    using var data = new MemoryStream(custom, false);
+                    using var source = data.AsRandomAccessStream();
+                    var picture = new BitmapImage { DecodePixelWidth = 128 };
+                    await picture.SetSourceAsync(source);
+                    if (!ct.IsCancellationRequested && generation == avatarGeneration) Avatar = picture;
+                    return;
+                }
+            }
             var png = await api.Skin(account, token, ct);
-            if (png == null || ct.IsCancellationRequested || generation != accountGeneration) return;
+            if (ct.IsCancellationRequested || generation != avatarGeneration) return;
+            if (png == null) { Avatar = null; return; }
             using var stream = new MemoryStream(png, false);
             using var random = stream.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(BitmapDecoder.PngDecoderId, random);
             var pixels = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
                 new BitmapTransform(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
-            if (ct.IsCancellationRequested || generation != accountGeneration) return;
+            if (ct.IsCancellationRequested || generation != avatarGeneration) return;
             var skin = pixels.DetachPixelData();
             var face = new byte[8 * 8 * 4];
             for (var y = 0; y < 8; y++)
@@ -683,7 +746,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
             image.Invalidate();
             Avatar = image;
         }
-        catch (Exception) { }
+        catch (Exception)
+        {
+            if (!ct.IsCancellationRequested && generation == avatarGeneration) avatarSource = default;
+        }
     }
 
     private void SelectProfile(Profile profile)
@@ -818,10 +884,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (packEventsLifetime != null) return;
         packEventsLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
         var ct = packEventsLifetime.Token;
-        _ = PackUpdateEvents.ListenAsync(api, session.Token, available => window.DispatcherQueue.TryEnqueue(() =>
+        _ = PackUpdateEvents.ListenAsync(api, session.Token, (available, name) => window.DispatcherQueue.TryEnqueue(() =>
         {
             if (ct.IsCancellationRequested) return;
             packPublished = available;
+            PackName = available ? name ?? "" : "";
             if (available)
             {
                 RequestPackCheck();
@@ -984,7 +1051,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     return "Настройка единого входа отменена.";
             }
             ct.ThrowIfCancellationRequested();
-            await Task.Run(() => currentBroker.Configure(folder, connection.Origin, config.networkId, config.trustedServers), ct);
+            var currentDevice = deviceId;
+            await Task.Run(() => currentBroker.Configure(folder, connection.Origin, config.networkId, config.trustedServers, currentDevice), ct);
             return askForApproval ? "Единый вход подключен." : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1668,9 +1736,50 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private async Task<Pack> FetchManifestAsync(string token, CancellationToken ct)
     {
         var manifest = await api.Manifest(token, ct);
+        ct.ThrowIfCancellationRequested();
+        PackName = manifest.name ?? "";
         UpdateRecommendedNeoForge(manifest);
         return manifest;
     }
+
+    internal string VoiceChatHost()
+    {
+        var address = brokerConfig?.trustedServers?.FirstOrDefault();
+        return Uri.TryCreate("tcp://" + address, UriKind.Absolute, out var uri) ? uri.DnsSafeHost : "";
+    }
+
+    internal Task TestVoiceChatAsync(string host, int port) => RunAsync("Проверяем Simple Voice Chat…", async ct =>
+    {
+        try
+        {
+            var latency = await VoiceChatProbe.PingAsync(host, port, ct);
+            return latency is long ms ? $"Голосовой сервер ответил за {ms} мс" : $"Нет ответа по UDP на порту {port}";
+        }
+        catch (System.Net.Sockets.SocketException) { return "Не удалось связаться с голосовым сервером"; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return "Не удалось разрешить адрес сервера"; }
+    });
+
+    internal Task SendMinecraftLogAsync() => !IsAuthenticated ? Task.CompletedTask :
+        RunAsync("Проверяем запрос на журнал…", async ct =>
+    {
+        var folder = SelectedPath;
+        if (string.IsNullOrEmpty(folder)) return "Выберите инстанс в разделе «Сборка»";
+        var token = session.Token;
+        var inbox = await api.DiagnosticInbox(token, ct);
+        if (!Guid.TryParseExact(inbox.request?.id, "D", out var request)) return "Запросов на журнал нет";
+        var log = await Task.Run(() => MinecraftDiagnosticLog.ReadTail(folder), ct);
+        if (string.IsNullOrWhiteSpace(log)) return "В latest.log нет строк для отправки";
+        var preview = new StackPanel { Spacing = 8, Children =
+        {
+            DialogText("Этот фрагмент latest.log получит владелец сервера."),
+            new TextBox { Text = log, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 220,
+                Header = "Последние строки журнала" },
+        }};
+        if (!await ConfirmAsync("Отправить журнал Minecraft?", preview, ct, "Отправить")) return "Журнал не отправлен";
+        ct.ThrowIfCancellationRequested();
+        await api.SendDiagnosticLog(request, log, token, ct);
+        return "Журнал отправлен";
+    });
 
     private Task<string[]> ReadOptionalAsync(Pack pack, string folder, CancellationToken ct) => Task.Run(() =>
         pack.optionalGroups?.Length > 0
@@ -2072,6 +2181,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         var start = new ProcessStartInfo(helper) { UseShellExecute = false };
         start.ArgumentList.Add(SelfUpdateApplier.ApplyArg);
         start.ArgumentList.Add(result.PlanPath);
+        if (background && (!window.AppWindow.IsVisible ||
+            window.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized }))
+            start.ArgumentList.Add(SelfUpdateApplier.BackgroundArg);
         if (!StartProcess(start)) return "Не удалось запустить помощник обновления.";
         Exit();
         return $"Устанавливаем обновление приложения до версии {target}...";
@@ -2200,6 +2312,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         exiting = true;
         timer.Stop();
         gameTimer.Stop();
+        profileTimer.Stop();
         lifetime.Cancel();
         javaScan?.Dispose();
         telemetryLifetime?.Dispose();

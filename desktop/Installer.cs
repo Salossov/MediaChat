@@ -71,6 +71,7 @@ internal sealed class Installer
     internal const string DeletedByUser = "!deleted-by-user";
     internal const string MediaChatModPath = "mods/MediaChat.jar";
     internal const int MaxPackEntries = 16384;
+    internal const int MaxParallelDownloads = 6;
     private const long MaxFileBytes = 512L * 1024 * 1024;
     private const long MaxTotalPackBytes = 4L * 1024 * 1024 * 1024;
     private static readonly Regex SafeName = new(@"\A[^<>:""/\\|?*\p{Cc}]+\z",
@@ -273,6 +274,7 @@ internal sealed class Installer
     private sealed class Change
     {
         internal Mod Mod;
+        internal bool IsMod;
         internal string Path;
         internal string Expected;
         internal string Before;
@@ -370,7 +372,7 @@ internal sealed class Installer
             }
             next[relative] = mod.sha256.ToLowerInvariant();
             if (before != next[relative])
-                changes.Add(new Change { Mod = mod, Path = target, Before = before, Expected = next[relative] });
+                changes.Add(new Change { Mod = mod, IsMod = entry.IsMod, Path = target, Before = before, Expected = next[relative] });
         }
         foreach (var old in managed)
         {
@@ -437,7 +439,7 @@ internal sealed class Installer
         {
             next[relative] = mod.sha256.ToLowerInvariant();
             if (before != next[relative])
-                changes.Add(new Change { Mod = mod, Path = target, Before = before, Expected = next[relative] });
+                changes.Add(new Change { Mod = mod, IsMod = true, Path = target, Before = before, Expected = next[relative] });
         }
         return (next, changes, preserved);
     }
@@ -498,37 +500,62 @@ internal sealed class Installer
         try
         {
             var downloads = changes.Where(c => c.Mod != null).ToList();
+            var modDownloads = downloads.Where(c => c.IsMod).ToList();
+            var fileDownloads = downloads.Where(c => !c.IsMod).ToList();
             var totalBytes = downloads.Sum(c => c.Mod.size);
             var totalFiles = downloads.Count;
-            long completedBytes = 0;
-            int completedFiles = 0;
             if (totalFiles > 0)
-                onProgress?.Invoke(OperationProgress.Bytes(0, totalBytes, 0, totalFiles));
+            {
+                var tracker = new DownloadProgressTracker(onProgress, totalBytes, totalFiles);
+                var dirGate = new object();
+
+                async Task DownloadChangeAsync(Change change, CancellationToken workerCt)
+                {
+                    var parent = Path.GetDirectoryName(change.Path);
+                    lock (dirGate)
+                    {
+                        Paths.Local(parent, false);
+                        Directory.CreateDirectory(parent);
+                        Paths.Local(parent);
+                    }
+                    var temp = Path.Combine(parent, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
+                    var handle = tracker.Start(change.Mod);
+                    var downloaded = false;
+                    try
+                    {
+                        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
+                        {
+                            change.Staged = temp;
+                            await api.Download(change.Mod, token, output, workerCt,
+                                fileBytes => tracker.SetBytes(handle, fileBytes, change.Mod.size),
+                                source => tracker.SetSource(handle, source)).ConfigureAwait(false);
+                            output.Flush(true);
+                        }
+                        VerifyStaged(temp, change.Expected);
+                        tracker.Complete(handle, change.Mod.size);
+                        downloaded = true;
+                    }
+                    finally
+                    {
+                        if (!downloaded) tracker.Cancel(handle);
+                    }
+                }
+
+                if (modDownloads.Count > 0)
+                {
+                    tracker.BeginStage(DownloadProgressTracker.ModsStage, modDownloads.Count);
+                    await ParallelDownload.RunAsync(modDownloads, MaxParallelDownloads, ct, DownloadChangeAsync)
+                        .ConfigureAwait(false);
+                }
+                if (fileDownloads.Count > 0)
+                {
+                    tracker.BeginStage(DownloadProgressTracker.OtherFilesStage, fileDownloads.Count);
+                    await ParallelDownload.RunAsync(fileDownloads, MaxParallelDownloads, ct, DownloadChangeAsync)
+                        .ConfigureAwait(false);
+                }
+            }
             else if (changes.Count > 0)
                 onProgress?.Invoke(OperationProgress.Items(0, changes.Count));
-            foreach (var change in downloads)
-            {
-                ct.ThrowIfCancellationRequested();
-                var parent = Path.GetDirectoryName(change.Path);
-                Paths.Local(parent, false);
-                Directory.CreateDirectory(parent);
-                Paths.Local(parent);
-                var temp = Path.Combine(parent, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
-                var baseBytes = completedBytes;
-                var currentFiles = completedFiles;
-                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
-                {
-                    change.Staged = temp;
-                    await api.Download(change.Mod, token, output, ct,
-                        fileBytes => onProgress?.Invoke(OperationProgress.Bytes(baseBytes + fileBytes, totalBytes, currentFiles, totalFiles)))
-                        .ConfigureAwait(false);
-                    output.Flush(true);
-                }
-                VerifyStaged(temp, change.Expected);
-                completedBytes += change.Mod.size;
-                completedFiles++;
-                onProgress?.Invoke(OperationProgress.Bytes(completedBytes, totalBytes, completedFiles, totalFiles));
-            }
             ct.ThrowIfCancellationRequested();
             if (!livePacksOnly) EnsureGameClosed(folder);
             Paths.Local(folder);

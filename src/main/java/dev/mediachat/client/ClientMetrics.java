@@ -207,6 +207,8 @@ final class ClientMetrics {
         JsonObject body = new JsonObject();
         body.addProperty("version", version);
         body.addProperty("session", SESSION);
+        String deviceId = installationDeviceId();
+        if (deviceId != null) body.addProperty("deviceId", deviceId);
         body.add("values", values);
         JsonArray errorList = new JsonArray();
         for (String category : errors) errorList.add(category);
@@ -228,6 +230,19 @@ final class ClientMetrics {
         } else if (status == 401 || status == 403) {
             policyGeneration++;
             disablePolicy();
+        }
+    }
+
+    private static String installationDeviceId() {
+        var path = net.neoforged.fml.loading.FMLPaths.CONFIGDIR.get().resolve("mediachat-broker.json");
+        try {
+            if (!java.nio.file.Files.isRegularFile(path) || java.nio.file.Files.size(path) > 65536) return null;
+            var config = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(path)).getAsJsonObject();
+            if (!GameApi.origin().resolve("/").equals(java.net.URI.create(config.get("api").getAsString()).resolve("/"))) return null;
+            String id = config.get("deviceId").getAsString();
+            return id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}") ? id : null;
+        } catch (java.io.IOException | RuntimeException ignored) {
+            return null;
         }
     }
 

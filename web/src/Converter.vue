@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, reactive, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move, Lock, Unlock, ChevronDown } from 'lucide-vue-next'
+import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move, Lock, Unlock, ChevronDown, Upload, X, PackagePlus } from 'lucide-vue-next'
 import './editor.css'
 import Timeline from './Timeline.vue'
 import FrameTools from './FrameTools.vue'
 import { useSite } from './store'
-import { errorText, editorFile, uploadFile } from './api'
+import { errorText, editorFile, get, post, uploadFile, type Pack } from './api'
 import DriveFilePicker from './DriveFilePicker.vue'
 import type { DrivePickerAccept, DrivePickerFile } from './drivePicker'
 import {
@@ -25,7 +25,7 @@ declare global { var mediaWorkerSource: string }
 import type { Media, Reply, Options, Request } from './media'
 
 const props = defineProps<{ source?: File }>()
-const emit = defineEmits<{ saved: [id: string] }>()
+const emit = defineEmits<{ saved: [id: string]; added: [packId: string, kind: EmoteKind] }>()
 const site = useSite()
 
 type Output = { url: string, filename: string, blob: Blob, count: number }
@@ -77,14 +77,41 @@ const error = ref('')
 const over = ref(false)
 const saving = ref(false)
 const saved = ref(false)
+const uploadedFileId = ref('')
+const addedPack = ref<{ id: string; name: string; kind: EmoteKind } | null>(null)
+const sourceDialog = ref<HTMLDialogElement>()
+const sourceOver = ref(false)
+const packDialog = ref<HTMLDialogElement>()
+const packList = ref<Pack[]>([])
+const packLoading = ref(false)
+const packAdding = ref(false)
+const packError = ref('')
+const targetPackId = ref('')
+const packItemName = ref('')
+const creatingPack = ref(false)
+const newPackName = ref('')
 const driveOpen = ref(false)
 const driveBusy = ref(false)
 const driveError = ref('')
+let sourceOutsidePress = false
+let packOutsidePress = false
+const canAddToPack = computed(() =>
+  site.online && !!site.user && site.can('packs.view') && site.can('files.upload')
+)
+function isPackEditable(pack: Pack) {
+  if (typeof pack.canEdit === 'boolean') return pack.canEdit
+  const owned = pack.ownerId === site.user?.id
+  const canManage = site.can('packs.manage') || (owned && site.can('packs.create'))
+  return canManage && (!pack.official || site.can('packs.official'))
+}
+const matchingPacks = computed(() =>
+  packList.value.filter(pack => pack.kind === kind.value && isPackEditable(pack))
+)
 const CONVERTER_DRIVE_ACCEPT: DrivePickerAccept = {
   mimes: ['image/png', 'image/apng', 'image/webp', 'image/avif', 'image/jpeg', 'video/mp4', 'video/x-matroska', 'video/x-msvideo'],
   extensions: ['avif', 'webp', 'png', 'apng', 'jpg', 'jpeg', 'mp4', 'mkv', 'avi'],
   maxBytes: 64 * 1024 * 1024,
-  hint: 'PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI · до 64 МиБ. Файл остается приватным.',
+  hint: 'PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI, до 64 МиБ. Файл остается приватным.',
 }
 
 const playhead = ref(0)
@@ -164,6 +191,9 @@ function clear() {
   if (result.value) URL.revokeObjectURL(result.value.url)
   result.value = undefined
   saved.value = false
+  uploadedFileId.value = ''
+  addedPack.value = null
+  if (packDialog.value?.open) packDialog.value.close()
 }
 
 function reset() {
@@ -377,7 +407,7 @@ watch(kind, (nextKind) => {
   const next = resolveKindSwitch(opts.width, opts.height, nextKind, sizeCustomized.value)
   const label = nextKind === 'emoji' ? 'эмодзи' : 'стикера'
   const notice = next.clamped
-    ? `Размер уменьшен до ${next.width} × ${next.height} px (лимит для ${label} — ${EMOTE_LIMITS[nextKind].max} px).`
+    ? `Размер уменьшен до ${next.width} × ${next.height} px (лимит для ${label}: ${EMOTE_LIMITS[nextKind].max} px).`
     : ''
   setOutputSize(next.width, next.height, sizeCustomized.value, notice)
 })
@@ -528,6 +558,165 @@ function select(e: Event) {
   target.value = ''
 }
 
+function openSourceDialog() {
+  if (locked.value) return
+  sourceOver.value = false
+  sourceDialog.value?.showModal()
+}
+
+function chooseLocalFromDialog() {
+  sourceDialog.value?.close()
+  input.value?.click()
+}
+
+function chooseDriveFromDialog() {
+  sourceDialog.value?.close()
+  openDrivePicker()
+}
+
+function dropInSource(event: DragEvent) {
+  sourceOver.value = false
+  const dropped = event.dataTransfer?.files[0]
+  if (!dropped) return
+  sourceDialog.value?.close()
+  void load(dropped)
+}
+
+function isOutsideDialog(event: PointerEvent, dialog: HTMLDialogElement) {
+  const rect = dialog.getBoundingClientRect()
+  return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom
+}
+
+function onSourcePointerDown(event: PointerEvent) {
+  if (!sourceDialog.value || 'closedBy' in HTMLDialogElement.prototype) return
+  sourceOutsidePress = isOutsideDialog(event, sourceDialog.value)
+}
+
+function onSourcePointerUp(event: PointerEvent) {
+  if (!sourceDialog.value || 'closedBy' in HTMLDialogElement.prototype) return
+  if (sourceOutsidePress && isOutsideDialog(event, sourceDialog.value)) sourceDialog.value.close()
+  sourceOutsidePress = false
+}
+
+function onPackPointerDown(event: PointerEvent) {
+  if (!packDialog.value || 'closedBy' in HTMLDialogElement.prototype || packAdding.value) return
+  packOutsidePress = isOutsideDialog(event, packDialog.value)
+}
+
+function onPackPointerUp(event: PointerEvent) {
+  if (!packDialog.value || 'closedBy' in HTMLDialogElement.prototype || packAdding.value) return
+  if (packOutsidePress && isOutsideDialog(event, packDialog.value)) packDialog.value.close()
+  packOutsidePress = false
+}
+
+function defaultEmoteName(filename: string) {
+  return filename
+    .replace(/\.[^.]+$/, '')
+    .replace(/-(sticker|emoji)$/i, '')
+    .trim()
+    .slice(0, 64)
+}
+
+async function loadEditablePacks() {
+  packLoading.value = true
+  packError.value = ''
+  try {
+    const data = await get<{ packs: Pack[] }>('/api/packs')
+    packList.value = data.packs
+    const available = matchingPacks.value
+    if (available.length) {
+      if (!available.some(pack => pack.id === targetPackId.value)) {
+        targetPackId.value = available[0]!.id
+      }
+      creatingPack.value = false
+    } else if (site.can('packs.create')) {
+      targetPackId.value = ''
+      creatingPack.value = true
+    } else {
+      targetPackId.value = ''
+    }
+  } catch (cause) {
+    packError.value = errorText(cause)
+  } finally {
+    packLoading.value = false
+  }
+}
+
+async function openPackPicker() {
+  const output = result.value
+  if (!output || !canAddToPack.value || packAdding.value) return
+  packError.value = ''
+  if (!packItemName.value) packItemName.value = defaultEmoteName(output.filename)
+  newPackName.value = ''
+  await nextTick()
+  if (packDialog.value && !packDialog.value.open) packDialog.value.showModal()
+  await loadEditablePacks()
+}
+
+async function addToPack() {
+  const output = result.value
+  if (!output || packAdding.value || packLoading.value) return
+  const itemLabel = packItemName.value.trim()
+  if (!itemLabel) {
+    packError.value = 'Введите название.'
+    return
+  }
+  const shouldCreate = creatingPack.value
+  const packLabel = newPackName.value.trim()
+  if (shouldCreate) {
+    if (!site.can('packs.create') || !packLabel) {
+      packError.value = 'Введите название нового набора.'
+      return
+    }
+  } else if (!targetPackId.value) {
+    packError.value = 'Выберите набор.'
+    return
+  }
+
+  packAdding.value = true
+  packError.value = ''
+  try {
+    let destPackId = targetPackId.value
+    let destPackName = matchingPacks.value.find(pack => pack.id === destPackId)?.name ?? ''
+    if (shouldCreate) {
+      const created = await post<{ ok: true; id: string }>('/api/packs', {
+        name: packLabel,
+        kind: kind.value,
+        official: false,
+      })
+      destPackId = created.id
+      destPackName = packLabel
+      targetPackId.value = created.id
+    }
+
+    if (!uploadedFileId.value) {
+      const copy = await uploadFile(new File([output.blob], output.filename, { type: output.blob.type }))
+      if (result.value !== output) return
+      uploadedFileId.value = copy.id
+      saved.value = true
+      emit('saved', copy.id)
+    }
+
+    await post('/api/packs/' + encodeURIComponent(destPackId) + '/items', {
+      fileId: uploadedFileId.value,
+      name: itemLabel,
+    })
+
+    addedPack.value = { id: destPackId, name: destPackName, kind: kind.value }
+    emit('added', destPackId, kind.value)
+    packDialog.value?.close()
+    site.note(
+      kind.value === 'emoji'
+        ? `Эмодзи добавлен в набор «${destPackName}»`
+        : `Стикер добавлен в набор «${destPackName}»`
+    )
+  } catch (cause) {
+    packError.value = errorText(cause)
+  } finally {
+    packAdding.value = false
+  }
+}
+
 function openDrivePicker() {
   if (locked.value || !site.user) return
   driveError.value = ''
@@ -669,6 +858,8 @@ async function load(source?: File) {
       status.value = ''
       const filename = source.name.replace(/\.[^.]+$/, '').slice(0, 110) + '-' + kind.value + '.' + data.ext
       result.value = { url: URL.createObjectURL(data.result), filename, blob: data.result, count: data.count }
+      packItemName.value = defaultEmoteName(filename)
+      if (canAddToPack.value) void openPackPicker()
     }
   }
   worker.postMessage({ file: source } satisfies Request)
@@ -691,6 +882,7 @@ async function saveCopy() {
   try {
     const copy = await uploadFile(new File([output.blob], output.filename, { type: output.blob.type }))
     if (result.value !== output) return
+    uploadedFileId.value = copy.id
     emit('saved', copy.id)
     saved.value = true
     site.note('Копия сохранена в файлах')
@@ -710,17 +902,16 @@ async function saveCopy() {
         </div>
         <button v-if="status" class="secondary" @click="reset">Отменить</button>
         <div v-else class="row" style="gap:6px;flex-wrap:wrap">
-          <button v-if="site.user" type="button" class="secondary" data-action="pick-drive-file" :disabled="saving" @click="openDrivePicker"><FolderOpen :size="15" />С диска</button>
-          <button class="secondary" :disabled="saving" @click="input?.click()"><RefreshCw :size="15" />Заменить</button>
+          <button type="button" class="secondary" :disabled="saving" @click="openSourceDialog"><RefreshCw :size="15" />Заменить</button>
         </div>
       </div>
       <div class="artboard" :class="{ over, blank: !file }" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="load($event.dataTransfer?.files[0])">
         <div class="board" :style="boardStyle">
-          <button v-if="!file" class="drop" @click="input?.click()">
+          <button v-if="!file" type="button" class="drop" data-action="choose-source" @click="openSourceDialog">
             <ImagePlus :size="28" aria-hidden="true" />
-            <strong>Выбрать фото или видео</strong>
+            <strong>Выбрать фото</strong>
             <span>Перетащите файл или вставьте из буфера</span>
-            <small>PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI · до 64 МиБ</small>
+            <small>PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI, до 64 МиБ</small>
           </button>
           <template v-else>
             <canvas
@@ -754,7 +945,6 @@ async function saveCopy() {
         <FrameTools v-if="!duration" :disabled="locked" :flipped="opts.flip" v-on="frameActions" />
       </div>
       <button v-if="result" class="link text-sm" :disabled="saving" @click="clear(); error = ''"><Undo2 :size="16" />Вернуться к редактированию</button>
-      <button v-if="!file && site.user" type="button" class="link" data-action="pick-drive-file" @click="openDrivePicker"><FolderOpen :size="18" />Открыть с диска MediaChat</button>
       <span class="error" role="alert">{{ error }}</span>
     </section>
 
@@ -910,13 +1100,120 @@ async function saveCopy() {
 
       <small v-if="tooBig" class="error">{{ dimCheck.error }}</small>
       <div v-if="result" class="exported">
-        <a class="primary savefile" :href="result.url" :download="result.filename"><Download :size="18" />Скачать {{ result.filename.split('.').pop()?.toUpperCase() }} · {{ bytes(result.blob.size) }}</a>
+        <button v-if="canAddToPack" type="button" class="primary" data-action="add-to-pack" :disabled="saving || packAdding" @click="openPackPicker">
+          <PackagePlus :size="18" />{{ addedPack ? 'Добавить в другой набор' : 'Добавить в набор' }}
+        </button>
+        <button v-if="addedPack" type="button" class="secondary" data-action="open-packs" @click="site.page = 'packs'">
+          <FolderOpen :size="18" />Открыть «{{ addedPack.name }}»
+        </button>
+        <a :class="canAddToPack ? 'secondary savefile' : 'primary savefile'" :href="result.url" :download="result.filename"><Download :size="18" />Скачать {{ result.filename.split('.').pop()?.toUpperCase() }} · {{ bytes(result.blob.size) }}</a>
         <button v-if="saved" class="secondary" data-action="open-copy" @click="site.page = 'files'"><FolderOpen :size="18" />Показать копию на диске</button>
         <button v-else-if="site.can('files.upload')" class="secondary" data-action="save-copy" @click="saveCopy"><CloudUpload :size="18" />{{ saving ? 'Сохранение…' : 'Сохранить копию на диске' }}</button>
       </div>
       <button v-else class="primary encode" data-action="encode" :disabled="!info || tooBig" @click="convert">Конвертировать<ArrowRight :size="19" /></button>
       <small class="work-hint"><ShieldCheck :size="16" />Обработка в браузере{{ site.user ? '. В хранилище попадет только сохраненная копия.' : '. Файл остается на устройстве.' }}</small>
     </fieldset>
+    <dialog
+      ref="sourceDialog"
+      class="studio-dialog"
+      data-source-dialog
+      closedby="any"
+      aria-labelledby="converter-source-title"
+      @pointerdown="onSourcePointerDown"
+      @pointerup="onSourcePointerUp"
+      @close="sourceOver = false"
+    >
+      <header class="studio-dialog-head">
+        <h2 id="converter-source-title">Выбрать фото</h2>
+        <button type="button" class="icon" aria-label="Закрыть" @click="sourceDialog?.close()"><X :size="18" /></button>
+      </header>
+      <div
+        class="studio-source-drop"
+        :class="{ over: sourceOver }"
+        @dragover.prevent="sourceOver = true"
+        @dragleave="sourceOver = false"
+        @drop.prevent="dropInSource"
+      >
+        <Upload :size="24" aria-hidden="true" />
+        <strong>Перетащите файл сюда</strong>
+        <small>PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI, до 64 МиБ</small>
+      </div>
+      <div class="studio-source-actions">
+        <button type="button" class="primary" data-action="pick-local-file" @click="chooseLocalFromDialog">
+          <ImagePlus :size="17" aria-hidden="true" />С устройства
+        </button>
+        <button v-if="site.user" type="button" class="secondary" data-action="pick-drive-file" @click="chooseDriveFromDialog">
+          <FolderOpen :size="17" aria-hidden="true" />С диска MediaChat
+        </button>
+      </div>
+    </dialog>
+
+    <dialog
+      ref="packDialog"
+      class="studio-dialog"
+      data-pack-picker-dialog
+      closedby="any"
+      aria-labelledby="converter-pack-title"
+      @cancel="packAdding && $event.preventDefault()"
+      @pointerdown="onPackPointerDown"
+      @pointerup="onPackPointerUp"
+    >
+      <header class="studio-dialog-head">
+        <h2 id="converter-pack-title">{{ kind === 'emoji' ? 'Добавить эмодзи в набор' : 'Добавить стикер в набор' }}</h2>
+        <button type="button" class="icon" aria-label="Закрыть" :disabled="packAdding" @click="packDialog?.close()"><X :size="18" /></button>
+      </header>
+      <form class="studio-pack-form" @submit.prevent="addToPack">
+        <div v-if="result" class="studio-pack-preview">
+          <img :src="result.url" alt="" class="studio-pack-thumb">
+          <div class="studio-pack-meta">
+            <strong class="truncate">{{ result.filename }}</strong>
+            <small>{{ opts.width }} × {{ opts.height }} px · {{ bytes(result.blob.size) }}</small>
+          </div>
+        </div>
+        <label class="studio-field">
+          <span>{{ kind === 'emoji' ? 'Название эмодзи' : 'Название стикера' }}</span>
+          <input v-model="packItemName" type="text" maxlength="64" required :disabled="packAdding">
+        </label>
+        <div v-if="packLoading" class="studio-pack-loading" role="status">
+          <LoaderCircle :size="16" class="animate-spin" aria-hidden="true" />Загружаем наборы
+        </div>
+        <template v-else>
+          <div v-if="!creatingPack && matchingPacks.length" class="studio-field">
+            <label for="converter-target-pack">Целевой набор</label>
+            <select id="converter-target-pack" v-model="targetPackId" required :disabled="packAdding">
+              <option v-for="pack in matchingPacks" :key="pack.id" :value="pack.id">
+                {{ pack.name }}<template v-if="typeof pack.used === 'number'"> ({{ pack.used }}/{{ pack.limit ?? 150 }})</template>
+              </option>
+            </select>
+            <button v-if="site.can('packs.create')" type="button" class="link studio-inline-switch" :disabled="packAdding" @click="creatingPack = true">
+              Создать новый набор
+            </button>
+          </div>
+          <div v-else-if="creatingPack && site.can('packs.create')" class="studio-field">
+            <label for="converter-new-pack">Название нового набора</label>
+            <input id="converter-new-pack" v-model="newPackName" type="text" maxlength="64" required :disabled="packAdding">
+            <button v-if="matchingPacks.length" type="button" class="link studio-inline-switch" :disabled="packAdding" @click="creatingPack = false">
+              Выбрать существующий
+            </button>
+          </div>
+          <p v-else class="work-hint">
+            Нет доступных для редактирования наборов типа «{{ kind === 'emoji' ? 'Эмодзи' : 'Стикеры' }}».
+          </p>
+        </template>
+        <span v-if="packError" class="error" role="alert">{{ packError }}</span>
+        <div class="actions">
+          <button type="button" class="subtle" :disabled="packAdding" @click="packDialog?.close()">Позже</button>
+          <button
+            type="submit"
+            class="primary"
+            :disabled="packAdding || packLoading || !packItemName.trim() || (!creatingPack && !targetPackId) || (creatingPack && !newPackName.trim())"
+          >
+            {{ packAdding ? 'Добавление' : 'Добавить' }}
+          </button>
+        </div>
+      </form>
+    </dialog>
+
     <DriveFilePicker
       v-if="site.user"
       v-model:open="driveOpen"

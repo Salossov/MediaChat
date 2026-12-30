@@ -17,7 +17,7 @@ public sealed partial class MainWindow : Window
 {
     private const int CompactWidth = 428;
     private const int AccountHeight = 144;
-    private const int AccountBusyHeight = 198;
+    private const int AccountBusyHeight = 230;
     private const int ConnectHeight = 196;
     private const int SignInHeight = 244;
     private const int PendingLoginHeight = 300;
@@ -75,10 +75,13 @@ public sealed partial class MainWindow : Window
         }
 
         FitStage(center: true);
-        Activated += (_, args) =>
+        Activated += async (_, args) =>
         {
             if (args.WindowActivationState != WindowActivationState.Deactivated)
+            {
                 DispatcherQueue.TryEnqueue(() => FitStage());
+                await Controller.RefreshProfileAsync();
+            }
         };
         Shell.Loaded += (_, _) =>
         {
@@ -102,7 +105,8 @@ public sealed partial class MainWindow : Window
         if (!AppWindowTitleBar.IsCustomizationSupported()) return false;
         var titleBar = window.AppWindow.TitleBar;
         window.ExtendsContentIntoTitleBar = true;
-        titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+            titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         title.Visibility = Visibility.Visible;
         window.SetTitleBar(dragArea);
         var closed = false;
@@ -137,7 +141,7 @@ public sealed partial class MainWindow : Window
             if (shell.XamlRoot is not { } root) return;
             leftInset.Width = new GridLength(titleBar.LeftInset / root.RasterizationScale);
             rightInset.Width = new GridLength(titleBar.RightInset / root.RasterizationScale);
-            if (titleBar.Height > 0) title.Height = titleBar.Height / root.RasterizationScale;
+            if (titleBar.Height > 0) title.Height = Math.Max(40, titleBar.Height / root.RasterizationScale);
         }
 
         void UpdateColors()

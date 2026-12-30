@@ -1,10 +1,11 @@
 import {actor,check,json,now,session,Store,uuid,type Routes} from './core'
 import {notify} from './community'
+import {diagnosticRequests,playerMetrics} from './metrics-players'
 
 const metricKeys=['fps','frameMs','pingMs','cpuPercent','jvmUsedMb','jvmMaxMb','startupMs','joinMs'] as const
 const desktopMetricKeys=['cpuPercent','desktopWorkingSetMb','logicalCpuCount','physicalRamMb','osMajor','osBuild'] as const
 type MetricKey=(typeof metricKeys|typeof desktopMetricKeys)[number]
-type Sample={version:string,session:string,at?:string,values:Partial<Record<MetricKey,number>>,errors?:string[]}
+type Sample={version:string,session:string,deviceId?:string|null,at?:string,values:Partial<Record<MetricKey,number>>,errors?:string[]}
 type PolicyRow={
   enabled:number
   intervalSeconds:number
@@ -74,6 +75,15 @@ function parseErrors(raw:string):string[]{
   }catch{return []}
 }
 
+function addDeviceColumn(s:Store){
+  const postgres=process.env.MEDIA_CHAT_DB_DRIVER==='postgres'
+  const columns=s.all<{name:string}>(postgres
+    ?"SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='metrics_samples'"
+    :'PRAGMA table_info(metrics_samples)')
+  if(!columns.some(column=>column.name.toLowerCase()==='deviceid'))
+    s.db.exec('ALTER TABLE metrics_samples ADD COLUMN deviceId TEXT')
+}
+
 export function metrics(s:Store,route:Routes){
   s.db.exec(`CREATE TABLE IF NOT EXISTS metrics_policy(
     id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL DEFAULT 0,
@@ -87,7 +97,7 @@ export function metrics(s:Store,route:Routes){
       VALUES(1,0,60,30,3,60,60,'${now()}') ON CONFLICT(id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS metrics_samples(
       id TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      version TEXT NOT NULL,session TEXT NOT NULL,createdAt TEXT NOT NULL,valuesJson TEXT NOT NULL,errorsJson TEXT NOT NULL);
+      version TEXT NOT NULL,session TEXT NOT NULL,deviceId TEXT,createdAt TEXT NOT NULL,valuesJson TEXT NOT NULL,errorsJson TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS metrics_samples_created ON metrics_samples(createdAt);
     CREATE INDEX IF NOT EXISTS metrics_samples_version ON metrics_samples(version,createdAt);
     CREATE INDEX IF NOT EXISTS metrics_samples_session ON metrics_samples(userId,session,createdAt);
@@ -97,6 +107,8 @@ export function metrics(s:Store,route:Routes){
       affectedSessions INTEGER NOT NULL,windowMinutes INTEGER NOT NULL,createdAt TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS metrics_alerts_lookup ON metrics_alerts(version,category,createdAt);`)
 
+  addDeviceColumn(s)
+  diagnosticRequests(s,route)
   route('GET','/api/metrics/policy',req=>{
     const me=actor(s,req)
     check(me.isOwner,'Только владелец может просматривать настройки диагностики.',403)
@@ -154,6 +166,8 @@ export function metrics(s:Store,route:Routes){
     const body=input as Sample
     check(typeof body.version==='string'&&/^[\w.+-]{1,48}$/.test(body.version),'Некорректная версия сборки.')
     check(typeof body.session==='string'&&/^[a-f0-9-]{36}$/i.test(body.session),'Некорректный сеанс.')
+    check(body.deviceId==null||typeof body.deviceId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.deviceId),
+      'Некорректный идентификатор устройства.')
     check(body.values&&typeof body.values==='object'&&!Array.isArray(body.values),'Некорректные показатели.')
     const keys=desktop?desktopMetricKeys:metricKeys
     if(desktop){
@@ -186,8 +200,9 @@ export function metrics(s:Store,route:Routes){
       userId,burstCutoff
     )
     check(!burst||Number(burst.cnt)<maxPerUserBurst,'Превышен лимит отправки показателей.',429)
-    s.run('INSERT INTO metrics_samples(id,userId,version,session,createdAt,valuesJson,errorsJson) VALUES(?,?,?,?,?,?,?)',
-      uuid(),userId,desktop?desktopVersionPrefix+body.version:body.version,body.session,createdAt,JSON.stringify(values),JSON.stringify(errors))
+    s.run('INSERT INTO metrics_samples(id,userId,version,session,deviceId,createdAt,valuesJson,errorsJson) VALUES(?,?,?,?,?,?,?,?)',
+      uuid(),userId,desktop?desktopVersionPrefix+body.version:body.version,body.session,body.deviceId??null,
+      createdAt,JSON.stringify(values),JSON.stringify(errors))
     pruneExpired(s,policy.retentionDays,nowMs)
 
     if(errors.length>0){
@@ -239,6 +254,7 @@ export function metrics(s:Store,route:Routes){
     const policy=s.one<{enabled:number,intervalSeconds:number}>('SELECT enabled,intervalSeconds FROM metrics_policy WHERE id=1')!
     return {enabled:!!policy.enabled,intervalSeconds:policy.intervalSeconds}
   })
+  playerMetrics(s,route,desktopVersionPrefix)
   route('GET','/api/admin/metrics',req=>{
     const me=actor(s,req)
     check(me.isOwner,'Только владелец может просматривать диагностику.',403)

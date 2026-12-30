@@ -17,6 +17,7 @@ public sealed class BrokerConfig
     public string networkId { get; set; }
     public string pipe { get; set; }
     public string instanceKey { get; set; }
+    public string deviceId { get; set; }
     public string[] trustedServers { get; set; }
 }
 
@@ -53,7 +54,7 @@ internal sealed class Broker : IDisposable
 
     internal Broker(Func<string, string, CancellationToken, Task<BrokerCode>> issue) => this.issue = issue;
 
-    internal void Configure(string folder, string api, string networkId, string[] servers)
+    internal void Configure(string folder, string api, string networkId, string[] servers, string deviceId = null)
     {
         if (string.IsNullOrWhiteSpace(folder) || string.IsNullOrWhiteSpace(networkId)) return;
         var root = Paths.Local(folder, false);
@@ -64,7 +65,7 @@ internal sealed class Broker : IDisposable
         var key = previous != null && previous.networkId == networkId && System.Text.RegularExpressions.Regex.IsMatch(previous.instanceKey ?? "", "^[a-f0-9]{32}$")
             ? previous.instanceKey : Guid.NewGuid().ToString("N");
         var config = new BrokerConfig { version = 1, api = api, networkId = networkId, pipe = pipeName,
-            instanceKey = key, trustedServers = servers ?? Array.Empty<string>() };
+            instanceKey = key, deviceId = deviceId, trustedServers = servers ?? Array.Empty<string>() };
         var temp = path + ".tmp";
         File.WriteAllBytes(temp, Json.Encode(config));
         if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);

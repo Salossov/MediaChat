@@ -7,18 +7,25 @@ import java.util.Set;
 import java.util.UUID;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.common.NeoForgeConfig;
+import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
 import net.neoforged.neoforge.server.permission.PermissionAPI;
 import net.neoforged.neoforge.server.permission.events.PermissionGatherEvent;
 import net.neoforged.neoforge.server.permission.handler.IPermissionHandler;
 import net.neoforged.neoforge.server.permission.nodes.PermissionDynamicContext;
 import net.neoforged.neoforge.server.permission.nodes.PermissionNode;
 import net.neoforged.neoforge.server.permission.nodes.PermissionTypes;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @EventBusSubscriber(modid = "mediachat")
 public final class MinecraftPermissions implements IPermissionHandler {
-    private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("mediachat", "permissions");
+    private static final Logger LOGGER = LoggerFactory.getLogger(MinecraftPermissions.class);
+    static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath("mediachat", "permissions");
+    static final ResourceLocation DEFAULT_HANDLER_ID = ResourceLocation.fromNamespaceAndPath("neoforge", "default_handler");
     static final PermissionNode<Boolean> CHECK_COMMAND = new PermissionNode<>("mediachat", "command.check",
             PermissionTypes.BOOLEAN, (player, id, context) -> true);
     private final Set<PermissionNode<?>> nodes;
@@ -29,10 +36,41 @@ public final class MinecraftPermissions implements IPermissionHandler {
         this.defaults = defaults;
     }
 
+    static String autoSelectHandler(boolean integrationEnabled, String configured) {
+        if (!integrationEnabled) return null;
+        String normalized = configured == null ? "" : configured.strip();
+        if (normalized.isEmpty() || DEFAULT_HANDLER_ID.toString().equals(normalized)) {
+            return ID.toString();
+        }
+        return null;
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOW)
+    public static void onServerAboutToStart(ServerAboutToStartEvent event) {
+        if (!GameAccess.isEnabled(event.getServer())) return;
+        try {
+            String configured = NeoForgeConfig.SERVER.permissionHandler.get();
+            String next = autoSelectHandler(true, configured);
+            if (next != null) {
+                NeoForgeConfig.SERVER.permissionHandler.set(next);
+                NeoForgeConfig.SERVER.permissionHandler.save();
+                LOGGER.info("MediaChat: automatically selected permission handler '{}' (was '{}').", next, configured);
+            } else if (configured != null && !configured.isBlank() && !ID.toString().equals(configured.strip())) {
+                LOGGER.info("MediaChat: preserving configured third-party permission handler '{}'; MediaChat role permissions remain inactive.", configured);
+            }
+        } catch (RuntimeException error) {
+            LOGGER.warn("MediaChat: failed to configure NeoForge permission handler automatically.", error);
+        }
+    }
+
     @SubscribeEvent
     public static void register(PermissionGatherEvent.Handler event) {
-        var fallback = event.getAvailablePermissionHandlerFactories().get(
-                ResourceLocation.fromNamespaceAndPath("neoforge", "default_handler"));
+        var fallback = event.getAvailablePermissionHandlerFactories().get(DEFAULT_HANDLER_ID);
+        if (fallback == null) {
+            LOGGER.warn("MediaChat: NeoForge default permission handler '{}' not found; cannot register '{}'.",
+                    DEFAULT_HANDLER_ID, ID);
+            return;
+        }
         event.addPermissionHandler(ID, nodes -> new MinecraftPermissions(nodes, fallback.create(nodes)));
     }
 

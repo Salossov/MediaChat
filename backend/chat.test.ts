@@ -600,4 +600,68 @@ describe('player autocomplete presence and offline DM delivery',()=>{
       expect.objectContaining({id:fromWeb.message.id,text:'Привет @bob_offline'})
     ])
   })
+
+  it('routes server-originated DMs into durable DM channels with permission checks and idempotency',async()=>{
+    await expect(invoke('POST','/api/game/dm',bearer('wrong-key','POST','/api/game/dm',{
+      senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-unauth',text:'hi'
+    }))).rejects.toMatchObject({status:403})
+
+    const payload={senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-1',text:'/help привет с сервера'}
+    const first=await invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',payload)) as {
+      ok:boolean,channelId:string,duplicate:boolean,message:{id:string,text:string,senderId:string}
+    }
+    const retry=await invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',payload)) as {
+      ok:boolean,channelId:string,duplicate:boolean,message:{id:string,text:string,senderId:string}
+    }
+    expect(first.ok).toBe(true)
+    expect(first.duplicate).toBe(false)
+    expect(retry.duplicate).toBe(true)
+    expect(retry.channelId).toBe(first.channelId)
+    expect(retry.message.id).toBe(first.message.id)
+    expect(first.message.text).toBe('/help привет с сервера')
+    expect(s.one<{cnt:number}>('SELECT count(*) cnt FROM chat_messages WHERE channelId=?',first.channelId)?.cnt).toBe(1)
+
+    // Matches the exact same DM channel returned by /api/chat/dm
+    const dm=await invoke('POST','/api/chat/dm',bearer(alice.game,'POST','/api/chat/dm',{userId:bob.id})) as {channel:{id:string}}
+    expect(dm.channel.id).toBe(first.channelId)
+
+    // Notification emitted exactly once
+    const notices=await invoke('GET','/api/notifications',new Request('http://localhost/api/notifications',{
+      headers:{cookie:'mc_session=bob-web-only'}
+    })) as {notifications:Array<{kind:string}>}
+    expect(notices.notifications.filter(n=>n.kind==='chat.dm')).toHaveLength(1)
+
+    // Rejects self-DM
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:alice.id,clientId:'srv-dm-self',text:'self'
+    }))).rejects.toMatchObject({status:400})
+
+    // Rejects recipient lacking game.join (admin has no game.join role)
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:admin.id,clientId:'srv-dm-nojoin',text:'hi'
+    }))).rejects.toMatchObject({status:403})
+
+    // Rejects blank / control-char text
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-blank',text:'   '
+    }))).rejects.toMatchObject({status:400})
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-ctrl',text:'hi\u0007'
+    }))).rejects.toMatchObject({status:400})
+
+    // Rejects when sender and recipient are blocked
+    s.run('INSERT INTO community_blocks(fromId,toId,createdAt) VALUES(?,?,?)',bob.id,alice.id,now())
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-blocked',text:'blocked'
+    }))).rejects.toMatchObject({status:403})
+
+    // Rejects sender missing chat.send
+    s.run('DELETE FROM community_blocks WHERE fromId=? AND toId=?',bob.id,alice.id)
+    const everyone=s.one<{allow:string}>("SELECT allow FROM roles WHERE id='everyone'")!
+    const allowed=(JSON.parse(everyone.allow) as string[]).filter(p=>p!=='chat.send')
+    s.run("UPDATE roles SET allow=? WHERE id='everyone'",JSON.stringify(allowed))
+    await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
+      senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-nosend',text:'no perm'
+    }))).rejects.toMatchObject({status:403})
+  })
 })

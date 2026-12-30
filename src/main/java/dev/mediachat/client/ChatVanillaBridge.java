@@ -21,6 +21,7 @@ import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.util.Mth;
 import net.neoforged.neoforge.client.event.ClientChatReceivedEvent;
 import org.lwjgl.glfw.GLFW;
@@ -31,10 +32,17 @@ import org.lwjgl.glfw.GLFW;
  * messages into {@link ChatPreview}.
  */
 public final class ChatVanillaBridge {
-    /** Local UI marker indicating the entry is kept only on this client (not uploaded/persisted). */
-    public static final String LOCAL_ONLY_LABEL = "Только у вас";
+    /** Tooltip shown on hover for private (client-only) system/command outputs. */
+    public static final String PRIVATE_TOOLTIP = "Видно только вам";
+    /** Separate label shown on public vanilla service announcements (death, advancement, join/leave). */
+    public static final String SERVICE_LABEL = "Служебное сообщение";
     public static final int MAX_SYSTEM_MESSAGES = 128;
     public static final int MAX_SYSTEM_MESSAGE_LENGTH = 2048;
+
+    public enum SystemMessageKind {
+        PRIVATE,
+        PUBLIC_SERVICE
+    }
 
     private static final int SUGGESTION_LINE_LIMIT = 10;
     private static final int SUGGESTION_FILL_COLOR = -805306368; // vanilla ChatScreen 0xD0000000
@@ -51,13 +59,45 @@ public final class ChatVanillaBridge {
 
     /**
      * One captured non-overlay vanilla system/command message.
-     * Note: {@link #LOCAL_ONLY_LABEL} marks local client-side buffering in MediaChat (no upload,
-     * no disk persistence), not who else on the Minecraft server may have received a broadcast.
      */
-    public record SystemMessage(long sequence, Component message, String plainText, long receivedAtMs) {
-        public String label() {
-            return LOCAL_ONLY_LABEL;
+    public record SystemMessage(long sequence, Component message, String plainText, long receivedAtMs,
+                                SystemMessageKind kind) {
+        public boolean isPrivate() {
+            return kind == SystemMessageKind.PRIVATE;
         }
+
+        public boolean isPublicService() {
+            return kind == SystemMessageKind.PUBLIC_SERVICE;
+        }
+    }
+
+    /** Classifies public vanilla broadcasts separately from private command/system outputs. */
+    public static SystemMessageKind classifySystemMessage(@Nullable Component message) {
+        if (message == null) {
+            return SystemMessageKind.PRIVATE;
+        }
+        if (message.getContents() instanceof TranslatableContents translatable) {
+            String key = translatable.getKey();
+            if (isPublicServiceTranslationKey(key)) {
+                return SystemMessageKind.PUBLIC_SERVICE;
+            }
+        }
+        return SystemMessageKind.PRIVATE;
+    }
+
+    static boolean isPublicServiceTranslationKey(@Nullable String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        return key.startsWith("death.")
+                || key.startsWith("chat.type.advancement.")
+                || key.equals("multiplayer.player.joined")
+                || key.equals("multiplayer.player.joined.renamed")
+                || key.equals("multiplayer.player.left")
+                || key.equals("chat.type.announcement")
+                || key.equals("chat.type.emote")
+                || key.equals("sleep.skipping_night")
+                || key.equals("sleep.players_sleeping");
     }
 
     private final Minecraft minecraft;
@@ -73,6 +113,9 @@ public final class ChatVanillaBridge {
     private int anchorBottom = 228;
     private String lastText = "";
     private int lastCursor = -1;
+    private int historyOffset;
+    private String historyDraft = "";
+    private String recalledCommand;
 
     /**
      * Constructs a bridge backed by vanilla {@link CommandSuggestions}.
@@ -111,6 +154,7 @@ public final class ChatVanillaBridge {
         }
         this.active = active;
         if (!active) {
+            resetCommandHistory();
             this.virtualScreen.setFocusedElement(null);
             this.suggestions.setAllowSuggestions(false);
             this.suggestions.hide();
@@ -140,6 +184,13 @@ public final class ChatVanillaBridge {
         syncCommandState();
     }
 
+    /** Call after programmatic replacement (e.g. clicking /locate coordinates) to reset history and refresh suggestions. */
+    public void onProgrammaticInputChanged() {
+        resetCommandHistory();
+        this.lastCursor = -1;
+        syncCommandState();
+    }
+
     /** Returns {@code true} when the input currently starts with {@code '/'} and autocomplete is allowed. */
     public boolean isCommandMode() {
         return this.active && this.commandMode && hasConnection();
@@ -148,6 +199,13 @@ public final class ChatVanillaBridge {
     /** Returns {@code true} while the vanilla suggestion dropdown is currently visible. */
     public boolean isSuggestionsVisible() {
         return this.active && this.suggestions.isVisible();
+    }
+
+    boolean isSuggestionAt(double x, double y) {
+        if (!isSuggestionsVisible()) return false;
+        alignSuggestionsRect();
+        Rect2i rect = REFLECTION.getSuggestionsRect(this.suggestions);
+        return rect != null && rect.contains((int) x, (int) y);
     }
 
     /**
@@ -168,14 +226,9 @@ public final class ChatVanillaBridge {
         if (!this.active || !hasConnection()) {
             return false;
         }
-        String text = this.input.getValue();
-        if (!isCommandText(text)) {
-            syncCommandState();
-            return false;
-        }
         syncCommandState();
-        boolean handled = this.suggestions.keyPressed(keyCode, scanCode, modifiers);
-        if (!handled && keyCode == GLFW.GLFW_KEY_TAB && !this.suggestions.isVisible()) {
+        boolean handled = this.commandMode && this.suggestions.keyPressed(keyCode, scanCode, modifiers);
+        if (this.commandMode && !handled && keyCode == GLFW.GLFW_KEY_TAB && !this.suggestions.isVisible()) {
             this.suggestions.showSuggestions(true);
             if (!this.suggestions.isVisible()) {
                 this.suggestions.updateCommandInfo();
@@ -184,6 +237,9 @@ public final class ChatVanillaBridge {
             handled = this.suggestions.isVisible();
         }
         if (handled) {
+            if (keyCode == GLFW.GLFW_KEY_TAB && this.recalledCommand != null) {
+                resetCommandHistory();
+            }
             // Remember the post-completion state so render() does not call updateCommandInfo()
             // and accidentally reset vanilla's tabCycles flag.
             this.lastText = this.input.getValue();
@@ -191,8 +247,36 @@ public final class ChatVanillaBridge {
             this.commandMode = isCommandText(this.lastText);
             alignSuggestionsRect();
             clampUsageBounds();
+            return true;
         }
-        return handled;
+        if (keyCode == GLFW.GLFW_KEY_UP || keyCode == GLFW.GLFW_KEY_DOWN) {
+            moveCommandHistory(keyCode == GLFW.GLFW_KEY_UP ? 1 : -1);
+            return true;
+        }
+        return false;
+    }
+
+    void recordCommand(String command) {
+        minecraft.gui.getChat().addRecentChat(command);
+        resetCommandHistory();
+    }
+
+    private void resetCommandHistory() {
+        historyOffset = 0;
+        historyDraft = "";
+        recalledCommand = null;
+    }
+
+    private void moveCommandHistory(int direction) {
+        var commands = minecraft.gui.getChat().getRecentChat().stream().filter(ChatVanillaBridge::isCommandText).toList();
+        int next = Mth.clamp(historyOffset + direction, 0, commands.size());
+        if (next == historyOffset) return;
+        if (historyOffset == 0) historyDraft = input.getValue();
+        historyOffset = next;
+        recalledCommand = next == 0 ? null : commands.get(commands.size() - next);
+        input.setValue(recalledCommand == null ? historyDraft : recalledCommand);
+        lastCursor = -1;
+        syncCommandState();
     }
 
     /** Handles mouse click in virtual/scaled coordinates. Returns {@code true} if consumed. */
@@ -285,6 +369,7 @@ public final class ChatVanillaBridge {
         }
         String text = this.input.getValue();
         int cursor = this.input.getCursorPosition();
+        if (recalledCommand != null && !recalledCommand.equals(text)) recalledCommand = null;
         boolean isCommand = isCommandText(text);
         if (!isCommand) {
             if (this.commandMode || this.suggestions.isVisible() || REFLECTION.hasParseState(this.suggestions)) {
@@ -304,8 +389,8 @@ public final class ChatVanillaBridge {
         boolean wasCommand = this.commandMode;
         this.commandMode = true;
         this.virtualScreen.setFocusedElement(this.input);
-        this.suggestions.setAllowSuggestions(true);
         if (!wasCommand || !text.equals(this.lastText) || cursor != this.lastCursor) {
+            this.suggestions.setAllowSuggestions(recalledCommand == null);
             this.lastText = text;
             this.lastCursor = cursor;
             this.suggestions.updateCommandInfo();
@@ -371,6 +456,7 @@ public final class ChatVanillaBridge {
         }
         Component copy = message.copy();
         String plain = copy.getString(MAX_SYSTEM_MESSAGE_LENGTH);
+        SystemMessageKind kind = classifySystemMessage(copy);
         long now = System.currentTimeMillis();
         synchronized (SYSTEM_LOCK) {
             if (systemConnection != connection) {
@@ -378,7 +464,7 @@ public final class ChatVanillaBridge {
             }
             long seq = nextSystemSequence++;
             latestSystemSequence = seq;
-            SYSTEM_BUFFER.addLast(new SystemMessage(seq, copy, plain, now));
+            SYSTEM_BUFFER.addLast(new SystemMessage(seq, copy, plain, now, kind));
             while (SYSTEM_BUFFER.size() > MAX_SYSTEM_MESSAGES) {
                 SYSTEM_BUFFER.removeFirst();
             }

@@ -118,6 +118,36 @@ it('keeps the recommended NeoForge version pinned to a published pack, including
   expect((await manifest()).neoForgeVersion).toBe('21.1.269')
 })
 
+it('pins the configurable pack name separately from version across publish and rollback',async()=>{
+  const path='/api/pack/admin/name'
+  const original=await addDraftFile('config/name.toml','enabled = true')
+  expect((original as unknown as {name:string}).name).toBe('')
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,name:'Blocked'},memberWeb)),403)
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,name:'x'.repeat(81)})),400)
+  const named=await call<DraftView&{name:string}>('POST',path,webReq(path,'POST',{revision:original.revision,name:'MediaChat Season 1'}))
+  expect(named.name).toBe('MediaChat Season 1')
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,name:'Stale'})),409)
+
+  await publish('1.0.0','stable','First named')
+  const opt1=await call<{name:string|null,version:string}>('GET','/api/pack',desktopReq('/api/pack?optional=1'))
+  expect(opt1.name).toBe('MediaChat Season 1')
+  expect(opt1.version).toBe('1.0.0')
+
+  const legacy=await call<Record<string,unknown>>('GET','/api/pack',desktopReq('/api/pack'))
+  expect(Object.keys(legacy).sort()).toEqual(['files','mods','version'])
+
+  await call('POST',path,webReq(path,'POST',{revision:named.revision,name:'MediaChat Season 2'}))
+  await publish('2.0.0','stable','Second named')
+  const opt2=await call<{name:string|null,version:string}>('GET','/api/pack',desktopReq('/api/pack?optional=1'))
+  expect(opt2.name).toBe('MediaChat Season 2')
+
+  const rollback='/api/pack/admin/rollback'
+  await call('POST',rollback,webReq(rollback,'POST',{channel:'stable',version:'1.0.0'}))
+  const rolled=await call<{name:string|null,version:string}>('GET','/api/pack',desktopReq('/api/pack?optional=1'))
+  expect(rolled.name).toBe('MediaChat Season 1')
+  expect(rolled.version).toBe('1.0.0')
+})
+
 describe('pack release channels',()=>{
   it('isolates test releases from stable players and serves assigned channel via unchanged API',async()=>{
     const d1=await addDraftFile('mods/Common.jar','common-v1')

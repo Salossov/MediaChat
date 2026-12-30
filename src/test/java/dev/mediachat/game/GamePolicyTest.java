@@ -32,6 +32,8 @@ public final class GamePolicyTest {
         testMessagesEndpointHttpContract();
         testMixedLoginHttpContracts();
         testOfficialTextureValidation();
+        testPermissionHandlerAutoSelect();
+        testPrivateMessageCommandDetection();
         System.out.println("PASS: " + passed + " checks");
     }
 
@@ -297,6 +299,35 @@ public final class GamePolicyTest {
                 ("{\"profileId\":\"" + undashed + "\",\"textures\":{\"SKIN\":{\"url\":\"" + validUrl
                         + "\",\"metadata\":{\"model\":\"wide\"}}}}").getBytes(StandardCharsets.UTF_8));
         assertFalse(GamePolicy.isValidOfficialTextures(badModelValue, sig, profileId), "invalid skin model rejected");
+    }
+
+    private static void testPermissionHandlerAutoSelect() {
+        assertEquals(null, MinecraftPermissions.autoSelectHandler(false, "neoforge:default_handler"),
+                "unmanaged server never auto-selects");
+        assertEquals("mediachat:permissions", MinecraftPermissions.autoSelectHandler(true, "neoforge:default_handler"),
+                "managed server opts in from default handler");
+        assertEquals("mediachat:permissions", MinecraftPermissions.autoSelectHandler(true, ""),
+                "managed server opts in from blank handler");
+        assertEquals("mediachat:permissions", MinecraftPermissions.autoSelectHandler(true, null),
+                "managed server opts in from null handler");
+        assertEquals(null, MinecraftPermissions.autoSelectHandler(true, "mediachat:permissions"),
+                "already configured mediachat handler needs no rewrite");
+        assertEquals(null, MinecraftPermissions.autoSelectHandler(true, "luckperms:permission_handler"),
+                "third-party permission handler preserved");
+    }
+
+    private static void testPrivateMessageCommandDetection() {
+        assertTrue(GameAccess.isPrivateMessageCommand("msg", null), "msg recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("tell", null), "tell recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("w", null), "w recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("minecraft:msg", null), "minecraft:msg recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("minecraft:tell", null), "minecraft:tell recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("minecraft:w", null), "minecraft:w recognized");
+        assertTrue(GameAccess.isPrivateMessageCommand("custom_whisper", "msg"), "redirect to msg recognized");
+        assertFalse(GameAccess.isPrivateMessageCommand("tellraw", null), "tellraw not DM");
+        assertFalse(GameAccess.isPrivateMessageCommand("say", null), "say not DM");
+        assertFalse(GameAccess.isPrivateMessageCommand("me", null), "me not DM");
+        assertFalse(GameAccess.isPrivateMessageCommand("mymod:w", null), "unrelated namespaced command not DM");
     }
 
     private static void assertTrue(boolean condition, String label) {
