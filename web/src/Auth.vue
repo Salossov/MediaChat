@@ -55,17 +55,15 @@ async function submit(){
     site.open(account)
   }
 }
-function openUser(profile:User){
-  site.account=player(profile.name,profile.email,profile.linked,profile.id)
-  site.account.look={skin:0,cape:0,wings:0,thin:profile.look.thin}
-  site.user=profile
+async function openUser(profile:User){
   site.callbackError=''
+  await site.openOnline(profile)
   site.page='profile'
 }
 async function verifyMfa(){
   if(pending.value)return
   pending.value=true;error.value=''
-  try{openUser(await post<User>('/api/mfa/verify',{code:mfaCode.value.trim()}));mfa.value=false}
+  try{await openUser(await post<User>('/api/mfa/verify',{code:mfaCode.value.trim()}));mfa.value=false}
   catch(cause){error.value=errorText(cause)}
   finally{pending.value=false}
 }

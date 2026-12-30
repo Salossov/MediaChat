@@ -76,21 +76,6 @@ internal static class LauncherFormats
 }
 
 [DataContract]
-public sealed class MmcPackManifest
-{
-    [DataMember] public int formatVersion { get; set; }
-    [DataMember] public MmcPackComponent[] components { get; set; }
-}
-
-[DataContract]
-public sealed class MmcPackComponent
-{
-    [DataMember] public string uid { get; set; }
-    [DataMember] public string version { get; set; }
-    [DataMember] public bool important { get; set; }
-}
-
-[DataContract]
 public sealed class ModrinthIndex
 {
     [DataMember] public int formatVersion { get; set; }
@@ -161,11 +146,18 @@ internal sealed class ExportAdoption
 
 internal static class PackArchive
 {
-    internal const string MinecraftVersion = "1.21.1";
-    internal const string NeoForgeVersion = "21.1.268";
+    internal const string MinecraftVersion = LoaderCompatibility.MinecraftVersion;
+    internal const string NeoForgeVersion = LoaderCompatibility.NeoForgeVersion;
     internal const string ExportMarkerPrefix = ".mediachat-export-";
     private static readonly Regex ExportIdPattern = new(@"\A[a-f0-9]{64}\z", RegexOptions.CultureInvariant);
     private static readonly Regex ExportMarkerPattern = new(@"\A\.mediachat-export-[a-f0-9]{64}\z", RegexOptions.CultureInvariant);
+    internal static bool IsValidNeoForgeVersion(string version) =>
+        LoaderCompatibility.IsValidNeoForgeVersion(version);
+
+    internal static string ResolveNeoForgeVersion(Pack pack) => ResolveNeoForgeVersion(pack?.neoForgeVersion);
+
+    internal static string ResolveNeoForgeVersion(string version) =>
+        string.IsNullOrEmpty(version) ? NeoForgeVersion : version;
 
     internal static bool IsValidExportId(string exportId) =>
         exportId != null && ExportIdPattern.IsMatch(exportId);
@@ -200,8 +192,11 @@ internal static class PackArchive
         return result.Length == 0 ? "pack" : result;
     }
 
-    internal static void WriteMmcMetadata(ZipArchive archive, string javaPath)
+    internal static void WriteMmcMetadata(ZipArchive archive, string javaPath, string neoForgeVersion = null)
     {
+        var resolvedNeoForge = ResolveNeoForgeVersion(neoForgeVersion);
+        if (!IsValidNeoForgeVersion(resolvedNeoForge))
+            throw new InvalidDataException("Некорректная версия NeoForge для mmc-pack.json.");
         using (var metadata = archive.CreateEntry("mmc-pack.json").Open())
         {
             var json = Json.Encode(new MmcPackManifest
@@ -210,7 +205,7 @@ internal static class PackArchive
                 components = new[]
                 {
                     new MmcPackComponent { uid = "net.minecraft", version = MinecraftVersion, important = true },
-                    new MmcPackComponent { uid = "net.neoforged", version = NeoForgeVersion, important = false }
+                    new MmcPackComponent { uid = "net.neoforged", version = resolvedNeoForge, important = false }
                 }
             });
             metadata.Write(json, 0, json.Length);
@@ -260,10 +255,11 @@ internal static class PackArchive
             using (var archiveStream = new FileStream(tempArchive, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
             using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create))
             {
+                var neoForgeVersion = ResolveNeoForgeVersion(pack);
                 if (format == LauncherArchiveFormat.MultiMcZip)
-                    WriteMmcMetadata(archive, javaPath);
+                    WriteMmcMetadata(archive, javaPath, neoForgeVersion);
                 else
-                    WriteModrinthIndex(archive, pack.version);
+                    WriteModrinthIndex(archive, pack.version, neoForgeVersion);
 
                 var prefix = format == LauncherArchiveFormat.MultiMcZip ? ".minecraft/" : "overrides/";
                 archive.CreateEntry(prefix + markerFileName);
@@ -311,8 +307,11 @@ internal static class PackArchive
         }
     }
 
-    private static void WriteModrinthIndex(ZipArchive archive, string version)
+    private static void WriteModrinthIndex(ZipArchive archive, string version, string neoForgeVersion)
     {
+        var resolvedNeoForge = ResolveNeoForgeVersion(neoForgeVersion);
+        if (!IsValidNeoForgeVersion(resolvedNeoForge))
+            throw new InvalidDataException("Некорректная версия NeoForge для modrinth.index.json.");
         using var stream = archive.CreateEntry("modrinth.index.json").Open();
         var json = Json.Encode(new ModrinthIndex
         {
@@ -325,7 +324,7 @@ internal static class PackArchive
             dependencies = new Dictionary<string, string>
             {
                 ["minecraft"] = MinecraftVersion,
-                ["neoforge"] = NeoForgeVersion
+                ["neoforge"] = resolvedNeoForge
             }
         });
         stream.Write(json, 0, json.Length);

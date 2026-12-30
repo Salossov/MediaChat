@@ -54,7 +54,8 @@ export function avatarUrl(id:string,present:boolean|number,revision:number):stri
   return present?'/api/looks/'+encodeURIComponent(id)+'/avatar?v='+Number(revision):null
 }
 export type Role={id:string,name:string,color:string,position:number,allow:string[],deny:string[],system:boolean}
-export type User={id:string,name:string,handle:string,minecraftName:string,minecraftNameLocked:boolean,minecraftNameNextAt:string|null,displayNameNextAt:string|null,avatarUrl:string|null,email:string,linked:boolean,quota:number,used:number,isOwner:boolean,roleIds:string[],permissions:string[],look:{skin:string|null,cape:string|null,wings:string|null,thin:boolean}}
+export type LookState={skin:string|null,cape:string|null,wings:string|null,thin:boolean}
+export type User={id:string,name:string,handle:string,minecraftName:string,minecraftNameLocked:boolean,minecraftNameNextAt:string|null,displayNameNextAt:string|null,avatarUrl:string|null,email:string,linked:boolean,quota:number,used:number,isOwner:boolean,roleIds:string[],permissions:string[],look:LookState,officialLook?:LookState,effectiveLook?:LookState}
 export type Session={hash:string,userId:string,kind:string}
 export type Config={
   dir:string,origin:string,serverKey:string,mods:string,exe:string,newWorld?:boolean
@@ -163,25 +164,44 @@ export class Store{
   }
   user(id:string,roles=this.roles(),scope:'backend'|'game'='backend'):User{
     const row=this.one<{
-      name:string,email:string,quota:number,linked:number,used:number,isOwner:boolean|number,
-      revision:number,thin:number,skin:number,cape:number,wings:number,
+      name:string,email:string,quota:number,linked:boolean|number,used:number,isOwner:boolean|number,
+      revision:number,thin:boolean|number,skin:boolean|number,cape:boolean|number,wings:boolean|number,
+      identityKind:string|null,officialSkin:boolean|number,officialCape:boolean|number,officialWings:boolean|number,officialThin:boolean|number,
       minecraftName:string|null,minecraftNameChangedAt:string|null,displayNameChangedAt:string|null,
-      hasAvatar:number|boolean,avatarRevision:number
+      hasAvatar:boolean|number,avatarRevision:number
     }>(
-      `SELECT name,email,quota,minecraft IS NOT NULL linked,revision,thin,
-        skin IS NOT NULL skin,cape IS NOT NULL cape,wings IS NOT NULL wings,
-        minecraftName,minecraftNameChangedAt,displayNameChangedAt,
-        avatar IS NOT NULL hasAvatar,avatarRevision,
-        EXISTS(SELECT 1 FROM instance_owners WHERE userId=users.id) isOwner,
-        (SELECT coalesce(sum(size),0) FROM files WHERE ownerId=users.id) used FROM users WHERE id=?`,id)
+      `SELECT u.name,u.email,u.quota,u.minecraft IS NOT NULL linked,u.revision,u.thin,
+        u.skin IS NOT NULL skin,u.cape IS NOT NULL cape,u.wings IS NOT NULL wings,
+        i.kind identityKind,
+        u.officialSkin IS NOT NULL officialSkin,u.officialCape IS NOT NULL officialCape,
+        u.officialWings IS NOT NULL officialWings,u.officialThin,
+        u.minecraftName,u.minecraftNameChangedAt,u.displayNameChangedAt,
+        u.avatar IS NOT NULL hasAvatar,u.avatarRevision,
+        EXISTS(SELECT 1 FROM instance_owners WHERE userId=u.id) isOwner,
+        (SELECT coalesce(sum(size),0) FROM files WHERE ownerId=u.id) used
+       FROM users u LEFT JOIN identities i ON i.userId=u.id WHERE u.id=?`,id)
     check(row,'Игрок не найден.',404)
     const isOwner=!!row.isOwner
     const linked=!!row.linked
+    const licensed=linked&&row.identityKind!=='guest'
     const handle=this.accountHandle(id,row.name)
     const roleIds=this.all<{roleId:string}>("SELECT roleId FROM membership WHERE userId=? AND roleId<>'owner'",id).map(r=>r.roleId)
     const assigned=effective(roles.filter(r=>roleIds.includes(r.id)))
     const allowed=isOwner&&scope==='backend'?permissions.filter(p=>p!=='game.join'||assigned.includes(p)):assigned
-    const part=(key:'skin'|'cape'|'wings')=>row[key]?'/api/looks/'+id+'/'+key+'?v='+row.revision:null
+    const hasCustomSkin=!!row.skin,hasCustomCape=!!row.cape,hasCustomWings=!!row.wings
+    const hasOfficialSkin=licensed&&!!row.officialSkin,hasOfficialCape=licensed&&!!row.officialCape,hasOfficialWings=licensed&&!!row.officialWings
+    const part=(key:'skin'|'cape'|'wings',present:boolean)=>present?'/api/looks/'+id+'/'+key+'?v='+row.revision:null
+    const officialPart=(key:'skin'|'cape'|'wings',present:boolean)=>present?'/api/looks/'+id+'/official/'+key+'?v='+row.revision:null
+    const look:LookState={skin:part('skin',hasCustomSkin),cape:part('cape',hasCustomCape),wings:part('wings',hasCustomWings),thin:!!row.thin}
+    const effectiveLook:LookState={
+      skin:part('skin',hasCustomSkin||hasOfficialSkin),
+      cape:part('cape',hasCustomCape||hasOfficialCape),
+      wings:part('wings',hasCustomWings||hasOfficialWings),
+      thin:hasCustomSkin?!!row.thin:(hasOfficialSkin?!!row.officialThin:!!row.thin)
+    }
+    const officialLook:LookState|undefined=(hasOfficialSkin||hasOfficialCape||hasOfficialWings)
+      ?{skin:officialPart('skin',hasOfficialSkin),cape:officialPart('cape',hasOfficialCape),wings:officialPart('wings',hasOfficialWings),thin:!!row.officialThin}
+      :undefined
     const restrictions=this.all<{kind:string}>("SELECT kind FROM sanctions WHERE subject=? AND revoked IS NULL AND (untilAt IS NULL OR untilAt>?) AND kind IN ('ban','mute')",id,now())
     const banned=restrictions.some(r=>r.kind==='ban')
     const atMs=Date.now()
@@ -193,7 +213,9 @@ export class Store{
       avatarUrl:avatarUrl(id,row.hasAvatar,row.avatarRevision),
       email:row.email,quota:row.quota,used:row.used,linked,isOwner,roleIds,
       permissions:allowed.filter(p=>!(p==='game.join'&&banned||p==='chat.send'&&restrictions.length)),
-      look:{skin:part('skin'),cape:part('cape'),wings:part('wings'),thin:!!row.thin}}
+      look,
+      effectiveLook,
+      ...(officialLook?{officialLook}:{})}
   }
   gameUser(id:string){return this.user(id,undefined,'game')}
   accountHandle(id:string,name:string){

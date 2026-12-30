@@ -149,6 +149,7 @@ public sealed partial class SettingsWindow : Window
             case nameof(DesktopController.SupportsArchiveExport):
             case nameof(DesktopController.ShowsDirectFolderFallbackHint):
             case nameof(DesktopController.CanBrowseProfile):
+            case nameof(DesktopController.ShowLoaderNotice):
                 RefreshControls();
                 break;
             case nameof(DesktopController.Status):
@@ -180,6 +181,7 @@ public sealed partial class SettingsWindow : Window
         AccountIdPanel.Visibility = Controller.IsAuthenticated && !string.IsNullOrEmpty(Controller.AccountId)
             ? Visibility.Visible : Visibility.Collapsed;
         ProfilePath.Visibility = string.IsNullOrEmpty(Controller.SelectedPath) ? Visibility.Collapsed : Visibility.Visible;
+        LoaderNoticeBar.Visibility = Controller.ShowLoaderNotice ? Visibility.Visible : Visibility.Collapsed;
         var hasLauncherPath = !string.IsNullOrEmpty(Controller.SelectedLauncher?.ExecutablePath);
         LauncherPathLink.Visibility = hasLauncherPath ? Visibility.Visible : Visibility.Collapsed;
         LauncherPathEmpty.Visibility = hasLauncherPath ? Visibility.Collapsed : Visibility.Visible;

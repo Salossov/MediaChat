@@ -10,6 +10,7 @@ type Handler=(req:Request,params:Params)=>unknown
 type DraftView={
   version:string
   revision:number
+  neoForgeVersion:string
   status:'draft'|'published'
   items:Array<{id:string,path:string,sha256:string,size:number}>
   channels:{
@@ -94,6 +95,27 @@ beforeEach(()=>{
 afterEach(()=>{
   store?.db.close()
   if(directory)rmSync(directory,{recursive:true,force:true,maxRetries:10,retryDelay:50})
+})
+
+it('keeps the recommended NeoForge version pinned to a published pack, including after rollback',async()=>{
+  const path='/api/pack/admin/loader'
+  const original=await addDraftFile('config/pack.toml','value = true')
+  expect(original.neoForgeVersion).toBe('21.1.268')
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,neoForgeVersion:'21.1.269'},memberWeb)),403)
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,neoForgeVersion:'21.4.1'})),400)
+  const first=await call<DraftView>('POST',path,webReq(path,'POST',{revision:original.revision,neoForgeVersion:'21.1.269'}))
+  await problem(()=>call('POST',path,webReq(path,'POST',{revision:original.revision,neoForgeVersion:'21.1.270'})),409)
+  expect(first.neoForgeVersion).toBe('21.1.269')
+  await publish('loader-first','stable')
+  const second=await call<DraftView>('POST',path,webReq(path,'POST',{revision:first.revision,neoForgeVersion:'21.1.270'}))
+  expect(second.neoForgeVersion).toBe('21.1.270')
+  const manifest=()=>call<{neoForgeVersion:string}>('GET','/api/pack',desktopReq('/api/pack?optional=1'))
+  expect((await manifest()).neoForgeVersion).toBe('21.1.269')
+  await publish('loader-second','stable')
+  expect((await manifest()).neoForgeVersion).toBe('21.1.270')
+  const rollback='/api/pack/admin/rollback'
+  await call('POST',rollback,webReq(rollback,'POST',{channel:'stable',version:'loader-first'}))
+  expect((await manifest()).neoForgeVersion).toBe('21.1.269')
 })
 
 describe('pack release channels',()=>{

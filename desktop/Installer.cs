@@ -69,16 +69,27 @@ internal sealed class Installer
     }
 
     internal const string DeletedByUser = "!deleted-by-user";
+    internal const int MaxPackEntries = 16384;
+    private const long MaxFileBytes = 512L * 1024 * 1024;
+    private const long MaxTotalPackBytes = 4L * 1024 * 1024 * 1024;
     private static readonly Regex SafeName = new(@"\A[^<>:""/\\|?*\p{Cc}]+\z",
         RegexOptions.CultureInvariant);
     private static readonly Regex Reserved = new(@"\A(con|prn|aux|nul|com[0-9]|lpt[0-9]) *(\.|\z)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex ForbiddenSegment = new(
-        @"(?:\A|/)(?:options\.txt|servers\.dat|usercache\.json|launcher_profiles\.json|logs?|saves|screenshots|journeymap|xaero|auth|token|password|account)(?:/|\z)",
+        @"(?:\A|/)(?:options\.txt|servers\.dat|usercache\.json|usernamecache\.json|launcher_profiles\.json|command_history\.txt|ponders_watched\.json|lookuphistory\.json|web_server\.(?:json|json5|properties|toml)|logs?|saves|screenshots|journeymap|backups?|tacz_backups|cache|debug|tmp|temp|crash[-_]?reports?|auth|token|password|account|credentials?|secrets?)(?:/|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ForbiddenPrefix = new(
+        @"\A(?:config/jei/world|config/spark/tmp-client|kubejs/(?:local|exported))(?:/|\z)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex EncodedTraversal = new(@"%2f|%5c|%2e",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly string[] ConfigExtensions = { ".cfg", ".json", ".properties", ".toml", ".txt", ".yaml", ".yml" };
+    private static readonly string[] ConfigExtensions =
+        { ".cfg", ".css", ".ini", ".json", ".json5", ".md", ".properties", ".snbt", ".toml", ".txt", ".yaml", ".yml" };
+    private static readonly string[] KubeJsExtensions =
+        { ".cfg", ".js", ".json", ".json5", ".lang", ".mcmeta", ".md", ".nbt", ".ogg", ".png", ".properties", ".snbt", ".toml", ".txt", ".yaml", ".yml", ".zs" };
+    private static readonly string[] TaczExtensions =
+        { ".bbmodel", ".geo", ".json", ".json5", ".lua", ".mcmeta", ".md", ".obj", ".ogg", ".png", ".snbt", ".toml", ".txt", ".zip" };
     private static bool ValidName(string name) =>
         name != null && name.Length <= 200 && name != "." && name != ".." &&
         !name.StartsWith(".", StringComparison.Ordinal) &&
@@ -111,12 +122,16 @@ internal sealed class Installer
                 parts.Length == 2 && extension.Equals(".zip", StringComparison.OrdinalIgnoreCase),
             "config" or "defaultconfigs" => parts.Length >= 2 &&
                 ConfigExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase),
+            "kubejs" => parts.Length >= 2 &&
+                KubeJsExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase),
+            "tacz" => parts.Length >= 2 &&
+                TaczExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase),
             _ => false
         };
         if (!allowed) throw new InvalidDataException("Тип файла или папка запрещены для набора.");
         var normalized = string.Join("/", parts);
-        if (ForbiddenSegment.IsMatch(normalized))
-            throw new InvalidDataException("Файл содержит личные данные или данные мира.");
+        if (ForbiddenSegment.IsMatch(normalized) || ForbiddenPrefix.IsMatch(normalized))
+            throw new InvalidDataException("Файл содержит личные данные, кэш или данные мира.");
         return normalized;
     }
 
@@ -140,10 +155,12 @@ internal sealed class Installer
     internal static void Validate(Pack pack)
     {
         if (string.IsNullOrWhiteSpace(pack?.version) || pack.version.Length > 128 ||
-            pack.version.Any(char.IsControl) || pack.mods == null || pack.files?.Length > 2048 ||
-            pack.mods.Length + (pack.files?.Length ?? 0) + (pack.optionalGroups ?? Array.Empty<OptionalModGroup>()).Sum(g => g?.mods?.Length ?? 0) > 2048 ||
+            pack.version.Any(char.IsControl) || pack.mods == null || pack.files?.Length > MaxPackEntries ||
+            pack.mods.Length + (pack.files?.Length ?? 0) + (pack.optionalGroups ?? Array.Empty<OptionalModGroup>()).Sum(g => g?.mods?.Length ?? 0) > MaxPackEntries ||
             (pack.optionalGroups?.Length ?? 0) > 256)
             throw new InvalidDataException("Сервер вернул некорректное описание набора.");
+        if (pack.neoForgeVersion != null && !PackArchive.IsValidNeoForgeVersion(pack.neoForgeVersion))
+            throw new InvalidDataException("Некорректная версия NeoForge в наборе.");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var optionalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var groupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -177,7 +194,7 @@ internal sealed class Installer
     private static void ValidateEntry(Mod mod, bool isMod, HashSet<string> paths, ref long total)
     {
         if (mod == null || !ValidName(mod.name) ||
-            mod.size <= 0 || mod.size > 512L * 1024 * 1024 || (total += mod.size) > 4L * 1024 * 1024 * 1024 ||
+            mod.size <= 0 || mod.size > MaxFileBytes || (total += mod.size) > MaxTotalPackBytes ||
             !Regex.IsMatch(mod.sha256 ?? "", @"\A[a-fA-F0-9]{64}\z"))
             throw new InvalidDataException("Неверное имя, ссылка, размер или SHA-256 в наборе.");
         var path = RelativePath(mod, isMod);
@@ -440,7 +457,7 @@ internal sealed class Installer
         if (receipt == null || !PackArchive.IsValidExportId(receipt.ExportId) ||
             !PackArchive.IsValidExportMarkerName(receipt.MarkerFileName) ||
             receipt.MarkerFileName != PackArchive.ExportMarkerPrefix + receipt.ExportId ||
-            receipt.Files == null || receipt.Files.Count > 2048)
+            receipt.Files == null || receipt.Files.Count > MaxPackEntries)
             throw new InvalidDataException("Некорректная запись экспорта сборки.");
         var matched = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var preservedModified = 0;

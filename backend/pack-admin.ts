@@ -1,21 +1,61 @@
 import {createHash} from 'node:crypto'
-import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
+import {createReadStream,existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
+import {open} from 'node:fs/promises'
 import {basename,join} from 'node:path'
 import {actor,check,json,now,Problem,type Routes,type Store} from './core'
 import {validatePackDependencies} from './pack-dependencies'
-import {readArchiveFiles} from './pack-zip'
+import {
+  isApprovedPackPrefix,
+  isMediaChatJarPath,
+  isSafePackFolderName,
+  kindForPackPath,
+  normalizePackPath,
+  parseLooseResourcepackEntry,
+  safePackPath,
+  stripInstancePrefix,
+  type PackKind,
+} from './pack-paths'
+import {withArchiveFile,writeZipToFile,type ArchiveFile} from './pack-zip'
+import {
+  applyItemVersion,
+  applyPackwizDescriptor,
+  extractPackwizDescriptors,
+  getEnrichmentStatus,
+  listItemVersions,
+  registerPlatformStore,
+  runPlatformEnrichment,
+  schedulePlatformEnrichment,
+  type PackwizDescriptor,
+  type PlatformDeps,
+} from './pack-platform'
 
 const MAX_FILE=512*1024*1024
-const MAX_ARCHIVE=512*1024*1024
-const MAX_UNCOMPRESSED=1024**3
+const MAX_ARCHIVE=2*1024**3
+const MAX_UNCOMPRESSED=4*1024**3
 const MAX_TOTAL_PACK=4*1024**3
-const MAX_ITEMS=2048
+const MAX_ITEMS=16384
+const MAX_ARCHIVE_ENTRIES=25000
+const MAX_RESOURCEPACK_ENTRIES=5000
 const MAX_NOTE=240
 const MODRINTH_API='https://api.modrinth.com/v2'
 const MODRINTH_UA='MediaChat/0.1'
 const HASH_BATCH=100
 const TARGET_GAME='1.21.1'
 const TARGET_LOADER='neoforge'
+export const DEFAULT_NEOFORGE_VERSION='21.1.268'
+const isNeoForgeVersion=(value:unknown):value is string=>typeof value==='string'&&/^21\.1\.(?:0|[1-9]\d{0,4})(?:-beta)?$/.test(value)
+const recommendedNeoForge=(value:unknown)=>isNeoForgeVersion(value)?value:DEFAULT_NEOFORGE_VERSION
+
+async function applyDiskDescriptor(item:Item,descriptor:PackwizDescriptor|undefined,path:string){
+  if(!descriptor)return
+  let sha1:string|undefined
+  if(descriptor.hashFormat==='sha1'||descriptor.curseforge&&descriptor.hashFormat&&descriptor.hashFormat!=='md5'){
+    const hash=createHash('sha1')
+    for await(const chunk of createReadStream(path))hash.update(chunk)
+    sha1=hash.digest('hex')
+  }
+  applyPackwizDescriptor(item,descriptor,{sha1})
+}
 
 type Kind='mod'|'config'|'resourcepack'|'shader'
 export type ReleaseChannel='stable'|'test'
@@ -48,6 +88,7 @@ type State={
   revision:number
   publishedRevision:number
   publishedVersion:string|null
+  neoForgeVersion?:string
   items:Item[]
   published:PublishedItem[]
   optionalGroups?:OptionalGroup[]
@@ -90,6 +131,7 @@ type ReleaseRow={
   id:string
   channel:ReleaseChannel
   version:string
+  neoForgeVersion:string|null
   revision:number
   manifest:string
   note:string
@@ -105,6 +147,7 @@ type ReleaseSummary={
   id:string
   channel:ReleaseChannel
   version:string
+  neoForgeVersion:string
   revision:number
   note:string
   fileCount:number
@@ -118,6 +161,7 @@ type ChannelSummary={
   channel:ReleaseChannel
   activeReleaseId:string|null
   version:string|null
+  neoForgeVersion:string|null
   revision:number|null
   fileCount:number
   totalSize:number
@@ -144,15 +188,10 @@ const digest=(bytes:Uint8Array,algorithm:'sha1'|'sha256'|'sha512')=>createHash(a
 const base=(s:Store)=>join(s.config.dir,'pack-build')
 const filesDir=(s:Store)=>join(base(s),'files')
 const statePath=(s:Store)=>join(base(s),'state.json')
-const isMediaChatJar=(path:string)=>path.replaceAll('\\','/').toLowerCase()==='mods/mediachat.jar'
+const isMediaChatJar=isMediaChatJarPath
 const isUuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 const validGroupName=(value:unknown):value is string=>typeof value==='string'&&value.length<=80&&value.trim().length>0&&!/[\x00-\x1f\x7f]/.test(value)
-const approvedPrefix=(path:string)=>
-  path.startsWith('mods/')||
-  path.startsWith('config/')||
-  path.startsWith('defaultconfigs/')||
-  path.startsWith('resourcepacks/')||
-  path.startsWith('shaderpacks/')
+const approvedPrefix=isApprovedPackPrefix
 
 function readState(s:Store):State{
   const file=statePath(s)
@@ -165,22 +204,75 @@ function saveState(s:Store,state:State){
   writeFileSync(tmp,JSON.stringify(state),{flag:'wx'})
   renameSync(tmp,statePath(s))
 }
-function kindFor(path:string):Kind{
-  const normalized=path.replaceAll('\\','/')
-  return normalized.startsWith('mods/')?'mod':normalized.startsWith('resourcepacks/')?'resourcepack':normalized.startsWith('shaderpacks/')?'shader':'config'
+const kindFor=(path:string):Kind=>kindForPackPath(path) as PackKind
+const safePath=(value:string,kind:Kind)=>safePackPath(value,kind)
+function commitBlobFile(s:Store,tmpPath:string,sha256:string){
+  const dir=filesDir(s);mkdirSync(dir,{recursive:true})
+  const target=join(dir,sha256)
+  if(existsSync(target)){
+    try{unlinkSync(tmpPath)}catch{}
+    return target
+  }
+  try{renameSync(tmpPath,target)}catch(error){
+    try{unlinkSync(tmpPath)}catch{}
+    if(!existsSync(target))throw error
+  }
+  return target
 }
-function safePath(value:string,kind:Kind){
-  const path=value.replaceAll('\\','/')
-  check(path.length<=240&&!path.startsWith('/')&&!/^[a-z]:/i.test(path)&&!path.split('/').some(part=>!part||part==='.'||part==='..'||/[. ]$/.test(part)||/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part)),'Недопустимый путь файла.')
-  const component='[\\p{L}\\p{Nd}_+.,()\\[\\] -]+'
-  check((kind==='mod'&&new RegExp('^mods/'+component+'\\.jar$','iu').test(path))||
-    (kind==='config'&&new RegExp('^(?:config|defaultconfigs)/'+component+'(?:/'+component+')*\\.(?:toml|json|cfg|properties|yml|yaml|txt)$','iu').test(path))||
-    (kind==='resourcepack'&&new RegExp('^resourcepacks/'+component+'\\.zip$','iu').test(path))||
-    (kind==='shader'&&new RegExp('^shaderpacks/'+component+'\\.zip$','iu').test(path)),
-    'Разрешены mods/*.jar, безопасные config/ и defaultconfigs/, resourcepacks/*.zip и shaderpacks/*.zip.')
-  const lower=path.toLowerCase()
-  check(!/(^|\/)(?:options\.txt|servers\.dat|usercache\.json|launcher_profiles\.json|logs?|saves|screenshots|journeymap|xaero|auth|token|password|account)(\/|$)/i.test(lower),'Файл содержит личные данные или данные мира.')
-  return path
+function makeItemFromMeta(path:string,meta:{size:number,sha256:string,sha512:string},source:Item['source']='upload',extra:Partial<Item>={}):Item{
+  const kind=kindFor(path),filename=basename(path)
+  return {id:crypto.randomUUID(),path,name:filename,filename,kind,source,sha256:meta.sha256,sha512:meta.sha512,size:meta.size,updatedAt:now(),url:'/api/pack/files/'+meta.sha256,...extra}
+}
+async function stageStreamToFile(stream:ReadableStream<Uint8Array>,destPath:string,maxBytes:number,expectedBytes?:number):Promise<number>{
+  const handle=await open(destPath,'wx')
+  const reader=stream.getReader()
+  let written=0
+  try{
+    while(true){
+      const {done,value}=await reader.read()
+      if(done)break
+      if(!value||!value.byteLength)continue
+      written+=value.byteLength
+      if(written>maxBytes||(expectedBytes!==undefined&&written>expectedBytes)){
+        await reader.cancel().catch(()=>{})
+        throw new Problem(written>maxBytes?413:400,written>maxBytes?'Нужен ZIP или mrpack размером до 2 ГиБ.':'Размер тела запроса не совпадает с Content-Length.')
+      }
+      let offset=0
+      while(offset<value.byteLength){
+        const {bytesWritten}=await handle.write(value,offset,value.byteLength-offset)
+        check(bytesWritten>0,'Не удалось записать временный файл архива.',500)
+        offset+=bytesWritten
+      }
+    }
+    if(expectedBytes!==undefined&&written!==expectedBytes){
+      throw new Problem(400,'Размер тела запроса не совпадает с Content-Length.')
+    }
+    return written
+  }finally{
+    await handle.close().catch(()=>{})
+  }
+}
+function parseMmcPackNeoForge(text:string):string|undefined{
+  let parsed:unknown
+  try{parsed=JSON.parse(text)}catch{return undefined}
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return undefined
+  const components=(parsed as {components?:unknown}).components
+  if(!Array.isArray(components))return undefined
+  let mcVersion:string|undefined
+  let neoForgeVersion:string|undefined
+  let otherLoader:string|undefined
+  for(const comp of components){
+    if(!comp||typeof comp!=='object'||Array.isArray(comp))continue
+    const {uid,version}=comp as {uid?:unknown,version?:unknown}
+    if(typeof uid!=='string'||typeof version!=='string')continue
+    if(uid==='net.minecraft')mcVersion=version.trim()
+    else if(uid==='net.neoforged')neoForgeVersion=version.trim()
+    else if(uid==='net.fabricmc.fabric-loader'||uid==='org.quiltmc.quilt-loader'||uid==='net.minecraftforge')otherLoader=uid
+  }
+  if(mcVersion)check(mcVersion===TARGET_GAME,'Сборка должна быть для Minecraft '+TARGET_GAME+'.',422)
+  if(otherLoader)throw new Problem(422,'Поддерживается только загрузчик NeoForge.')
+  if(mcVersion&&!neoForgeVersion)throw new Problem(422,'В mmc-pack.json не найден NeoForge.')
+  return isNeoForgeVersion(neoForgeVersion)?neoForgeVersion:undefined
 }
 function writeBlob(s:Store,bytes:Uint8Array,sha256:string){
   const dir=filesDir(s);mkdirSync(dir,{recursive:true})
@@ -513,6 +605,7 @@ CREATE TABLE IF NOT EXISTS pack_releases(
   id text PRIMARY KEY,
   channel text NOT NULL CHECK(channel IN ('stable','test')),
   version text NOT NULL,
+  neoForgeVersion text,
   revision integer NOT NULL,
   manifest text NOT NULL,
   note text NOT NULL DEFAULT '',
@@ -536,6 +629,8 @@ CREATE TABLE IF NOT EXISTS pack_channel_access(
   updatedAt text NOT NULL,
   updatedBy text
 );`)
+  if(!dbAll<{name:string}>(s,'PRAGMA table_info(pack_releases)').some(column=>column.name==='neoForgeVersion'))
+    s.db.exec('ALTER TABLE pack_releases ADD COLUMN neoForgeVersion text')
   migrateLegacyStable(s)
   initializedStores.add(s)
 }
@@ -543,7 +638,7 @@ function activeReleaseFor(s:Store,channel:ReleaseChannel):ReleaseRow|null{
   ensureChannelTables(s)
   return dbOne<ReleaseRow>(
     s,
-    'SELECT r.id,r.channel,r.version,r.revision,r.manifest,r.note,r.seq,r.createdAt,r.createdBy FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
+    'SELECT r.id,r.channel,r.version,r.neoForgeVersion,r.revision,r.manifest,r.note,r.seq,r.createdAt,r.createdBy FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
     channel
   )
 }
@@ -581,7 +676,7 @@ function buildChannelsState(s:Store,state:State){
   )
   const releaseRows=dbAll<ReleaseMetaRow>(
     s,
-    'SELECT id,channel,version,revision,note,seq,itemCount,totalSize,createdAt,createdBy FROM pack_releases ORDER BY seq DESC,createdAt DESC'
+    'SELECT id,channel,version,neoForgeVersion,revision,note,seq,itemCount,totalSize,createdAt,createdBy FROM pack_releases ORDER BY seq DESC,createdAt DESC'
   )
   const accessRows=dbAll<{userId:string,name:string,email:string,linked:number,channel:ReleaseChannel,updatedAt:string,updatedBy:string|null}>(
     s,
@@ -602,6 +697,7 @@ function buildChannelsState(s:Store,state:State){
       channel,
       activeReleaseId:active?.id??null,
       version:active?.version??null,
+      neoForgeVersion:active?recommendedNeoForge(active.neoForgeVersion):null,
       revision:active?.revision??null,
       fileCount:active?.itemCount??0,
       totalSize:active?.totalSize??0,
@@ -619,6 +715,7 @@ function buildChannelsState(s:Store,state:State){
     id:row.id,
     channel:row.channel,
     version:row.version,
+    neoForgeVersion:recommendedNeoForge(row.neoForgeVersion),
     revision:row.revision,
     note:row.note,
     fileCount:row.itemCount,
@@ -640,7 +737,7 @@ function buildChannelsState(s:Store,state:State){
   return {channels:{stable,test},releases,testAccess}
 }
 const snapshot=(s:Store,state:State)=>({
-  version:state.publishedVersion??'',revision:state.revision,
+  version:state.publishedVersion??'',revision:state.revision,neoForgeVersion:recommendedNeoForge(state.neoForgeVersion),
   status:state.publishedVersion&&state.revision===state.publishedRevision?'published':'draft',
   items:state.items,issues:[],bundled:!state.items.some(i=>isMediaChatJar(i.path)),
   optionalGroups:state.optionalGroups??[],
@@ -662,17 +759,36 @@ function findServerMediaChatJar(s:Store){
   const bundled=join(import.meta.dir,'..','build','libs','mediachat.jar')
   return existsSync(bundled)?bundled:null
 }
-function published(s:Store,userId?:string){
-  const {release}=resolveActiveRelease(s,userId,activeReleaseFor)
-  if(release)return parseReleaseManifest(release.manifest)
-  return []
+const downloadIndexes=new WeakMap<Store,Map<string,Map<string,PublishedItem>>>()
+
+function releaseDownloadIndex(s:Store,id:string){
+  let releases=downloadIndexes.get(s)
+  if(!releases){
+    releases=new Map()
+    downloadIndexes.set(s,releases)
+  }
+  const cached=releases.get(id)
+  if(cached){
+    releases.delete(id)
+    releases.set(id,cached)
+    return cached
+  }
+  const release=dbOne<{manifest:string}>(s,'SELECT manifest FROM pack_releases WHERE id=?',id)
+  if(!release)return null
+  const files=new Map<string,PublishedItem>()
+  for(const entry of parseReleaseManifest(release.manifest)){
+    if(!files.has(entry.sha256))files.set(entry.sha256,entry)
+  }
+  if(releases.size>=4)releases.delete(releases.keys().next().value!)
+  releases.set(id,files)
+  return files
 }
 export function publishedPack(s:Store,userId?:string){
   const {assigned,effective,release}=resolveActiveRelease(s,userId,activeReleaseFor)
   if(!release)return null
-  return {version:release.version,channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
+  return {version:release.version,neoForgeVersion:recommendedNeoForge(release.neoForgeVersion),channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
 }
-export function effectivePackRelease(s:Store,userId:string){
+export function effectivePackRelease(s:Store,userId?:string){
   return resolveActiveRelease(s,userId,(store,channel)=>dbOne<{id:string,version:string}>(
     store,
     'SELECT r.id,r.version FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
@@ -701,6 +817,18 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
   const draft=(state:State)=>snapshot(s,state)
   route('GET','/api/pack/admin',req=>{
     requireAdmin(req);const state=readState(s)
+    return draft(state)
+  })
+  route('POST','/api/pack/admin/loader',async req=>{
+    const user=requireAdmin(req),body=await json(req),state=readState(s)
+    check(body.revision===state.revision,'Черновик изменился. Обновите список файлов.',409)
+    const version=typeof body.neoForgeVersion==='string'?body.neoForgeVersion.trim():null
+    check(isNeoForgeVersion(version),'Укажите версию NeoForge 21.1.x для Minecraft 1.21.1.')
+    if(state.neoForgeVersion===version)return draft(state)
+    state.neoForgeVersion=version
+    state.revision+=1
+    saveState(s,state)
+    s.audit(user.id,'pack.loader',version)
     return draft(state)
   })
   route('POST','/api/pack/admin/optional-groups',async req=>{
@@ -740,6 +868,7 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       item=makeItem(s,path,bytes)
     }
     const state=readState(s);put(state,item);saveState(s,state);s.audit(user.id,'pack.item.add',path)
+    if(item.kind==='mod')schedulePlatformEnrichment(s,[item.id])
     return draft(state)
   })
   route('DELETE','/api/pack/admin/item/:id',(req,{id})=>{
@@ -751,118 +880,275 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
   })
   route('POST','/api/pack/admin/import',async req=>{
     const user=requireAdmin(req)
-    const form=await req.formData(),file=form.get('file')
-    check(file instanceof File&&file.size>0&&file.size<=MAX_ARCHIVE,'Нужен ZIP или mrpack размером до 512 МиБ.',413)
-    const mode=String(form.get('mode')||'merge')
-    check(mode==='merge'||mode==='replace','Недопустимый режим импорта.')
-    const data=new Uint8Array(await file.arrayBuffer())
-    const files=await readArchiveFiles(data,{
-      maxArchiveBytes:MAX_ARCHIVE,
-      maxFileBytes:MAX_FILE,
-      maxUncompressedBytes:MAX_UNCOMPRESSED,
-      maxEntries:MAX_ITEMS*3,
-    })
+    const tmpDir=join(base(s),'tmp')
+    mkdirSync(tmpDir,{recursive:true})
+    const stagingPath=join(tmpDir,'import-'+crypto.randomUUID()+'.archive')
+    const contentType=req.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()||''
+    let mode='merge'
+    let stagedSize=0
 
-    type OverrideCandidate={path:string,file:{size:number,bytes():Promise<Uint8Array>}}
-    const baseOverrides=new Map<string,OverrideCandidate>()
-    const clientOverrides=new Map<string,OverrideCandidate>()
-    const mrpack=files.get('modrinth.index.json')
-
-    for(const [name,blob] of files){
-      const normalized=name.replaceAll('\\','/')
-      if(normalized==='modrinth.index.json')continue
-      let target:Map<string,OverrideCandidate>=baseOverrides
-      let candidate=normalized
-      if(normalized.startsWith('client-overrides/')){
-        candidate=normalized.slice('client-overrides/'.length)
-        target=clientOverrides
-      }else if(normalized.startsWith('overrides/')){
-        candidate=normalized.slice('overrides/'.length)
-        target=baseOverrides
-      }else if(mrpack){
-        continue
-      }
-      if(!approvedPrefix(candidate))continue
-      let safe:string
-      try{safe=safePath(candidate,kindFor(candidate))}catch{continue}
-      if(isMediaChatJar(safe))continue
-      check(blob.size<=MAX_FILE,'Файл архива превышает лимит.',413)
-      target.set(safe.toLowerCase(),{path:safe,file:blob})
-    }
-
-    const finalItems=new Map<string,Item>()
-    let totalBytes=0
-
-    if(mrpack){
-      let index:MrpackIndex
-      try{index=JSON.parse(await mrpack.text()) as MrpackIndex}catch{throw new Problem(400,'Некорректный modrinth.index.json.')}
-      check(index.formatVersion===undefined||index.formatVersion===1,'Неподдерживаемая версия формата mrpack.',422)
-      check(index.game==='minecraft'&&index.dependencies?.minecraft===TARGET_GAME&&typeof index.dependencies?.neoforge==='string'&&index.dependencies.neoforge.length>0,'mrpack должен быть для Minecraft 1.21.1 и NeoForge.',422)
-      check(!index.files||Array.isArray(index.files),'Некорректный список файлов в modrinth.index.json.',400)
-      const list=index.files||[]
-      check(list.length<=MAX_ITEMS,'В mrpack слишком много файлов.',413)
-
-      type PlannedDownload={safe:string,url:string,sha512:string,sha1:string,fileSize?:number}
-      const planned:PlannedDownload[]=[]
-      let plannedBytes=0
-      for(const entry of list){
-        if(entry.env?.client==='unsupported')continue
-        const raw=String(entry.path||'').replaceAll('\\','/')
-        if(!approvedPrefix(raw))continue
-        let safe:string
-        try{safe=safePath(raw,kindFor(raw))}catch{continue}
-        if(isMediaChatJar(safe))continue
-        check(isSha512(entry.hashes?.sha512),'Для файла mrpack отсутствует корректный хеш SHA-512.',422)
-        check(isSha1(entry.hashes?.sha1),'Для файла mrpack отсутствует корректный хеш SHA-1.',422)
-        if(entry.fileSize!==undefined){
-          check(Number.isSafeInteger(entry.fileSize)&&entry.fileSize>0&&entry.fileSize<=MAX_FILE,'Файл mrpack превышает лимит.',413)
-          plannedBytes+=entry.fileSize
-          check(plannedBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 1 ГиБ.',413)
+    try{
+      if(contentType==='multipart/form-data'){
+        const rawLen=req.headers.get('content-length')
+        if(rawLen!==null){
+          check(/^\d+$/.test(rawLen.trim()),'Некорректный заголовок Content-Length.',400)
+          const declared=Number(rawLen.trim())
+          check(Number.isSafeInteger(declared)&&declared>0&&declared<=MAX_ARCHIVE+4*1024*1024,'Нужен ZIP или mrpack размером до 2 ГиБ.',413)
         }
-        const matchedUrl=entry.downloads?.map(tryModrinthUrl).find((u):u is URL=>u!==null)
-        check(matchedUrl,'Для файла mrpack отсутствует разрешенная ссылка Modrinth.',422)
-        const key=safe.toLowerCase()
-        if(clientOverrides.has(key)||baseOverrides.has(key))continue
-        planned.push({safe,url:matchedUrl.href,sha512:entry.hashes.sha512.toLowerCase(),sha1:entry.hashes.sha1.toLowerCase(),fileSize:entry.fileSize})
+        const form=await req.formData(),file=form.get('file')
+        check(file instanceof File&&file.size>0&&file.size<=MAX_ARCHIVE,'Нужен ZIP или mrpack размером до 2 ГиБ.',413)
+        mode=String(form.get('mode')||'merge')
+        check(mode==='merge'||mode==='replace','Недопустимый режим импорта.')
+        stagedSize=await stageStreamToFile(file.stream(),stagingPath,MAX_ARCHIVE,file.size)
+      }else if(contentType==='application/zip'||contentType==='application/octet-stream'||contentType==='application/x-modrinth-modpack+zip'){
+        const rawLen=req.headers.get('content-length')
+        check(rawLen!==null&&/^\d+$/.test(rawLen.trim()),'Укажите заголовок Content-Length для загрузки архива.',411)
+        const declared=Number(rawLen.trim())
+        check(Number.isSafeInteger(declared)&&declared>0&&declared<=MAX_ARCHIVE,'Нужен ZIP или mrpack размером до 2 ГиБ.',413)
+        mode=new URL(req.url).searchParams.get('mode')||'merge'
+        check(mode==='merge'||mode==='replace','Недопустимый режим импорта.')
+        check(req.body,'Отсутствует тело запроса.',400)
+        stagedSize=await stageStreamToFile(req.body,stagingPath,MAX_ARCHIVE,declared)
+      }else{
+        throw new Problem(415,'Ожидается application/zip, application/octet-stream или multipart/form-data.')
       }
+      check(stagedSize>0&&stagedSize<=MAX_ARCHIVE,'Нужен ZIP или mrpack размером до 2 ГиБ.',413)
 
-      const downloaded=await mapLimit(planned,4,async entry=>{
-        const {bytes,url}=await downloadModrinth(entry.url,entry.sha512,entry.sha1)
-        if(entry.fileSize!==undefined)check(bytes.byteLength===entry.fileSize,'Размер файла mrpack не совпадает.',422)
-        return {entry,bytes,url}
+      const imported=await withArchiveFile(stagingPath,{
+        maxArchiveBytes:MAX_ARCHIVE,
+        maxFileBytes:MAX_FILE,
+        maxUncompressedBytes:MAX_UNCOMPRESSED,
+        maxEntries:MAX_ARCHIVE_ENTRIES,
+      },async files=>{
+        type OverrideCandidate={path:string,file:ArchiveFile}
+        const baseOverrides=new Map<string,OverrideCandidate>()
+        const clientOverrides=new Map<string,OverrideCandidate>()
+        const looseBase=new Map<string,{folder:string,entries:Map<string,{name:string,file:ArchiveFile}>}>()
+        const looseClient=new Map<string,{folder:string,entries:Map<string,{name:string,file:ArchiveFile}>}>()
+        const mrpack=files.get('modrinth.index.json')
+        const mmcPack=!mrpack?files.get('mmc-pack.json'):undefined
+        let suggestedNeoForgeVersion:string|undefined
+
+        if(mmcPack&&mmcPack.size>0&&mmcPack.size<=1024*1024){
+          suggestedNeoForgeVersion=parseMmcPackNeoForge(await mmcPack.text())
+        }
+
+        const recordLoose=(target:Map<string,{folder:string,entries:Map<string,{name:string,file:ArchiveFile}>}>,folder:string,rel:string,file:ArchiveFile)=>{
+          if(!isSafePackFolderName(folder))return
+          const key=folder.toLowerCase()
+          let group=target.get(key)
+          if(!group){group={folder,entries:new Map()};target.set(key,group)}
+          check(file.size<=MAX_FILE,'Файл архива превышает лимит.',413)
+          group.entries.set(rel.toLowerCase(),{name:rel,file})
+        }
+
+        for(const [name,blob] of files){
+          const normalized=normalizePackPath(name)
+          if(normalized==='modrinth.index.json'||normalized==='mmc-pack.json')continue
+          let target=baseOverrides
+          let looseTarget=looseBase
+          let candidate=normalized
+          if(normalized.startsWith('client-overrides/')){
+            candidate=normalized.slice('client-overrides/'.length)
+            target=clientOverrides
+            looseTarget=looseClient
+          }else if(normalized.startsWith('overrides/')){
+            candidate=normalized.slice('overrides/'.length)
+            target=baseOverrides
+            looseTarget=looseBase
+          }else if(mrpack){
+            continue
+          }else{
+            candidate=stripInstancePrefix(normalized)
+          }
+
+          if(!approvedPrefix(candidate))continue
+          const loose=parseLooseResourcepackEntry(candidate)
+          if(loose){
+            recordLoose(looseTarget,loose.folder,loose.rel,blob)
+            continue
+          }
+          let safe:string
+          try{safe=safePath(candidate,kindFor(candidate))}catch{continue}
+          if(isMediaChatJar(safe))continue
+          check(blob.size<=MAX_FILE,'Файл архива превышает лимит.',413)
+          if(blob.size===0)continue
+          target.set(safe.toLowerCase(),{path:safe,file:blob})
+        }
+
+        const finalItems=new Map<string,Item>()
+        const descriptors=await extractPackwizDescriptors(files)
+        let totalBytes=0
+
+        if(mrpack){
+          let index:MrpackIndex
+          try{index=JSON.parse(await mrpack.text()) as MrpackIndex}catch{throw new Problem(400,'Некорректный modrinth.index.json.')}
+          check(index.formatVersion===undefined||index.formatVersion===1,'Неподдерживаемая версия формата mrpack.',422)
+          check(index.game==='minecraft'&&index.dependencies?.minecraft===TARGET_GAME&&typeof index.dependencies?.neoforge==='string'&&index.dependencies.neoforge.length>0,'mrpack должен быть для Minecraft 1.21.1 и NeoForge.',422)
+          const rawNeoForge=index.dependencies.neoforge.trim()
+          if(/^[A-Za-z0-9._+-]{1,64}$/.test(rawNeoForge))suggestedNeoForgeVersion=rawNeoForge
+          check(!index.files||Array.isArray(index.files),'Некорректный список файлов в modrinth.index.json.',400)
+          const list=index.files||[]
+          check(list.length<=MAX_ITEMS,'В mrpack слишком много файлов.',413)
+
+          type PlannedDownload={safe:string,url:string,sha512:string,sha1:string,fileSize?:number}
+          const planned:PlannedDownload[]=[]
+          let plannedBytes=0
+          for(const entry of list){
+            if(entry.env?.client==='unsupported')continue
+            const raw=normalizePackPath(String(entry.path||''))
+            if(!approvedPrefix(raw))continue
+            let safe:string
+            try{safe=safePath(raw,kindFor(raw))}catch{continue}
+            if(isMediaChatJar(safe))continue
+            check(isSha512(entry.hashes?.sha512),'Для файла mrpack отсутствует корректный хеш SHA-512.',422)
+            check(isSha1(entry.hashes?.sha1),'Для файла mrpack отсутствует корректный хеш SHA-1.',422)
+            if(entry.fileSize!==undefined){
+              check(Number.isSafeInteger(entry.fileSize)&&entry.fileSize>0&&entry.fileSize<=MAX_FILE,'Файл mrpack превышает лимит.',413)
+              plannedBytes+=entry.fileSize
+              check(plannedBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 4 ГиБ.',413)
+            }
+            const matchedUrl=entry.downloads?.map(tryModrinthUrl).find((u):u is URL=>u!==null)
+            check(matchedUrl,'Для файла mrpack отсутствует разрешенная ссылка Modrinth.',422)
+            const key=safe.toLowerCase()
+            if(clientOverrides.has(key)||baseOverrides.has(key))continue
+            planned.push({safe,url:matchedUrl.href,sha512:entry.hashes.sha512.toLowerCase(),sha1:entry.hashes.sha1.toLowerCase(),fileSize:entry.fileSize})
+          }
+
+          const downloaded=await mapLimit(planned,4,async entry=>{
+            const {bytes,url}=await downloadModrinth(entry.url,entry.sha512,entry.sha1)
+            if(entry.fileSize!==undefined)check(bytes.byteLength===entry.fileSize,'Размер файла mrpack не совпадает.',422)
+            return {entry,bytes,url}
+          })
+          for(const {entry,bytes,url} of downloaded){
+            totalBytes+=bytes.byteLength
+            check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 4 ГиБ.',413)
+            finalItems.set(entry.safe.toLowerCase(),makeItem(s,entry.safe,bytes,'modrinth',{sourceUrl:url,modrinthUrl:url}))
+          }
+        }
+
+        const mergedOverrides=new Map<string,OverrideCandidate>()
+        for(const [key,candidate] of baseOverrides)mergedOverrides.set(key,candidate)
+        for(const [key,candidate] of clientOverrides)mergedOverrides.set(key,candidate)
+
+        for(const [key,candidate] of mergedOverrides){
+          check(finalItems.size<MAX_ITEMS||finalItems.has(key),'В сборке слишком много файлов.',413)
+          if(candidate.file.extractTo){
+            const tmpExtract=join(tmpDir,'entry-'+crypto.randomUUID())
+            try{
+              const meta=await candidate.file.extractTo(tmpExtract,MAX_FILE)
+              if(!meta.size||meta.size>MAX_FILE){
+                try{unlinkSync(tmpExtract)}catch{}
+                continue
+              }
+              totalBytes+=meta.size
+              check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 4 ГиБ.',413)
+              const blobPath=commitBlobFile(s,tmpExtract,meta.sha256)
+              const item=makeItemFromMeta(candidate.path,meta,'upload')
+              if(item.kind==='mod')await applyDiskDescriptor(item,descriptors.get(key),blobPath)
+              finalItems.set(key,item)
+            }catch(error){
+              try{unlinkSync(tmpExtract)}catch{}
+              throw error
+            }
+          }else{
+            const bytes=await candidate.file.bytes()
+            if(!bytes.length||bytes.length>MAX_FILE)continue
+            totalBytes+=bytes.byteLength
+            check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 4 ГиБ.',413)
+            const item=makeItem(s,candidate.path,bytes,'upload')
+            const descriptor=item.kind==='mod'?descriptors.get(key):undefined
+            if(descriptor)applyPackwizDescriptor(item,descriptor,bytes)
+            finalItems.set(key,item)
+          }
+        }
+
+        const mergedLoose=new Map<string,{folder:string,entries:Map<string,{name:string,file:ArchiveFile}>}>()
+        for(const [key,group] of looseBase){
+          mergedLoose.set(key,{folder:group.folder,entries:new Map(group.entries)})
+        }
+        for(const [key,group] of looseClient){
+          const existing=mergedLoose.get(key)
+          if(!existing){
+            mergedLoose.set(key,{folder:group.folder,entries:new Map(group.entries)})
+          }else{
+            for(const [ek,ev] of group.entries)existing.entries.set(ek,ev)
+          }
+        }
+
+        const packedResourcepacks:string[]=[]
+        for(const [,group] of mergedLoose){
+          if(!group.entries.has('pack.mcmeta'))continue
+          const zipPath='resourcepacks/'+group.folder+'.zip'
+          const zipKey=zipPath.toLowerCase()
+          if(mergedOverrides.has(zipKey)||finalItems.has(zipKey))continue
+          let safe:string
+          try{safe=safePath(zipPath,'resourcepack')}catch{continue}
+          check(finalItems.size<MAX_ITEMS,'В сборке слишком много файлов.',413)
+          const tmpZip=join(tmpDir,'rp-'+crypto.randomUUID()+'.zip')
+          try{
+            const meta=await writeZipToFile([...group.entries.values()],tmpZip,{
+              maxEntries:MAX_RESOURCEPACK_ENTRIES,
+              maxUncompressedBytes:MAX_FILE,
+            })
+            check(meta.size>0&&meta.size<=MAX_FILE,'Собранный ресурс-пак превышает лимит.',413)
+            totalBytes+=meta.size
+            check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 4 ГиБ.',413)
+            commitBlobFile(s,tmpZip,meta.sha256)
+            finalItems.set(zipKey,makeItemFromMeta(safe,meta,'upload'))
+            packedResourcepacks.push(safe)
+          }catch(error){
+            try{unlinkSync(tmpZip)}catch{}
+            throw error
+          }
+        }
+
+        const entries=[...finalItems.values()]
+        check(entries.length>0,'В архиве нет подходящих файлов сборки.')
+        check(entries.length<=MAX_ITEMS,'В сборке слишком много файлов.',413)
+        return {entries,suggestedNeoForgeVersion,packedResourcepacks}
       })
-      for(const {entry,bytes,url} of downloaded){
-        totalBytes+=bytes.byteLength
-        check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 1 ГиБ.',413)
-        finalItems.set(entry.safe.toLowerCase(),makeItem(s,entry.safe,bytes,'modrinth',{sourceUrl:url,modrinthUrl:url}))
+
+      const state=readState(s)
+      const byPath=new Map<string,Item>()
+      if(mode==='replace'){
+        for(const group of state.optionalGroups??[])group.modIds=[]
+      }else{
+        for(const old of state.items)byPath.set(old.path.toLowerCase(),old)
       }
+      const optionalModIds=new Set<string>()
+      for(const group of state.optionalGroups??[]){
+        for(const modId of group.modIds)optionalModIds.add(modId)
+      }
+      for(const item of imported.entries){
+        check(!isMediaChatJar(item.path),'MediaChat.jar управляется сервером и не заменяется через черновик.',403)
+        const key=item.path.toLowerCase()
+        const previous=byPath.get(key)
+        if(previous&&optionalModIds.has(previous.id))item.id=previous.id
+        byPath.set(key,item)
+      }
+      check(byPath.size<=MAX_ITEMS,'В сборке слишком много файлов.',413)
+      const mergedItems=[...byPath.values()]
+      const mergedSize=mergedItems.reduce((sum,item)=>sum+item.size,0)
+      check(mergedSize<=MAX_TOTAL_PACK,'Общий размер сборки не должен превышать 4 ГиБ.',413)
+      state.items=mergedItems
+      state.revision++
+      if(isNeoForgeVersion(imported.suggestedNeoForgeVersion)&&!state.neoForgeVersion){
+        state.neoForgeVersion=imported.suggestedNeoForgeVersion
+      }
+      saveState(s,state)
+      s.audit(user.id,'pack.import',String(imported.entries.length))
+      const importedModIds=imported.entries.filter(item=>item.kind==='mod').map(item=>item.id)
+      if(importedModIds.length)schedulePlatformEnrichment(s,importedModIds)
+      return {
+        ...draft(state),
+        imported:imported.entries.length,
+        ...(imported.suggestedNeoForgeVersion?{suggestedNeoForgeVersion:imported.suggestedNeoForgeVersion}:{}),
+        ...(imported.packedResourcepacks.length?{packedResourcepacks:imported.packedResourcepacks}:{}),
+      }
+    }finally{
+      try{unlinkSync(stagingPath)}catch{}
     }
-
-    const mergedOverrides=new Map<string,OverrideCandidate>()
-    for(const [key,candidate] of baseOverrides)mergedOverrides.set(key,candidate)
-    for(const [key,candidate] of clientOverrides)mergedOverrides.set(key,candidate)
-
-    for(const [key,candidate] of mergedOverrides){
-      const bytes=await candidate.file.bytes()
-      if(!bytes.length||bytes.length>MAX_FILE)continue
-      totalBytes+=bytes.byteLength
-      check(totalBytes<=MAX_UNCOMPRESSED,'Распакованный архив больше 1 ГиБ.',413)
-      finalItems.set(key,makeItem(s,candidate.path,bytes,'upload'))
-    }
-
-    const entries=[...finalItems.values()]
-    check(entries.length>0,'В архиве нет файлов mods/ или config/.')
-    check(entries.length<=MAX_ITEMS,'В сборке слишком много файлов.',413)
-
-    const state=readState(s)
-    if(mode==='replace'){
-      state.items=[]
-      for(const group of state.optionalGroups??[])group.modIds=[]
-    }
-    for(const item of entries)put(state,item)
-    saveState(s,state)
-    s.audit(user.id,'pack.import',String(entries.length))
-    return {...draft(state),imported:entries.length}
   })
   route('POST','/api/pack/admin/publish',async req=>{
     const user=requireAdmin(req),body=await json(req),version=String(body.version||'').trim()
@@ -913,8 +1199,8 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       const seq=(dbOne<{m:number|null}>(s,'SELECT max(seq) AS m FROM pack_releases')?.m??0)+1
       dbRun(
         s,
-        'INSERT INTO pack_releases(id,channel,version,revision,manifest,note,seq,itemCount,totalSize,createdAt,createdBy) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-        releaseId,channel,version,publishedRevision,manifestJson,note,seq,publishedItems.length,totalSize,timestamp,user.id
+        'INSERT INTO pack_releases(id,channel,version,neoForgeVersion,revision,manifest,note,seq,itemCount,totalSize,createdAt,createdBy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        releaseId,channel,version,recommendedNeoForge(state.neoForgeVersion),publishedRevision,manifestJson,note,seq,publishedItems.length,totalSize,timestamp,user.id
       )
       dbRun(s,'DELETE FROM pack_channels WHERE channel=?',channel)
       dbRun(s,'INSERT INTO pack_channels(channel,activeReleaseId,updatedAt,updatedBy) VALUES(?,?,?,?)',channel,releaseId,timestamp,user.id)
@@ -1038,163 +1324,55 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
     })
     s.audit(user.id,'pack.search',q.slice(0,100));return {hits}
   })
+  const platformDeps:PlatformDeps={
+    readState,
+    saveState:(store,next)=>saveState(store,next as State),
+    makeItem:(store,path,bytes,source,extra)=>makeItem(store,path,bytes,source,extra as Partial<Item>),
+    put:(state,item)=>put(state as State,item as Item),
+    readBlobBytes:(store,item)=>{
+      if(!isSha256(item.sha256))return null
+      const path=join(filesDir(store),item.sha256)
+      const stat=statSync(path,{throwIfNoEntry:false})
+      if(!stat?.isFile()||stat.size<=0||stat.size!==item.size)return null
+      try{return new Uint8Array(readFileSync(path))}catch{return null}
+    },
+    isMediaChatJar,
+  }
+  registerPlatformStore(s,platformDeps)
+  const optionalItemIds=async(req:Request)=>{
+    const contentType=req.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+    if(contentType!=='application/json')return undefined
+    const body=await json(req,64000)
+    if(body.itemIds===undefined)return undefined
+    check(Array.isArray(body.itemIds)&&body.itemIds.length<=MAX_ITEMS&&body.itemIds.every(id=>typeof id==='string'&&id.length>0),'Некорректный список itemIds.')
+    return body.itemIds as string[]
+  }
+  route('GET','/api/pack/admin/platform/status',req=>{
+    requireAdmin(req)
+    return getEnrichmentStatus(s)
+  })
+  route('POST','/api/pack/admin/platform/enrich',async req=>{
+    const user=requireAdmin(req)
+    const itemIds=await optionalItemIds(req)
+    const result=schedulePlatformEnrichment(s,itemIds)
+    s.audit(user.id,'pack.platform.enrich',itemIds?String(itemIds.length):'all')
+    return result
+  })
   route('POST','/api/pack/admin/update/check',async req=>{
     requireAdmin(req)
-    const initial=readState(s)
-    const targets=initial.items
-      .filter(item=>item.kind==='mod'&&!isMediaChatJar(item.path))
-      .map(item=>({
-        id:item.id,
-        path:item.path,
-        sha256:item.sha256,
-        sha512:item.sha512.toLowerCase(),
-        projectId:item.projectId,
-        versionId:item.versionId,
-      }))
-
-    if(!targets.length)return {revision:initial.revision,checked:0,updates:[]}
-
-    const uniqueHashes=[...new Set(targets.map(target=>target.sha512).filter(isSha512))]
-    const batches=batchArray(uniqueHashes,HASH_BATCH)
-
-    const exactMatches=new Map<string,ExactMatch>()
-    const versionFilesChecked=new Set<string>()
-    await mapLimit(batches,2,async batch=>{
-      const data=await modrinthPostJson<Record<string,ModrinthVersion>>('/version_files',{hashes:batch,algorithm:'sha512'})
-      if(!data)return
-      for(const h of batch)versionFilesChecked.add(h)
-      const allowed=new Set(batch)
-      for(const [rawHash,version] of Object.entries(data)){
-        const h=rawHash.toLowerCase()
-        if(!allowed.has(h))continue
-        const matched=matchExactJar(version,h)
-        if(matched)exactMatches.set(h,matched)
-      }
-    })
-
-    const latestByHash=new Map<string,ResolvedUpdate>()
-    const versionUpdatesChecked=new Set<string>()
-    await mapLimit(batches,2,async batch=>{
-      const data=await modrinthPostJson<Record<string,ModrinthVersion>>('/version_files/update',{
-        hashes:batch,
-        algorithm:'sha512',
-        loaders:[TARGET_LOADER],
-        game_versions:[TARGET_GAME],
-      })
-      if(!data)return
-      for(const h of batch)versionUpdatesChecked.add(h)
-      const allowed=new Set(batch)
-      for(const [rawHash,version] of Object.entries(data)){
-        const h=rawHash.toLowerCase()
-        if(!allowed.has(h))continue
-        const candidate=toUpdateCandidate(version)
-        if(!candidate)continue
-        const exact=exactMatches.get(h)
-        if(exact&&candidate.projectId&&candidate.projectId!==exact.projectId)continue
-        latestByHash.set(h,candidate)
-      }
-    })
-
-    const projectIdsToFetch=[...new Set(targets
-      .filter(target=>{
-        const exact=exactMatches.get(target.sha512)
-        const projectId=exact?.projectId||target.projectId
-        return Boolean(projectId)&&!latestByHash.has(target.sha512)
-      })
-      .map(target=>exactMatches.get(target.sha512)?.projectId||target.projectId!)
-    )]
-    const latestByProject=new Map<string,{checked:boolean,update:ResolvedUpdate|null}>()
-    await mapLimit(projectIdsToFetch,4,async projectId=>{
-      const raw=await fetchProjectVersions(projectId)
-      if(!raw){
-        latestByProject.set(projectId,{checked:false,update:null})
-        return
-      }
-      const compatible=sortVersionsNewest(raw)
-        .map(toUpdateCandidate)
-        .find((entry):entry is ResolvedUpdate=>entry!==null)||null
-      latestByProject.set(projectId,{checked:true,update:compatible})
-    })
-
-    const fresh=readState(s)
-    let changed=false
-    const updates:Item[]=[]
-    let verified=0
-
-    for(const snap of targets){
-      const current=fresh.items.find(item=>item.id===snap.id)
-      if(!current||current.path!==snap.path||current.sha256!==snap.sha256||current.sha512.toLowerCase()!==snap.sha512)continue
-
-      const exact=exactMatches.get(snap.sha512)
-      if(exact){
-        if(
-          current.source!=='modrinth'||
-          current.projectId!==exact.projectId||
-          current.versionId!==exact.versionId||
-          current.sourceUrl!==exact.url||
-          current.modrinthUrl!==exact.url
-        ){
-          current.source='modrinth'
-          current.projectId=exact.projectId
-          current.versionId=exact.versionId
-          current.sourceUrl=exact.url
-          current.modrinthUrl=exact.url
-          changed=true
-        }
-      }
-
-      let checked=false
-      let candidate:ResolvedUpdate|null=null
-      const hashUpdate=latestByHash.get(snap.sha512)
-      const resolvedProjectId=exact?.projectId||current.projectId
-      if(hashUpdate){
-        checked=true
-        candidate=hashUpdate
-      }else if(resolvedProjectId&&latestByProject.has(resolvedProjectId)){
-        const projectResult=latestByProject.get(resolvedProjectId)!
-        checked=projectResult.checked
-        candidate=projectResult.update
-      }else if(versionFilesChecked.has(snap.sha512)&&versionUpdatesChecked.has(snap.sha512)&&!resolvedProjectId){
-        checked=true
-        candidate=null
-      }
-
-      if(checked){
-        verified++
-        if(candidate&&candidate.versionId!==current.versionId&&candidate.sha512!==current.sha512.toLowerCase()){
-          const next:UpdateInfo={
-            versionId:candidate.versionId,
-            version:candidate.version,
-            sha512:candidate.sha512,
-            downloadUrl:candidate.downloadUrl,
-          }
-          const prev=current.updateAvailable
-          if(
-            !prev||
-            prev.versionId!==next.versionId||
-            prev.version!==next.version||
-            prev.sha512!==next.sha512||
-            prev.downloadUrl!==next.downloadUrl
-          ){
-            current.updateAvailable=next
-            changed=true
-          }
-          updates.push(current)
-        }else if(current.updateAvailable!==undefined){
-          delete current.updateAvailable
-          changed=true
-        }
-      }else if(isStaleOrInvalidUpdate(current)){
-        delete current.updateAvailable
-        changed=true
-      }
-    }
-
-    if(changed){
-      fresh.revision++
-      saveState(s,fresh)
-    }
-    return {revision:fresh.revision,checked:targets.length,verified,updates}
+    const itemIds=await optionalItemIds(req)
+    return await runPlatformEnrichment(s,platformDeps,{itemIds})
+  })
+  route('GET','/api/pack/admin/item/:id/versions',async(req,{id})=>{
+    requireAdmin(req)
+    return await listItemVersions(s,platformDeps,id)
+  })
+  route('POST','/api/pack/admin/item/:id/version',async(req,{id})=>{
+    const user=requireAdmin(req)
+    const body=await json(req,16000)
+    const result=await applyItemVersion(s,platformDeps,id,body)
+    s.audit(user.id,'pack.item.version',result.auditDetail)
+    return {...draft(result.state as State),previous:result.previous}
   })
   route('POST','/api/pack/admin/item/:id/update',async(req,{id})=>{
     const user=requireAdmin(req)
@@ -1219,12 +1397,26 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
       'Файл изменился во время обновления. Повторите проверку.',
       409,
     )
+    const projectId=current.projectId||snap.projectId
     const updated=makeItem(s,current.path,bytes,'modrinth',{
       sourceUrl:canonicalUrl,
       modrinthUrl:canonicalUrl,
-      projectId:current.projectId||snap.projectId,
+      projectId,
       versionId:next.versionId,
-    })
+      ...(projectId?{
+        platform:'modrinth' as const,
+        platformMatch:{
+          provider:'modrinth' as const,
+          projectId,
+          versionId:next.versionId,
+          version:next.version,
+          url:canonicalUrl,
+          method:'hash' as const,
+          verified:true,
+          matchedAt:now(),
+        },
+      }:{}),
+    } as Partial<Item>)
     updated.id=current.id
     put(fresh,updated)
     saveState(s,fresh)
@@ -1235,7 +1427,8 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
 
 export async function publishedFile(s:Store,digestValue:string,userId?:string){
   if(!isSha256(digestValue))return null
-  const item=published(s,userId).find(entry=>entry.sha256===digestValue)
+  const release=effectivePackRelease(s,userId)
+  const item=release?releaseDownloadIndex(s,release.id)?.get(digestValue):null
   if(!item)return null
   const path=publishedBlob(s,item)
   return path?{path,name:item.name,kind:item.kind}:null

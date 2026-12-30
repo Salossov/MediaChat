@@ -33,6 +33,7 @@ internal static class OptionalMods
         return new Pack
         {
             version = pack.version,
+            neoForgeVersion = pack.neoForgeVersion,
             mods = pack.mods.Concat((pack.optionalGroups ?? Array.Empty<OptionalModGroup>())
                 .SelectMany(g => g.mods).Where(m => expanded.Contains(m.id))).ToArray(),
             files = pack.files,

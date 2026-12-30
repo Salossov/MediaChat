@@ -59,7 +59,11 @@ const action=ref<keyof typeof titles>('name')
 const entry=ref(''),error=ref(''),again=ref(''),current=ref('')
 const pending=ref(false),avatarPending=ref(false),avatarError=ref('')
 const mfaEnabled=ref(false),mfaCode=ref('')
-onMounted(async()=>{if(site.online){try{mfaEnabled.value=(await get<{enabled:boolean}>('/api/security')).enabled}catch{}}})
+onMounted(async()=>{
+  if(!site.online)return
+  if(site.user?.linked)void site.refreshLook()
+  try{mfaEnabled.value=(await get<{enabled:boolean}>('/api/security')).enabled}catch{}
+})
 
 function edit(key:keyof typeof titles){
   nowMs.value=Date.now()
@@ -256,7 +260,7 @@ async function copy(){
             </div>
             <div>
               <h3>Аватар</h3>
-              <p>{{avatarSrc?'Пользовательское изображение':'Портрет из текущего скина'}}</p>
+              <p>{{avatarSrc?'Пользовательское изображение':(user.look.skin?'Портрет из текущего скина':'Аватар и скин не заданы')}}</p>
               <span v-if="avatarError" class="error" role="alert">{{avatarError}}</span>
             </div>
           </div>

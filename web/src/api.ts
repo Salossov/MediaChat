@@ -1,5 +1,19 @@
 export type SavedLook = Record<'skin' | 'cape' | 'wings', string | null> & { thin: boolean }
 
+export interface SkinHistoryItem {
+  id: string
+  url: string
+  thin: boolean
+  createdAt: string
+  lastUsedAt: string
+  active: boolean
+}
+
+export interface SkinHistoryPage {
+  items: SkinHistoryItem[]
+  nextCursor: string | null
+}
+
 export interface User {
   id: string
   name: string
@@ -17,6 +31,8 @@ export interface User {
   used: number
   quota: number
   look: SavedLook
+  officialLook?: SavedLook
+  effectiveLook?: SavedLook
 }
 
 export interface SiteConfig { microsoft: boolean; desktop: boolean }

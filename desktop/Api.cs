@@ -41,6 +41,7 @@ public sealed class Login
 public sealed class Pack
 {
     public string version { get; set; }
+    public string neoForgeVersion { get; set; }
     public Mod[] mods { get; set; }
     public Mod[] files { get; set; }
     public OptionalModGroup[] optionalGroups { get; set; }
@@ -74,7 +75,7 @@ public sealed class Result { public bool ok { get; set; } }
 internal static class Json
 {
     private static DataContractJsonSerializer Codec<T>() => new(typeof(T),
-        new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true, MaxItemsInObjectGraph = 65536 });
+        new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true, MaxItemsInObjectGraph = 524288 });
 
     internal static byte[] Encode<T>(T value)
     {
@@ -174,13 +175,13 @@ internal sealed class Api : IDisposable
         return count;
     }
 
-    private async Task<T> Read<T>(string path, string token, string json, CancellationToken ct) where T : class
+    private async Task<T> Read<T>(string path, string token, string json, CancellationToken ct, long limit = 2 * 1024 * 1024) where T : class
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(40));
         using var response = await Request(path, token, json, timeout.Token).ConfigureAwait(false);
         using var data = new MemoryStream();
-        await Copy(response.Content, data, 2 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
+        await Copy(response.Content, data, limit, timeout.Token).ConfigureAwait(false);
         return Json.Decode<T>(data.ToArray());
     }
 
@@ -248,7 +249,8 @@ internal sealed class Api : IDisposable
             return null;
         return png;
     }
-    internal Task<Pack> Manifest(string token, CancellationToken ct) => Read<Pack>("/api/pack?optional=1", token, null, ct);
+    internal Task<Pack> Manifest(string token, CancellationToken ct) =>
+        Read<Pack>("/api/pack?optional=1", token, null, ct, 32L * 1024 * 1024);
     internal Task<HttpResponseMessage> PackEvents(string token, CancellationToken ct) =>
         Request("/api/pack/events", token, null, ct);
     internal async Task<byte[]> ModIcon(Mod mod, string token, CancellationToken ct)

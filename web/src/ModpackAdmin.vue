@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onMounted } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   ArrowDownToLine,
@@ -10,7 +10,9 @@ import {
   CircleAlert,
   FilePlus2,
   FileText,
+  Folder,
   FolderOpen,
+  FolderUp,
   GitBranch,
   History,
   Layers3,
@@ -29,6 +31,23 @@ import {
   X,
 } from 'lucide-vue-next'
 import EntityPicker from './EntityPicker.vue'
+import {
+  NEOFORGE_DEFAULT_VERSION,
+  buildFolderTree,
+  buildNeoForgeVersionOptions,
+  collectFolderPaths,
+  detectTargetPath,
+  findFolderNode,
+  flattenVisibleTree,
+  normalizePackPath,
+  providerLabel,
+  resolveTrackingStatus,
+  validatePackPath,
+  type CurseForgeMetaSummary,
+  type PlatformMatchSummary,
+  type PlatformProvider,
+  type TrackingStatus,
+} from './modpackTree'
 import './modpack.css'
 
 type PackPlayerProp = { id: string; name: string; email?: string; avatarUrl?: string | null }
@@ -53,16 +72,64 @@ type Item = {
   url?: string
   projectId?: string
   versionId?: string
+  version?: string
+  versionNumber?: string
+  trackingStatus?: TrackingStatus
+  trackingMessage?: string
+  platform?: PlatformProvider
+  platformMatch?: PlatformMatchSummary
+  curseforge?: CurseForgeMetaSummary
   sha256: string
   sha512: string
   size: number
   updatedAt: string
   updateAvailable?: Update
 }
+type ProviderStatus = {
+  modrinth: { configured: boolean }
+  curseforge: { configured: boolean; reason?: string; message?: string }
+}
+type PlatformStatus = {
+  running: boolean
+  queuedCount: number
+  lastRunAt: string | null
+  lastChecked: number
+  lastVerified: number
+  lastMatched: number
+  lastUpdated: number
+  lastError: string | null
+  providers: ProviderStatus
+}
+type PlatformVersionOption = {
+  provider: PlatformProvider
+  projectId: string
+  versionId: string
+  version: string
+  versionType: 'release' | 'beta' | 'alpha' | 'unknown'
+  filename: string
+  datePublished?: string | null
+  size?: number | null
+  sha512: string | null
+  downloadable: boolean
+  unavailableReason?: string
+  current: boolean
+}
+type ItemVersionsResponse = {
+  matched: boolean
+  provider: PlatformProvider | null
+  projectId: string | null
+  currentVersionId: string | null
+  currentVersion: string | null
+  currentSha256: string
+  versions: PlatformVersionOption[]
+  providers: ProviderStatus
+  warning?: string
+}
 type ChannelSummary = {
   channel: Channel
   activeReleaseId: string | null
   version: string | null
+  neoForgeVersion?: string | null
   revision: number | null
   fileCount: number
   totalSize: number
@@ -76,6 +143,7 @@ type ReleaseSummary = {
   id: string
   channel: Channel
   version: string
+  neoForgeVersion?: string | null
   revision: number
   note: string
   fileCount: number
@@ -97,6 +165,8 @@ type AccessEntry = {
 type PlayerHit = { id: string; name: string; email: string; linked: boolean; channel: Channel }
 type Draft = {
   version: string
+  neoForgeVersion?: string | null
+  availableNeoForgeVersions?: string[]
   revision: number
   status: 'draft' | 'published'
   items: Item[]
@@ -107,6 +177,7 @@ type Draft = {
   releases?: ReleaseSummary[]
   testAccess?: AccessEntry[]
 }
+type PendingUpload = { file: File; path: string; relativePath?: string }
 type SearchVersion = { versionId: string; version: string; sha512: string; downloadUrl: string }
 type SearchHit = { projectId: string; title: string; description: string; iconUrl?: string; downloads: number; versions: SearchVersion[] }
 
@@ -122,7 +193,7 @@ const tab = ref<'mods' | 'optional' | 'files' | 'history'>('mods')
 const settingsOpen = ref(true)
 const sort = ref<'default' | 'name' | 'recent' | 'size'>('default')
 const dialog = ref<HTMLDialogElement>()
-const mode = ref<'publish' | 'import' | 'modrinth' | 'upload' | 'group'>()
+const mode = ref<'publish' | 'import' | 'modrinth' | 'upload' | 'group' | 'version'>()
 const groupEditor = ref<OptionalGroup>()
 const groupQuery = ref('')
 const confirmDeleteGroupId = ref('')
@@ -137,10 +208,18 @@ const searching = ref(false)
 const adding = ref('')
 const importInput = ref<HTMLInputElement>()
 const fileInput = ref<HTMLInputElement>()
+const folderInput = ref<HTMLInputElement>()
 const localFile = ref<File>()
 const filePath = ref('')
+const pendingUploads = ref<PendingUpload[]>([])
+const uploadPrefix = ref('')
 const selectedVersions = ref<Record<string, string>>({})
 const uploadProgress = ref<number | null>(null)
+const uploadLoaded = ref<number | null>(null)
+const uploadTotal = ref<number | null>(null)
+const uploadSpeedBps = ref<number | null>(null)
+const uploadStage = ref<'idle' | 'uploading' | 'processing'>('idle')
+let activeUploadXhr: XMLHttpRequest | null = null
 const publishChannel = ref<Channel>('stable')
 const releaseNote = ref('')
 const releaseFilter = ref<'all' | Channel>('all')
@@ -149,6 +228,20 @@ const confirmDeleteItemId = ref('')
 const pickerPlayerId = ref('')
 const fallbackPlayers = ref<PlayerHit[]>([])
 const savedVersion = ref('')
+const neoForgeDraft = ref(NEOFORGE_DEFAULT_VERSION)
+const savedNeoForge = ref(NEOFORGE_DEFAULT_VERSION)
+const activeFolder = ref('')
+const expandedFolders = ref<Set<string>>(new Set())
+const initializedRoots = ref<Set<string>>(new Set())
+const versionTarget = ref<Item>()
+const versionLoading = ref(false)
+const versionData = ref<ItemVersionsResponse | null>(null)
+const versionChoiceId = ref('')
+const versionError = ref('')
+const platformStatus = ref<PlatformStatus | null>(null)
+const platformTriggering = ref(false)
+let platformPollTimer: ReturnType<typeof setTimeout> | null = null
+let unmounted = false
 
 const mods = computed(() => draft.value?.items.filter(item => item.kind === 'mod') ?? [])
 const files = computed(() => draft.value?.items.filter(item => item.kind !== 'mod') ?? [])
@@ -183,6 +276,59 @@ const pageSize = 100
 const pageCount = computed(() => Math.max(1, Math.ceil(visible.value.length / pageSize)))
 const pageItems = computed(() => visible.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
 const updates = computed(() => draft.value?.items.filter(item => item.updateAvailable).length ?? 0)
+const neoForgeOptions = computed(() =>
+  buildNeoForgeVersionOptions(savedNeoForge.value, draft.value?.availableNeoForgeVersions)
+)
+const neoForgeDirty = computed(() => {
+  const next = neoForgeDraft.value.trim()
+  return Boolean(next) && next !== savedNeoForge.value
+})
+const allFileRoots = computed(() => buildFolderTree(files.value, { sort: sort.value }))
+const fileFolderTree = computed(() => buildFolderTree(visible.value, { sort: sort.value }))
+const isFilteringFiles = computed(() => Boolean(query.value.trim()) || filter.value !== 'all')
+const scopedFileRoots = computed(() => {
+  if (!activeFolder.value) return fileFolderTree.value
+  const found = findFolderNode(fileFolderTree.value, activeFolder.value)
+  return found ? [found] : []
+})
+const fileTreeRows = computed(() =>
+  flattenVisibleTree(scopedFileRoots.value, expandedFolders.value, {
+    forceExpandAll: isFilteringFiles.value,
+    baseDepth: activeFolder.value ? Math.max(0, activeFolder.value.split('/').length - 1) : 0,
+  })
+)
+const folderBreadcrumbs = computed(() => {
+  if (!activeFolder.value) return []
+  const parts = activeFolder.value.split('/')
+  return parts.map((name, index) => ({
+    name,
+    path: parts.slice(0, index + 1).join('/'),
+  }))
+})
+const allTreeFolderPaths = computed(() => collectFolderPaths(fileFolderTree.value))
+const pendingUploadRows = computed(() =>
+  pendingUploads.value.map(entry => {
+    const base = normalizePackPath(uploadPrefix.value)
+    const rawPath = base && entry.relativePath
+      ? normalizePackPath(`${base}/${entry.relativePath}`)
+      : base && !entry.relativePath
+        ? normalizePackPath(`${base}/${entry.file.name}`)
+        : entry.path
+    return {
+      ...entry,
+      resolvedPath: rawPath,
+      check: validatePackPath(rawPath),
+    }
+  })
+)
+const pendingUploadTotalSize = computed(() => pendingUploads.value.reduce((sum, entry) => sum + entry.file.size, 0))
+const selectedVersionOption = computed(() =>
+  versionData.value?.versions.find(v => v.versionId === versionChoiceId.value) ?? null
+)
+const canApplySelectedVersion = computed(() => {
+  const option = selectedVersionOption.value
+  return Boolean(option && option.downloadable && !option.current)
+})
 const stableChannel = computed(() => draft.value?.channels?.stable ?? null)
 const testChannel = computed(() => draft.value?.channels?.test ?? null)
 const filteredReleases = computed(() =>
@@ -223,6 +369,21 @@ watch([query, filter, sort], () => {
   page.value = 0
 })
 watch(remoteQuery, () => { results.value = [] })
+watch(allFileRoots, roots => {
+  const nextExpanded = new Set(expandedFolders.value)
+  let changed = false
+  for (const node of roots) {
+    if (!initializedRoots.value.has(node.path)) {
+      initializedRoots.value.add(node.path)
+      nextExpanded.add(node.path)
+      changed = true
+    }
+  }
+  if (changed) expandedFolders.value = nextExpanded
+  if (activeFolder.value && !findFolderNode(roots, activeFolder.value)) {
+    activeFolder.value = ''
+  }
+}, { immediate: true })
 watch(pageCount, n => {
   page.value = Math.min(page.value, n - 1)
 })
@@ -251,22 +412,87 @@ async function request<T>(route: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(route, { ...init, credentials: 'same-origin', headers })
   const body = await response.json().catch(() => ({}))
   if (!response.ok) {
-    if (response.status === 409 && route === '/api/pack/admin/optional-groups') staleDraft.value = true
+    if (
+      response.status === 409 &&
+      (route === '/api/pack/admin/optional-groups' ||
+        route === '/api/pack/admin/loader' ||
+        route.endsWith('/version'))
+    ) {
+      staleDraft.value = true
+    }
     throw Error(typeof body.error === 'string' ? body.error : `Ошибка запроса (${response.status})`)
   }
   return body as T
 }
 
-function upload<T>(route: string, form: FormData): Promise<T> {
+function resetUploadState() {
+  uploadProgress.value = null
+  uploadLoaded.value = null
+  uploadTotal.value = null
+  uploadSpeedBps.value = null
+  uploadStage.value = 'idle'
+  activeUploadXhr = null
+}
+
+function abortUpload() {
+  activeUploadXhr?.abort()
+}
+
+function upload<T>(
+  route: string,
+  payload: FormData | File,
+  options: { method?: 'POST' | 'PUT'; headers?: Record<string, string>; totalBytes?: number; processingLabel?: string } = {},
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', route)
+    activeUploadXhr = xhr
+    const startedAt = performance.now()
+    const totalHint = options.totalBytes ?? (payload instanceof File ? payload.size : 0)
+    uploadStage.value = 'uploading'
+    uploadLoaded.value = 0
+    uploadTotal.value = totalHint > 0 ? totalHint : null
+    uploadProgress.value = 0
+    uploadSpeedBps.value = null
+
+    xhr.open(options.method ?? 'POST', route)
     xhr.withCredentials = true
-    xhr.upload.onprogress = event => {
-      if (event.lengthComputable) uploadProgress.value = Math.floor((event.loaded / event.total) * 100)
+    if (options.headers) {
+      for (const [key, value] of Object.entries(options.headers)) xhr.setRequestHeader(key, value)
     }
-    xhr.onerror = () => reject(Error('Не удалось передать архив'))
+    xhr.upload.onloadstart = () => {
+      uploadStage.value = 'uploading'
+      uploadLoaded.value = 0
+      if (totalHint > 0) uploadTotal.value = totalHint
+      uploadProgress.value = 0
+    }
+    xhr.upload.onprogress = event => {
+      const total = event.lengthComputable && event.total > 0 ? event.total : totalHint
+      uploadLoaded.value = event.loaded
+      uploadTotal.value = total > 0 ? total : null
+      if (total > 0) {
+        uploadProgress.value = Math.min(100, Math.floor((event.loaded / total) * 100))
+      }
+      const elapsedSec = (performance.now() - startedAt) / 1000
+      if (elapsedSec > 0.25) {
+        uploadSpeedBps.value = event.loaded / elapsedSec
+      }
+    }
+    xhr.upload.onload = () => {
+      uploadProgress.value = 100
+      uploadStage.value = 'processing'
+      if (uploadTotal.value !== null) uploadLoaded.value = uploadTotal.value
+      if (options.processingLabel) status.value = options.processingLabel
+    }
+    xhr.onabort = () => {
+      activeUploadXhr = null
+      reject(Error('Загрузка отменена'))
+    }
+    xhr.onerror = () => {
+      activeUploadXhr = null
+      reject(Error('Не удалось передать файл'))
+    }
     xhr.onload = () => {
+      activeUploadXhr = null
       let body: Record<string, unknown>
       try {
         body = JSON.parse(xhr.responseText || '{}')
@@ -280,7 +506,7 @@ function upload<T>(route: string, form: FormData): Promise<T> {
         resolve(body as T)
       }
     }
-    xhr.send(form)
+    xhr.send(payload)
   })
 }
 
@@ -291,9 +517,14 @@ async function load(options: { preserveVersion?: boolean; quiet?: boolean } = {}
     const editedVersion = options.preserveVersion && draft.value && draft.value.version !== savedVersion.value
       ? draft.value.version
       : null
+    const editedNeoForge = options.preserveVersion && neoForgeDraft.value.trim() !== savedNeoForge.value
+      ? neoForgeDraft.value
+      : null
     const next = await request<Draft>('/api/pack/admin')
     savedVersion.value = next.version
+    savedNeoForge.value = next.neoForgeVersion?.trim() || NEOFORGE_DEFAULT_VERSION
     if (editedVersion !== null) next.version = editedVersion
+    neoForgeDraft.value = editedNeoForge !== null ? editedNeoForge : savedNeoForge.value
     draft.value = next
     staleDraft.value = false
     if (!props.players.length) {
@@ -340,10 +571,76 @@ function closeOnBackdrop(event: MouseEvent) {
   }
 }
 
+function stopPlatformPolling() {
+  if (platformPollTimer !== null) {
+    clearTimeout(platformPollTimer)
+    platformPollTimer = null
+  }
+}
+
+function schedulePlatformPoll() {
+  stopPlatformPolling()
+  if (unmounted) return
+  platformPollTimer = setTimeout(() => {
+    void refreshPlatformStatus(true)
+  }, 2000)
+}
+
+async function refreshPlatformStatus(fromPoll = false) {
+  const wasRunning = Boolean(platformStatus.value?.running)
+  try {
+    const next = await request<PlatformStatus>('/api/pack/admin/platform/status')
+    if (unmounted) return
+    platformStatus.value = next
+    if (next.running) {
+      schedulePlatformPoll()
+    } else {
+      stopPlatformPolling()
+      if (wasRunning && fromPoll) {
+        await load({ preserveVersion: true, quiet: true })
+        notice.value = next.lastError
+          ? `Распознавание завершено с ошибкой: ${next.lastError}`
+          : `Распознавание завершено: совпадений ${next.lastMatched}, проверено ${next.lastVerified}, обновлений ${next.lastUpdated}`
+      }
+    }
+  } catch {
+    stopPlatformPolling()
+  }
+}
+
+async function triggerPlatformEnrich() {
+  if (platformTriggering.value || busy.value) return
+  platformTriggering.value = true
+  error.value = ''
+  try {
+    const next = await request<PlatformStatus>('/api/pack/admin/platform/enrich', {
+      method: 'POST',
+      body: '{}',
+    })
+    platformStatus.value = next
+    if (next.running) {
+      schedulePlatformPoll()
+    } else {
+      void refreshPlatformStatus(true)
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Не удалось запустить распознавание'
+  } finally {
+    platformTriggering.value = false
+  }
+}
+
 function closeDialog() {
   dialog.value?.close()
   mode.value = undefined
   localFile.value = archive.value = undefined
+  pendingUploads.value = []
+  uploadPrefix.value = ''
+  versionTarget.value = undefined
+  versionData.value = null
+  versionChoiceId.value = ''
+  versionError.value = ''
+  versionLoading.value = false
   replace.value = false
   error.value = ''
 }
@@ -351,9 +648,57 @@ function closeDialog() {
 function acceptDraft(next: Draft) {
   const edited = draft.value?.version !== savedVersion.value
   const version = draft.value?.version
+  const editedLoader = neoForgeDraft.value.trim() !== savedNeoForge.value
   savedVersion.value = next.version
+  savedNeoForge.value = next.neoForgeVersion?.trim() || NEOFORGE_DEFAULT_VERSION
   if (edited && version !== undefined) next.version = version
+  if (!editedLoader) neoForgeDraft.value = savedNeoForge.value
   draft.value = next
+}
+
+function toggleFolder(folderPath: string) {
+  const next = new Set(expandedFolders.value)
+  if (next.has(folderPath)) next.delete(folderPath)
+  else next.add(folderPath)
+  expandedFolders.value = next
+}
+
+function expandAllFolders() {
+  expandedFolders.value = new Set(allTreeFolderPaths.value)
+}
+
+function collapseAllFolders() {
+  expandedFolders.value = new Set()
+}
+
+function openFolder(folderPath: string) {
+  activeFolder.value = folderPath
+  if (folderPath) {
+    const next = new Set(expandedFolders.value)
+    const parts = folderPath.split('/')
+    for (let i = 1; i <= parts.length; i++) next.add(parts.slice(0, i).join('/'))
+    expandedFolders.value = next
+  }
+}
+
+async function saveNeoForge() {
+  if (!draft.value) return
+  const nextVersion = neoForgeDraft.value.trim()
+  if (!nextVersion || !/^[0-9A-Za-z._+-]{1,64}$/.test(nextVersion)) {
+    error.value = 'Укажите корректную версию NeoForge, например 21.1.268'
+    return
+  }
+  const next = await action('Сохранение версии NeoForge…', () =>
+    request<Draft>('/api/pack/admin/loader', {
+      method: 'POST',
+      body: JSON.stringify({ revision: draft.value?.revision, neoForgeVersion: nextVersion }),
+    })
+  )
+  if (!next) return
+  savedNeoForge.value = next.neoForgeVersion?.trim() || nextVersion
+  neoForgeDraft.value = savedNeoForge.value
+  acceptDraft(next)
+  notice.value = `Рекомендуемая версия NeoForge: ${savedNeoForge.value}`
 }
 
 function editGroup(group?: OptionalGroup) {
@@ -398,80 +743,212 @@ async function assignMod(item: Item, event?: Event) {
   })))
 }
 
+const MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
+
 function chooseArchive(event: Event) {
   const input = event.target as HTMLInputElement
-  archive.value = input.files?.[0]
+  const file = input.files?.[0]
   input.value = ''
+  if (file && file.size > MAX_ARCHIVE_BYTES) {
+    archive.value = undefined
+    error.value = 'Архив превышает лимит 2 ГиБ'
+    return
+  }
+  error.value = ''
+  archive.value = file
 }
 
 async function importArchive() {
   if (!archive.value) return
-  const form = new FormData()
-  form.append('file', archive.value)
-  form.append('mode', replace.value ? 'replace' : 'merge')
-  uploadProgress.value = 0
-  const next = await action('Импорт сборки…', () => upload<Draft & { imported?: number }>('/api/pack/admin/import', form))
-  uploadProgress.value = null
+  const file = archive.value
+  if (file.size > MAX_ARCHIVE_BYTES) {
+    error.value = 'Архив превышает лимит 2 ГиБ'
+    return
+  }
+  const importMode = replace.value ? 'replace' : 'merge'
+  const route = `/api/pack/admin/import?mode=${importMode}`
+  const next = await action('Передача архива…', () =>
+    upload<Draft & { imported?: number }>(route, file, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      totalBytes: file.size,
+      processingLabel: 'Распаковка и проверка архива на сервере…',
+    })
+  )
+  resetUploadState()
   if (next) {
     acceptDraft(next)
     closeDialog()
     query.value = ''
     filter.value = 'all'
+    activeFolder.value = ''
     page.value = 0
     if (!mods.value.length && files.value.length) tab.value = 'files'
     notice.value = typeof next.imported === 'number'
       ? `Импортировано файлов: ${next.imported}`
       : 'Архив импортирован'
+    void refreshPlatformStatus()
   }
+}
+
+function collectPendingUploads(fileList: Array<{ file: File; relativePath?: string }>): PendingUpload[] {
+  return fileList.map(({ file, relativePath }) => ({
+    file,
+    relativePath,
+    path: detectTargetPath(
+      { name: file.name, relativePath: relativePath || (file as File & { webkitRelativePath?: string }).webkitRelativePath },
+      { currentFolder: tab.value === 'files' ? activeFolder.value : '', filter: filter.value },
+    ),
+  }))
+}
+
+async function readDroppedEntries(dataTransfer: DataTransfer): Promise<Array<{ file: File; relativePath?: string }>> {
+  const items = Array.from(dataTransfer.items ?? [])
+  const withEntries = items
+    .map(item => (item as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntry | null }).webkitGetAsEntry?.())
+    .filter((entry): entry is FileSystemEntry => Boolean(entry))
+  if (!withEntries.length) {
+    return Array.from(dataTransfer.files).map(file => ({
+      file,
+      relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+    }))
+  }
+  const out: Array<{ file: File; relativePath?: string }> = []
+  const walk = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+    if (entry.isFile) {
+      await new Promise<void>(resolve => {
+        (entry as FileSystemFileEntry).file(
+          file => {
+            const rel = prefix ? `${prefix}/${file.name}` : file.name
+            out.push({ file, relativePath: prefix ? rel : undefined })
+            resolve()
+          },
+          () => resolve(),
+        )
+      })
+      return
+    }
+    if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader()
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name
+      while (true) {
+        const batch = await new Promise<FileSystemEntry[]>(resolve => {
+          reader.readEntries(entries => resolve(entries), () => resolve([]))
+        })
+        if (!batch.length) break
+        for (const child of batch) await walk(child, nextPrefix)
+      }
+    }
+  }
+  for (const entry of withEntries) await walk(entry, '')
+  return out
 }
 
 function uploadLocal(event: Event) {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+  const picked = Array.from(input.files ?? [])
   input.value = ''
-  if (file) previewFile(file)
+  if (picked.length === 1) {
+    previewFile(picked[0]!)
+  } else if (picked.length > 1) {
+    previewBatch(picked.map(file => ({
+      file,
+      relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+    })))
+  }
 }
 
-function dropFile(event: DragEvent) {
+function uploadFolder(event: Event) {
+  const input = event.target as HTMLInputElement
+  const picked = Array.from(input.files ?? [])
+  input.value = ''
+  if (!picked.length) return
+  previewBatch(picked.map(file => ({
+    file,
+    relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+  })))
+}
+
+async function dropFile(event: DragEvent) {
   dragging.value = false
-  if (busy.value || !event.dataTransfer?.files.length) return
-  if (event.dataTransfer.files.length > 1) {
-    error.value = 'Добавляйте по одному файлу'
-    return
+  if (busy.value || !event.dataTransfer) return
+  const entries = await readDroppedEntries(event.dataTransfer)
+  if (!entries.length) return
+  if (entries.length === 1 && !entries[0]!.relativePath) {
+    previewFile(entries[0]!.file)
+  } else {
+    previewBatch(entries)
   }
-  previewFile(event.dataTransfer.files[0]!)
 }
 
 function previewFile(file: File) {
   localFile.value = file
-  const zipPath = filter.value === 'shader' ? 'shaderpacks/' : 'resourcepacks/'
-  filePath.value = (/\.jar$/i.test(file.name) ? 'mods/' : /\.zip$/i.test(file.name) ? zipPath : 'config/') + file.name
+  pendingUploads.value = []
+  uploadPrefix.value = ''
+  filePath.value = detectTargetPath(file, {
+    currentFolder: tab.value === 'files' ? activeFolder.value : '',
+    filter: filter.value,
+  })
+  void openDialog('upload')
+}
+
+function previewBatch(entries: Array<{ file: File; relativePath?: string }>) {
+  localFile.value = undefined
+  uploadPrefix.value = ''
+  pendingUploads.value = collectPendingUploads(entries)
   void openDialog('upload')
 }
 
 async function addLocal() {
-  if (!localFile.value) return
-  const clean = filePath.value.replaceAll('\\', '/').replace(/^\/+/, '')
-  const parts = clean.split('/')
-  const component = /^[\p{L}\p{N}_+.,() \[\]-]+$/u
-  const safe = parts.every(part => part && part !== '.' && part !== '..' && component.test(part))
-  const valid =
-    safe &&
-    ((parts[0] === 'mods' && parts.length === 2 && /\.jar$/i.test(clean)) ||
-      ((parts[0] === 'config' || parts[0] === 'defaultconfigs') &&
-        parts.length >= 2 &&
-        /\.(toml|json|cfg|properties|yml|yaml|txt)$/i.test(clean)) ||
-      ((parts[0] === 'resourcepacks' || parts[0] === 'shaderpacks') && parts.length === 2 && /\.zip$/i.test(clean)))
-  if (!valid) {
-    error.value = 'Путь должен указывать на mods/*.jar, config/, defaultconfigs/, resourcepacks/*.zip или shaderpacks/*.zip'
+  if (pendingUploads.value.length > 0) {
+    const rows = pendingUploadRows.value
+    const invalid = rows.find(row => !row.check.valid)
+    if (invalid) {
+      error.value = `${invalid.resolvedPath}: ${invalid.check.reason || 'недопустимый путь'}`
+      return
+    }
+    let lastDraft: Draft | null = null
+    let uploadedCount = 0
+    const result = await action('Загрузка файлов…', async () => {
+      for (const row of rows) {
+        uploadedCount++
+        status.value = `Загрузка ${uploadedCount} из ${rows.length}: ${row.file.name}`
+        const form = new FormData()
+        form.append('file', row.file)
+        form.append('path', row.check.path)
+        const next = await upload<Draft>('/api/pack/admin/item', form, { totalBytes: row.file.size })
+        lastDraft = next
+        acceptDraft(next)
+      }
+      return lastDraft
+    })
+    resetUploadState()
+    if (result) {
+      closeDialog()
+      query.value = ''
+      filter.value = 'all'
+      page.value = 0
+      notice.value = `Загружено файлов: ${rows.length}`
+      void refreshPlatformStatus()
+    }
     return
   }
+
+  if (!localFile.value) return
+  const check = validatePackPath(filePath.value)
+  if (!check.valid) {
+    error.value = check.reason || 'Путь должен указывать на допустимую папку сборки'
+    return
+  }
+  const clean = check.path
+  const parts = clean.split('/')
   const form = new FormData()
   form.append('file', localFile.value)
   form.append('path', clean)
-  uploadProgress.value = 0
-  const next = await action('Загрузка файла…', () => upload<Draft>('/api/pack/admin/item', form))
-  uploadProgress.value = null
+  const next = await action('Загрузка файла…', () =>
+    upload<Draft>('/api/pack/admin/item', form, { totalBytes: localFile.value?.size })
+  )
+  resetUploadState()
   if (next) {
     acceptDraft(next)
     closeDialog()
@@ -480,6 +957,77 @@ async function addLocal() {
     filter.value = 'all'
     page.value = 0
     notice.value = 'Файл добавлен'
+    if (parts[0] === 'mods') void refreshPlatformStatus()
+  }
+}
+
+async function openVersionDialog(item: Item) {
+  versionTarget.value = item
+  versionData.value = null
+  versionChoiceId.value = ''
+  versionError.value = ''
+  await openDialog('version')
+  await loadItemVersions(item)
+}
+
+async function loadItemVersions(item: Item) {
+  versionLoading.value = true
+  versionError.value = ''
+  try {
+    const data = await request<ItemVersionsResponse>('/api/pack/admin/item/' + encodeURIComponent(item.id) + '/versions')
+    if (mode.value !== 'version' || versionTarget.value?.id !== item.id) return
+    versionData.value = data
+    const initial =
+      data.versions.find(v => v.current) ??
+      data.versions.find(v => v.downloadable) ??
+      data.versions[0]
+    versionChoiceId.value = initial?.versionId ?? ''
+    if (!data.matched) {
+      versionError.value = 'Мод не привязан к Modrinth или CurseForge. Сначала запустите распознавание.'
+    } else if (data.warning) {
+      versionError.value = data.warning
+    } else if (!data.versions.length) {
+      versionError.value = 'Совместимые версии для NeoForge 1.21.1 не найдены'
+    }
+  } catch (e) {
+    if (mode.value === 'version' && versionTarget.value?.id === item.id) {
+      versionError.value = e instanceof Error ? e.message : 'Не удалось загрузить список версий'
+    }
+  } finally {
+    versionLoading.value = false
+  }
+}
+
+async function applyExactVersion() {
+  const item = versionTarget.value
+  const data = versionData.value
+  const option = selectedVersionOption.value
+  if (!item || !data || !option || !draft.value) {
+    versionError.value = 'Выберите версию мода'
+    return
+  }
+  if (!option.downloadable || option.current) {
+    versionError.value = option.unavailableReason || 'Выбрана недоступная или текущая версия'
+    return
+  }
+  const payload: Record<string, unknown> = {
+    provider: option.provider,
+    versionId: option.versionId,
+    expectedSha256: data.currentSha256 || item.sha256,
+    expectedRevision: draft.value.revision,
+  }
+  if (option.sha512) payload.sha512 = option.sha512
+
+  const next = await action(`Применение версии ${option.version}…`, () =>
+    request<Draft & { previous?: Item }>('/api/pack/admin/item/' + encodeURIComponent(item.id) + '/version', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  )
+  if (next) {
+    acceptDraft(next)
+    closeDialog()
+    notice.value = `Версия ${option.version} применена для ${item.filename}`
   }
 }
 
@@ -637,7 +1185,15 @@ async function setPlayerChannel(userId: string, name: string, channel: Channel) 
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  void load().then(() => {
+    if (!unmounted && draft.value) void refreshPlatformStatus()
+  })
+})
+onBeforeUnmount(() => {
+  unmounted = true
+  stopPlatformPolling()
+})
 </script>
 
 <template>
@@ -674,7 +1230,15 @@ onMounted(() => void load())
       </header>
 
       <input ref="importInput" type="file" hidden accept=".zip,.mrpack" @change="chooseArchive">
-      <input ref="fileInput" type="file" hidden :accept="tab === 'mods' ? '.jar' : '.toml,.json,.cfg,.properties,.yml,.yaml,.txt,.zip'" @change="uploadLocal">
+      <input
+        ref="fileInput"
+        type="file"
+        hidden
+        :multiple="tab === 'files'"
+        :accept="tab === 'mods' ? '.jar' : '.toml,.json,.json5,.cfg,.conf,.ini,.properties,.yml,.yaml,.txt,.snbt,.js,.ts,.zip,.mcmeta,.png,.ogg,.wav,.lang'"
+        @change="uploadLocal"
+      >
+      <input ref="folderInput" type="file" hidden webkitdirectory multiple @change="uploadFolder">
 
       <div v-if="notice" class="pack-toast" role="status">
         <Check :size="15" aria-hidden="true" />
@@ -690,12 +1254,37 @@ onMounted(() => void load())
       <section class="pack-settings" aria-label="Настройки сборки">
         <button type="button" class="pack-settings-toggle" :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen">
           <Settings2 :size="16" aria-hidden="true" /> Настройки сборки
-          <span v-if="!settingsOpen">1.21.1 · NeoForge · {{ publishChannel }}</span>
+          <span v-if="!settingsOpen">1.21.1 · NeoForge {{ savedNeoForge }} · {{ publishChannel }}</span>
           <ChevronDown :size="16" aria-hidden="true" />
         </button>
         <div v-show="settingsOpen" class="pack-settings-grid">
           <div><span>Minecraft</span><strong>1.21.1</strong></div>
-          <div><span>Загрузчик</span><strong>NeoForge</strong></div>
+          <label class="pack-loader-field">
+            <span>NeoForge</span>
+            <div class="pack-loader-control">
+              <input
+                v-model.trim="neoForgeDraft"
+                list="pack-neoforge-versions"
+                class="pack-note-input"
+                aria-label="Версия NeoForge"
+                placeholder="21.1.268"
+                :disabled="busy || staleDraft"
+                @keydown.enter.prevent="saveNeoForge"
+              >
+              <button
+                v-if="neoForgeDirty"
+                type="button"
+                class="pack-button small"
+                :disabled="busy || staleDraft"
+                @click="saveNeoForge"
+              >
+                Сохранить
+              </button>
+            </div>
+            <datalist id="pack-neoforge-versions">
+              <option v-for="ver in neoForgeOptions" :key="ver" :value="ver" />
+            </datalist>
+          </label>
           <label>
             <span>Версия сборки</span>
             <input v-model.trim="draft.version" class="pack-note-input" aria-label="Версия сборки" placeholder="0.4.0" :disabled="busy">
@@ -763,7 +1352,7 @@ onMounted(() => void load())
             </strong>
             <p v-if="ch.note" class="pack-channel-note">{{ ch.note }}</p>
             <div v-if="ch.version" class="pack-channel-meta">
-              <span>{{ ch.fileCount }} файлов · {{ bytes(ch.totalSize) }}</span>
+              <span>{{ ch.fileCount }} файлов · {{ bytes(ch.totalSize) }}<template v-if="ch.neoForgeVersion"> · NeoForge {{ ch.neoForgeVersion }}</template></span>
               <span>Ревизия {{ ch.revision }} · {{ formatDate(ch.updatedAt) }}</span>
               <span v-if="ch.updatedByName">{{ ch.updatedByName }}</span>
             </div>
@@ -802,7 +1391,7 @@ onMounted(() => void load())
                     <span v-if="rel.active" class="pack-active-pill">Активен</span>
                   </div>
                   <div class="pack-release-meta">
-                    <span>{{ rel.fileCount }} файлов · {{ bytes(rel.totalSize) }}</span>
+                    <span>{{ rel.fileCount }} файлов · {{ bytes(rel.totalSize) }}<template v-if="rel.neoForgeVersion"> · NeoForge {{ rel.neoForgeVersion }}</template></span>
                     <span>{{ formatDate(rel.createdAt) }}</span>
                     <span v-if="rel.createdByName">{{ rel.createdByName }}</span>
                   </div>
@@ -912,9 +1501,20 @@ onMounted(() => void load())
           <div>
             <h3>{{ tab === 'mods' ? 'Моды сборки' : 'Файлы сборки' }}</h3>
             <p v-if="tab === 'mods'">Обязательных {{ mods.length - optionalCount }} · Необязательных {{ optionalCount }} · Обновлений {{ updates }}</p>
-            <p v-else>Настройки, ресурспаки и шейдеры</p>
+            <p v-else>Папки config, defaultconfigs, kubejs, tacz, resourcepacks и shaderpacks</p>
           </div>
           <div v-if="tab === 'mods'" class="pack-actions">
+            <button
+              type="button"
+              class="pack-button quiet small"
+              :disabled="busy || platformTriggering || Boolean(platformStatus?.running) || !mods.length"
+              title="Запустить фоновое распознавание модов через Modrinth и CurseForge"
+              @click="triggerPlatformEnrich"
+            >
+              <LoaderCircle v-if="platformStatus?.running || platformTriggering" :size="14" class="pack-spin" aria-hidden="true" />
+              <RefreshCw v-else :size="14" aria-hidden="true" />
+              {{ platformStatus?.running ? 'Распознавание…' : 'Распознать' }}
+            </button>
             <button type="button" class="pack-button quiet small" :disabled="busy || !mods.length" title="Проверить обновления модов на Modrinth" @click="checkUpdates">
               <RefreshCw :size="14" aria-hidden="true" /> Проверить обновления
             </button>
@@ -925,7 +1525,33 @@ onMounted(() => void load())
               <Plus :size="15" aria-hidden="true" /> Modrinth
             </button>
           </div>
+          <div v-else class="pack-actions">
+            <button type="button" class="pack-button small" :disabled="busy" title="Загрузить папку с сохранением путей" @click="folderInput?.click()">
+              <FolderUp :size="14" aria-hidden="true" /> Загрузить папку
+            </button>
+          </div>
         </header>
+
+        <div v-if="tab === 'mods' && platformStatus && (platformStatus.running || platformStatus.lastRunAt || platformStatus.lastError || !platformStatus.providers.curseforge.configured)" class="pack-platform-bar" :class="{ running: platformStatus.running, error: !platformStatus.running && Boolean(platformStatus.lastError) }" role="status">
+          <div class="pack-platform-bar-main">
+            <LoaderCircle v-if="platformStatus.running" :size="14" class="pack-spin" aria-hidden="true" />
+            <strong v-if="platformStatus.running">
+              Распознавание модов<template v-if="platformStatus.queuedCount"> (в очереди {{ platformStatus.queuedCount }})</template>…
+            </strong>
+            <span v-else-if="platformStatus.lastError">
+              Ошибка распознавания: {{ platformStatus.lastError }}
+            </span>
+            <span v-else-if="platformStatus.lastRunAt">
+              Последняя проверка {{ formatDate(platformStatus.lastRunAt) }}: проверено {{ platformStatus.lastVerified }} из {{ platformStatus.lastChecked }}, совпадений {{ platformStatus.lastMatched }}, обновлений {{ platformStatus.lastUpdated }}
+            </span>
+            <span v-else>
+              Modrinth подключен
+            </span>
+          </div>
+          <span v-if="!platformStatus.providers.curseforge.configured" class="pack-platform-note">
+            CurseForge: ключ API не настроен
+          </span>
+        </div>
 
         <div class="pack-file-tools">
           <label class="pack-search">
@@ -948,126 +1574,311 @@ onMounted(() => void load())
           <span class="admin-count">{{ visible.length }} из {{ items.length }}</span>
         </div>
 
+        <div v-if="tab === 'files' && allFileRoots.length" class="pack-folder-nav" aria-label="Навигация по папкам">
+          <div class="pack-folder-pills">
+            <button
+              type="button"
+              class="pack-folder-pill"
+              :class="{ active: !activeFolder }"
+              @click="openFolder('')"
+            >
+              Все папки <span>{{ files.length }}</span>
+            </button>
+            <button
+              v-for="root in allFileRoots"
+              :key="root.path"
+              type="button"
+              class="pack-folder-pill"
+              :class="{ active: activeFolder === root.path || activeFolder.startsWith(root.path + '/') }"
+              @click="openFolder(root.path)"
+            >
+              <Folder :size="13" aria-hidden="true" />
+              {{ root.name }} <span>{{ root.fileCount }}</span>
+            </button>
+          </div>
+          <div v-if="!isFilteringFiles" class="pack-folder-nav-actions">
+            <button type="button" class="pack-button quiet small" @click="expandAllFolders">Развернуть все</button>
+            <button type="button" class="pack-button quiet small" @click="collapseAllFolders">Свернуть все</button>
+          </div>
+        </div>
+
+        <nav v-if="tab === 'files' && folderBreadcrumbs.length" class="pack-breadcrumbs" aria-label="Текущий путь">
+          <button type="button" @click="openFolder('')">Сборка</button>
+          <template v-for="crumb in folderBreadcrumbs" :key="crumb.path">
+            <ChevronRight :size="13" aria-hidden="true" />
+            <button type="button" :aria-current="crumb.path === activeFolder ? 'location' : undefined" @click="openFolder(crumb.path)">
+              {{ crumb.name }}
+            </button>
+          </template>
+        </nav>
+
         <button
           type="button" class="pack-drop" :class="{ dragging }" :disabled="busy" aria-label="Добавить файл"
           @click="fileInput?.click()" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="dropFile"
         >
           <FilePlus2 :size="19" aria-hidden="true" />
-          <span><strong>Добавить файл</strong> или перетащить {{ tab === 'mods' ? 'JAR' : 'конфиг или ZIP' }} сюда</span>
+          <span v-if="tab === 'mods'"><strong>Добавить файл</strong> или перетащить JAR сюда</span>
+          <span v-else><strong>Добавить файл</strong> или перетащить файлы и папки{{ activeFolder ? ' в ' + activeFolder + '/' : '' }}</span>
         </button>
 
         <div class="pack-list-head" :class="{ mods: tab === 'mods' }">
           <span>Файл и путь</span>
-          <span>Источник и хеш</span>
+          <span>{{ tab === 'mods' ? 'Распознавание и хеш' : 'Источник и хеш' }}</span>
           <span>Размер</span>
           <span v-if="tab === 'mods'">Установка</span>
           <span>Действия</span>
         </div>
 
-        <div v-if="!pageItems.length" class="pack-empty">
-          <FolderOpen :size="18" aria-hidden="true" />
-          <span>{{ query || filter !== 'all' ? 'Ничего не найдено' : tab === 'mods' ? 'В сборке пока нет модов' : 'В сборке пока нет файлов' }}</span>
-        </div>
+        <template v-if="tab === 'files'">
+          <div v-if="!fileTreeRows.length" class="pack-empty">
+            <FolderOpen :size="18" aria-hidden="true" />
+            <span>{{ query || filter !== 'all' ? 'Ничего не найдено' : 'В сборке пока нет файлов' }}</span>
+          </div>
 
-        <article v-for="item in pageItems" :key="item.id" class="pack-file" :class="{ mods: tab === 'mods' }">
-          <div class="pack-file-name">
-            <span class="pack-file-icon">
-              <FileText v-if="item.kind === 'config'" :size="15" aria-hidden="true" />
-              <Layers3 v-else :size="15" aria-hidden="true" />
-            </span>
-            <div>
-              <strong :title="item.path">{{ item.filename }}</strong>
-              <code :title="item.path">{{ item.path }}</code>
-            </div>
-          </div>
-          <div class="pack-source">
-            <a v-if="item.modrinthUrl || item.sourceUrl" :href="item.modrinthUrl || item.sourceUrl" target="_blank" rel="noopener noreferrer">
-              {{ item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
-            </a>
-            <span v-else>{{ item.source === 'modrinth' ? 'Modrinth' : item.source === 'upload' ? 'Загрузка' : 'Вручную' }}</span>
-            <code :title="item.sha512">SHA-512 {{ item.sha512.slice(0, 12) }}</code>
-          </div>
-          <span class="pack-size">{{ bytes(item.size) }}</span>
-          <select
-            v-if="tab === 'mods'" class="pack-channel-select pack-install"
-            :value="groupByMod.get(item.id)?.id ?? ''" :aria-label="'Установка ' + item.filename"
-            :disabled="busy || staleDraft || !selectable(item)" @change="assignMod(item, $event)"
-          >
-            <option value="">Обязательный</option>
-            <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
-          </select>
-          <div class="pack-file-actions">
-            <button
-              v-if="item.updateAvailable && confirmDeleteItemId !== item.id"
-              type="button"
-              class="pack-button small update"
-              :disabled="busy"
-              :title="'Обновить до ' + item.updateAvailable.version"
-              @click="update(item)"
+          <template v-for="row in fileTreeRows" :key="row.key">
+            <article
+              v-if="row.type === 'folder'"
+              class="pack-folder-row"
+              :style="{ '--tree-depth': row.depth }"
             >
-              <ArrowDownToLine :size="14" aria-hidden="true" />
-              Обновить
-            </button>
-            <span v-else-if="confirmDeleteItemId !== item.id" class="pack-current">{{ item.modrinthUrl ? 'Зеркало' : 'На сервере' }}</span>
-            <template v-if="confirmDeleteItemId === item.id">
               <button
                 type="button"
-                class="pack-button small danger"
-                :disabled="busy"
-                @click="remove(item)"
+                class="pack-folder-toggle"
+                :aria-expanded="isFilteringFiles ? true : row.expanded"
+                :aria-label="(row.expanded ? 'Свернуть папку ' : 'Развернуть папку ') + row.node.path"
+                @click="toggleFolder(row.node.path)"
               >
-                Удалить
+                <ChevronDown v-if="row.expanded || isFilteringFiles" :size="15" aria-hidden="true" />
+                <ChevronRight v-else :size="15" aria-hidden="true" />
+                <FolderOpen v-if="row.expanded || isFilteringFiles" :size="15" aria-hidden="true" />
+                <Folder v-else :size="15" aria-hidden="true" />
+                <strong :title="row.node.path">{{ row.node.name }}/</strong>
+                <span class="pack-folder-meta">{{ row.node.fileCount }} файлов</span>
+              </button>
+              <span class="pack-size">{{ bytes(row.node.totalSize) }}</span>
+              <div class="pack-file-actions">
+                <button
+                  v-if="activeFolder !== row.node.path"
+                  type="button"
+                  class="pack-button quiet small"
+                  @click="openFolder(row.node.path)"
+                >
+                  Открыть
+                </button>
+              </div>
+            </article>
+
+            <article
+              v-else
+              class="pack-file tree-file"
+              :style="{ '--tree-depth': row.depth }"
+            >
+              <div class="pack-file-name">
+                <span class="pack-file-icon">
+                  <FileText v-if="row.item.kind === 'config'" :size="15" aria-hidden="true" />
+                  <Layers3 v-else :size="15" aria-hidden="true" />
+                </span>
+                <div>
+                  <strong :title="row.item.path">{{ row.item.filename }}</strong>
+                  <code :title="row.item.path">{{ row.item.path }}</code>
+                </div>
+              </div>
+              <div class="pack-source">
+                <a v-if="row.item.modrinthUrl || row.item.sourceUrl" :href="row.item.modrinthUrl || row.item.sourceUrl" target="_blank" rel="noopener noreferrer">
+                  {{ row.item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
+                </a>
+                <span v-else>{{ row.item.source === 'modrinth' ? 'Modrinth' : row.item.source === 'upload' ? 'Загрузка' : 'Вручную' }}</span>
+                <code :title="row.item.sha512">SHA-512 {{ row.item.sha512.slice(0, 12) }}</code>
+              </div>
+              <span class="pack-size">{{ bytes(row.item.size) }}</span>
+              <div class="pack-file-actions">
+                <button
+                  v-if="row.item.updateAvailable && confirmDeleteItemId !== row.item.id"
+                  type="button"
+                  class="pack-button small update"
+                  :disabled="busy"
+                  :title="'Обновить до ' + row.item.updateAvailable.version"
+                  @click="update(row.item)"
+                >
+                  <ArrowDownToLine :size="14" aria-hidden="true" />
+                  Обновить
+                </button>
+                <span v-else-if="confirmDeleteItemId !== row.item.id" class="pack-current">{{ row.item.modrinthUrl ? 'Зеркало' : 'На сервере' }}</span>
+                <template v-if="confirmDeleteItemId === row.item.id">
+                  <button
+                    type="button"
+                    class="pack-button small danger"
+                    :disabled="busy"
+                    @click="remove(row.item)"
+                  >
+                    Удалить
+                  </button>
+                  <button
+                    type="button"
+                    class="pack-button quiet small"
+                    :disabled="busy"
+                    @click="confirmDeleteItemId = ''"
+                  >
+                    Отмена
+                  </button>
+                </template>
+                <button
+                  v-else
+                  type="button"
+                  class="pack-icon-button danger"
+                  :aria-label="'Удалить ' + row.item.filename"
+                  :disabled="busy"
+                  @click="confirmDeleteItemId = row.item.id"
+                >
+                  <Trash2 :size="15" />
+                </button>
+              </div>
+            </article>
+          </template>
+        </template>
+
+        <template v-else>
+          <div v-if="!pageItems.length" class="pack-empty">
+            <FolderOpen :size="18" aria-hidden="true" />
+            <span>{{ query || filter !== 'all' ? 'Ничего не найдено' : 'В сборке пока нет модов' }}</span>
+          </div>
+
+          <article v-for="item in pageItems" :key="item.id" class="pack-file mods">
+            <div class="pack-file-name">
+              <span class="pack-file-icon">
+                <Layers3 :size="15" aria-hidden="true" />
+              </span>
+              <div>
+                <strong :title="item.path">{{ item.filename }}</strong>
+                <code :title="item.path">{{ item.path }}</code>
+              </div>
+            </div>
+            <div class="pack-source">
+              <div class="pack-source-line">
+                <span
+                  class="pack-tracking-badge"
+                  :class="resolveTrackingStatus(item).tone"
+                  :title="item.trackingMessage || undefined"
+                >
+                  {{ resolveTrackingStatus(item).label }}
+                </span>
+                <a v-if="item.modrinthUrl || item.sourceUrl" :href="item.modrinthUrl || item.sourceUrl" target="_blank" rel="noopener noreferrer">
+                  {{ item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
+                </a>
+              </div>
+              <code :title="item.sha512">SHA-512 {{ item.sha512.slice(0, 12) }}</code>
+            </div>
+            <span class="pack-size">{{ bytes(item.size) }}</span>
+            <select
+              class="pack-channel-select pack-install"
+              :value="groupByMod.get(item.id)?.id ?? ''" :aria-label="'Установка ' + item.filename"
+              :disabled="busy || staleDraft || !selectable(item)" @change="assignMod(item, $event)"
+            >
+              <option value="">Обязательный</option>
+              <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
+            </select>
+            <div class="pack-file-actions">
+              <button
+                v-if="item.updateAvailable && confirmDeleteItemId !== item.id"
+                type="button"
+                class="pack-button small update"
+                :disabled="busy"
+                :title="'Обновить до ' + item.updateAvailable.version"
+                @click="update(item)"
+              >
+                <ArrowDownToLine :size="14" aria-hidden="true" />
+                Обновить
               </button>
               <button
+                v-else-if="confirmDeleteItemId !== item.id && selectable(item)"
                 type="button"
                 class="pack-button quiet small"
                 :disabled="busy"
-                @click="confirmDeleteItemId = ''"
+                :title="'Выбрать точную версию ' + item.filename"
+                @click="openVersionDialog(item)"
               >
-                Отмена
+                Версия
               </button>
-            </template>
-            <button
-              v-else
-              type="button"
-              class="pack-icon-button danger"
-              :aria-label="'Удалить ' + item.filename"
-              :disabled="busy"
-              @click="confirmDeleteItemId = item.id"
-            >
-              <Trash2 :size="15" />
-            </button>
-          </div>
-        </article>
+              <span v-else-if="confirmDeleteItemId !== item.id" class="pack-current">{{ item.modrinthUrl ? 'Зеркало' : 'На сервере' }}</span>
+              <template v-if="confirmDeleteItemId === item.id">
+                <button
+                  type="button"
+                  class="pack-button small danger"
+                  :disabled="busy"
+                  @click="remove(item)"
+                >
+                  Удалить
+                </button>
+                <button
+                  type="button"
+                  class="pack-button quiet small"
+                  :disabled="busy"
+                  @click="confirmDeleteItemId = ''"
+                >
+                  Отмена
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="pack-icon-button danger"
+                :aria-label="'Удалить ' + item.filename"
+                :disabled="busy"
+                @click="confirmDeleteItemId = item.id"
+              >
+                <Trash2 :size="15" />
+              </button>
+            </div>
+          </article>
 
-        <footer v-if="pageCount > 1" class="pack-pagination">
-          <span>{{ pageItems.length }} из {{ visible.length }} · стр. {{ page + 1 }}/{{ pageCount }}</span>
-          <div>
-            <button type="button" class="pack-icon-button" aria-label="Предыдущая страница" :disabled="page === 0" @click="page--">
-              <ChevronLeft :size="16" />
-            </button>
-            <button type="button" class="pack-icon-button" aria-label="Следующая страница" :disabled="page + 1 >= pageCount" @click="page++">
-              <ChevronRight :size="16" />
-            </button>
-          </div>
-        </footer>
+          <footer v-if="pageCount > 1" class="pack-pagination">
+            <span>{{ pageItems.length }} из {{ visible.length }} · стр. {{ page + 1 }}/{{ pageCount }}</span>
+            <div>
+              <button type="button" class="pack-icon-button" aria-label="Предыдущая страница" :disabled="page === 0" @click="page--">
+                <ChevronLeft :size="16" />
+              </button>
+              <button type="button" class="pack-icon-button" aria-label="Следующая страница" :disabled="page + 1 >= pageCount" @click="page++">
+                <ChevronRight :size="16" />
+              </button>
+            </div>
+          </footer>
+        </template>
       </section>
 
       <dialog ref="dialog" class="pack-dialog" :data-mode="mode" aria-labelledby="pack-dialog-title" @cancel.prevent="!busy && closeDialog()" @click="closeOnBackdrop">
         <header class="pack-section-title">
-          <h3 id="pack-dialog-title">{{ mode === 'modrinth' ? 'Добавить мод с Modrinth' : mode === 'publish' ? 'Публикация сборки' : mode === 'import' ? 'Импорт сборки' : mode === 'group' ? 'Группа модов' : 'Добавить файл' }}</h3>
+          <h3 id="pack-dialog-title">{{ mode === 'modrinth' ? 'Добавить мод с Modrinth' : mode === 'publish' ? 'Публикация сборки' : mode === 'import' ? 'Импорт сборки' : mode === 'group' ? 'Группа модов' : mode === 'version' ? 'Выбор версии мода' : 'Добавить файл' }}</h3>
           <button type="button" class="pack-icon-button" :disabled="busy" aria-label="Закрыть окно" @click="closeDialog()">
             <X :size="16" />
           </button>
         </header>
         <div v-if="error" class="pack-toast error" role="alert">{{ error }}</div>
-        <div v-if="busy" class="pack-dialog-status" role="status">
-          <LoaderCircle :size="15" class="pack-spin" aria-hidden="true" />
-          {{ status }} {{ uploadProgress === null ? '' : uploadProgress + '%' }}
+        <div v-if="busy" class="pack-upload-status" role="status">
+          <div class="pack-dialog-status">
+            <LoaderCircle :size="15" class="pack-spin" aria-hidden="true" />
+            <span>{{ status }} {{ uploadProgress === null ? '' : uploadProgress + '%' }}</span>
+            <button v-if="uploadStage === 'uploading'" type="button" class="pack-button quiet small" @click="abortUpload">
+              Отменить
+            </button>
+          </div>
+          <progress
+            v-if="uploadStage !== 'idle'"
+            class="pack-native-progress"
+            :max="uploadStage === 'uploading' ? 100 : undefined"
+            :value="uploadStage === 'uploading' ? (uploadProgress ?? 0) : undefined"
+            aria-label="Ход загрузки"
+          />
+          <p v-if="uploadStage === 'uploading' && uploadLoaded !== null && uploadTotal !== null" class="pack-upload-meta">
+            {{ bytes(uploadLoaded) }} из {{ bytes(uploadTotal) }}<template v-if="uploadSpeedBps"> · {{ bytes(uploadSpeedBps) }}/с</template>
+          </p>
+          <p v-else-if="uploadStage === 'processing'" class="pack-upload-meta">
+            Файл передан. Идет обработка на сервере.
+          </p>
         </div>
 
         <form v-if="mode === 'publish'" class="pack-form" @submit.prevent="publish">
-          <p>Модов {{ mods.length }} · Файлов {{ files.length }} · Групп {{ groups.length }}</p>
+          <p>Модов {{ mods.length }} · Файлов {{ files.length }} · Групп {{ groups.length }} · NeoForge {{ savedNeoForge }}</p>
+          <p v-if="neoForgeDirty" class="pack-warn-note">Есть несохраненное изменение версии NeoForge. Сначала нажмите «Сохранить» в настройках.</p>
           <label>Версия сборки
             <input v-model.trim="draft.version" class="pack-note-input" required :disabled="busy">
           </label>
@@ -1088,14 +1899,32 @@ onMounted(() => void load())
 
         <form v-else-if="mode === 'import'" class="pack-form" @submit.prevent="importArchive">
           <button type="button" class="pack-drop" :disabled="busy" @click="importInput?.click()">
-            <Archive :size="18" aria-hidden="true" /> {{ archive?.name || 'Выбрать ZIP или .mrpack' }}
+            <Archive :size="18" aria-hidden="true" />
+            <span>{{ archive ? `${archive.name} (${bytes(archive.size)})` : 'Выбрать ZIP или .mrpack' }}</span>
           </button>
           <label class="pack-replace">
             <input v-model="replace" type="checkbox" :disabled="busy">
             Заменить черновик
           </label>
-          <p>{{ replace ? 'Текущие файлы черновика будут заменены содержимым архива.' : 'Файлы из архива добавятся в текущий черновик.' }}</p>
+          <p>{{ replace ? 'Текущие файлы черновика будут заменены содержимым архива.' : 'Файлы из архива добавятся в текущий черновик.' }} Максимум 2 ГиБ.</p>
           <button type="submit" class="admin-button" :disabled="busy || !archive">Импортировать</button>
+        </form>
+
+        <form v-else-if="mode === 'upload' && pendingUploads.length > 0" class="pack-form" @submit.prevent="addLocal">
+          <p>Файлов {{ pendingUploads.length }} · {{ bytes(pendingUploadTotalSize) }}</p>
+          <label>Базовая папка (необязательно)
+            <input v-model.trim="uploadPrefix" class="pack-note-input" :disabled="busy" placeholder="config/mymod или kubejs/server_scripts">
+          </label>
+          <div class="pack-upload-preview">
+            <div v-for="(entry, index) in pendingUploadRows" :key="index" class="pack-upload-preview-row" :class="{ invalid: !entry.check.valid }">
+              <code :title="entry.resolvedPath">{{ entry.resolvedPath }}</code>
+              <span>{{ bytes(entry.file.size) }}</span>
+              <span v-if="!entry.check.valid" class="pack-upload-error">{{ entry.check.reason }}</span>
+            </div>
+          </div>
+          <button type="submit" class="admin-button" :disabled="busy">
+            <Upload :size="14" aria-hidden="true" /> Загрузить все
+          </button>
         </form>
 
         <form v-else-if="mode === 'upload' && localFile" class="pack-form" @submit.prevent="addLocal">
@@ -1104,11 +1933,66 @@ onMounted(() => void load())
             <input v-model.trim="filePath" class="pack-note-input" required :disabled="busy" placeholder="mods/example.jar">
           </label>
           <p v-if="/\.zip$/i.test(localFile.name)">Для ресурспаков укажите resourcepacks/, для шейдеров – shaderpacks/.</p>
-          <p v-else-if="! /\.jar$/i.test(localFile.name)">Используйте папку config/ или defaultconfigs/.</p>
+          <p v-else-if="! /\.jar$/i.test(localFile.name)">Используйте папку config/, defaultconfigs/, kubejs/ или tacz/.</p>
           <button type="submit" class="admin-button" :disabled="busy">
             <Upload :size="14" aria-hidden="true" /> Добавить
           </button>
         </form>
+
+        <div v-else-if="mode === 'version' && versionTarget" class="pack-form">
+          <div class="pack-version-summary">
+            <strong>{{ versionTarget.filename }}</strong>
+            <code>{{ versionTarget.path }}</code>
+            <div class="pack-source-line">
+              <span class="pack-tracking-badge" :class="resolveTrackingStatus(versionTarget).tone">
+                {{ resolveTrackingStatus(versionTarget).label }}
+              </span>
+              <code :title="versionTarget.sha512">SHA-512 {{ versionTarget.sha512.slice(0, 12) }}</code>
+              <code v-if="versionData?.provider || versionTarget.platformMatch?.provider">
+                {{ providerLabel(versionData?.provider ?? versionTarget.platformMatch?.provider) }}
+              </code>
+              <code v-if="versionData?.projectId || versionTarget.projectId">
+                project {{ versionData?.projectId ?? versionTarget.projectId }}
+              </code>
+              <code v-if="versionData?.currentVersion || versionTarget.platformMatch?.version">
+                {{ versionData?.currentVersion ?? versionTarget.platformMatch?.version }}
+              </code>
+            </div>
+          </div>
+          <div v-if="versionLoading" class="pack-dialog-status" role="status">
+            <LoaderCircle :size="15" class="pack-spin" aria-hidden="true" />
+            <span>Загрузка доступных версий…</span>
+          </div>
+          <p v-else-if="versionError" class="pack-warn-note">{{ versionError }}</p>
+          <p v-if="!versionLoading && versionData && !versionData.providers.curseforge.configured" class="pack-upload-meta">
+            CurseForge не настроен на сервере; показаны только доступные данные Modrinth.
+          </p>
+          <label v-if="!versionLoading && versionData?.versions.length">Точная версия ({{ providerLabel(versionData.provider) || 'платформа' }})
+            <select v-model="versionChoiceId" class="pack-channel-select" :disabled="busy">
+              <option
+                v-for="opt in versionData.versions"
+                :key="opt.versionId"
+                :value="opt.versionId"
+                :disabled="!opt.downloadable"
+              >
+                {{ opt.version }} · {{ opt.versionType }} · {{ opt.filename }}<template v-if="opt.current"> (текущая)</template><template v-else-if="!opt.downloadable"> (недоступна{{ opt.unavailableReason ? ': ' + opt.unavailableReason : '' }})</template>
+              </option>
+            </select>
+          </label>
+          <div v-if="!versionLoading && selectedVersionOption" class="pack-version-detail">
+            <code>{{ selectedVersionOption.filename }}</code>
+            <code v-if="selectedVersionOption.sha512" :title="selectedVersionOption.sha512">SHA-512 {{ selectedVersionOption.sha512.slice(0, 12) }}</code>
+            <span v-if="selectedVersionOption.unavailableReason" class="pack-warn-note">{{ selectedVersionOption.unavailableReason }}</span>
+          </div>
+          <div class="pack-section-title">
+            <button type="button" class="pack-button quiet small" :disabled="busy || versionLoading" @click="loadItemVersions(versionTarget)">
+              <RefreshCw :size="14" aria-hidden="true" /> Обновить список
+            </button>
+            <button type="button" class="admin-button" :disabled="busy || versionLoading || !canApplySelectedVersion" @click="applyExactVersion">
+              Применить версию
+            </button>
+          </div>
+        </div>
 
         <form v-else-if="mode === 'group' && groupEditor" class="pack-form" @submit.prevent="saveGroup">
           <label>Название группы

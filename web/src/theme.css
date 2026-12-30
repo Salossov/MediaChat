@@ -18,7 +18,9 @@ h1,h2,h3,.brand,.shell .ts-title{font-family:"Instrument Sans","Segoe UI Variabl
 .shell .ts-title,.profile-heading h1{font-size:30px;font-weight:620;letter-spacing:-.03em}
 .shell .ts-title{margin-bottom:20px}
 .shell .identity{padding-left:12px}
+.shell .identity .avatar-empty{width:29px;height:29px;border:1px solid var(--line);border-radius:4px;flex:none}
 .shell .identity .community-bell-count{display:grid;overflow:visible}
+.demo .avatar-empty{width:22px;height:22px;border:1px solid var(--line);border-radius:3px;flex:none}
 .shell footer{padding:18px 0 22px}
 .profile-heading{margin-bottom:24px}
 .profile-tabs{min-width:min(100%,420px)}

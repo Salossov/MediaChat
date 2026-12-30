@@ -65,6 +65,33 @@
   outline-offset: -4px;
 }
 
+.stage-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: 260px;
+  padding: 24px 16px;
+  color: var(--dim);
+  text-align: center;
+}
+
+.stage-empty strong {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.stage-empty span {
+  max-width: 240px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.profile-overview .stage-empty {
+  min-height: 220px;
+}
+
 .profile-layout > .stage .spin,
 .closet > .stage .spin {
   width: auto;
@@ -343,6 +370,13 @@
 
 .closet-selection h3 { overflow-wrap: anywhere }
 
+.closet-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .closet .skin-search {
   display: grid;
   gap: 8px;
@@ -508,6 +542,122 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.skin-history {
+  display: grid;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.skin-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skin-history-head h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.skin-history-head .hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+.skin-history-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.skin-history-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+  gap: 8px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 2px;
+}
+
+.skin-history-item {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 8px 6px;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--night);
+  font: inherit;
+  cursor: pointer;
+}
+
+.skin-history-item:hover:enabled {
+  background: var(--surface);
+}
+
+.skin-history-item.picked {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--active);
+}
+
+.skin-history-item.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+
+.skin-history-item .mark {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  color: var(--accent);
+}
+
+.skin-history-thumb {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--well);
+}
+
+.skin-history-thumb canvas {
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.skin-history-meta {
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.skin-history-badge {
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--accent);
+}
+
+.skin-history-badge.is-active {
+  color: var(--text);
+  opacity: .85;
+}
+
+.skin-history-more {
+  display: flex;
+  justify-content: center;
 }
 
 @media (max-width: 760px) {

@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -258,13 +259,19 @@ internal static class Tests
         foreach (var badPath in new[] {
                      "mods/sub/a.jar", "config/../outside.toml", "config/%2e%2e/x.toml",
                      "resourcepacks/sub/pack.zip", "shaderpacks/pack.jar", "other/file.toml",
-                     "config/a.conf", "config/a.ini", "config/a.json5",
+                     "config/a.conf", "config/a.exe", "config/a.bat", "config/a.sh",
                      "config/nul/a.toml", "config/com1/a.toml", "config/lpt2/a.toml",
                      "config/options.txt", "config/servers.dat", "config/usercache.json",
                      "config/launcher_profiles.json", "config/log/debug.txt", "config/logs/debug.txt",
                      "config/saves/data.json", "config/screenshots/a.txt", "config/journeymap/cfg.json",
-                     "config/xaero/cfg.json", "config/auth/cfg.json", "config/token/cfg.json",
+                     "xaero/minimap/waypoints.txt", "config/spark/tmp-client/about.txt", "config/auth/cfg.json", "config/token/cfg.json",
                      "config/password/cfg.json", "config/account/cfg.json",
+                     "config/jei/world/bookmarks.ini", "config/cache/a.json", "config/backups/a.json",
+                     "config/crash-reports/a.txt", "config/secrets/a.json", "config/command_history.txt",
+                     "kubejs/local/client.json", "kubejs/exported/dump.json",
+                     "kubejs/config/web_server.json", "kubejs/config/web_server.properties",
+                     "kubejs/script.exe", "kubejs/sub/../escape.js",
+                     "tacz/backups/gun.json", "tacz/tacz_backups/gun.json", "tacz/run.bat", "tacz/mod.jar",
                      "defaultconfigs/auth/secret.json", "defaultconfigs/options.txt" })
         {
             var bad = Item(Path.GetFileName(badPath), "x");
@@ -272,15 +279,44 @@ internal static class Tests
             await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(BundleWith(Array.Empty<Mod>(), bad))));
         }
         foreach (var okPath in new[] {
-                     "config/a.toml", "config/a.json", "config/a.cfg", "config/a.properties",
-                     "config/a.yml", "config/a.yaml", "config/a.txt",
+                     "config/a.toml", "config/a.json", "config/a.json5", "config/a.snbt", "config/a.ini",
+                     "config/a.cfg", "config/a.properties", "config/a.yml", "config/a.yaml", "config/a.txt",
+                     "config/a.md", "config/a.css",
                      "config/logging.toml", "config/mod_auth.toml", "config/my_options.txt",
-                     "defaultconfigs/server.toml", "resourcepacks/common.zip", "shaderpacks/glow.zip" })
+                     "defaultconfigs/server.toml", "defaultconfigs/a.json5", "defaultconfigs/a.snbt", "defaultconfigs/a.ini",
+                     "kubejs/server_scripts/recipes.js", "kubejs/startup_scripts/items.js",
+                     "kubejs/client_scripts/lang.json", "kubejs/assets/pack/textures/item.png",
+                     "kubejs/data/pack/recipes/a.json5", "kubejs/assets/pack/sounds/hit.ogg",
+                     "kubejs/scripts/craft.zs", "kubejs/assets/pack/lang/ru_ru.lang",
+                     "tacz/custom_pack/data/guns/rifle.json", "tacz/custom_pack/assets/sounds/fire.ogg",
+                     "tacz/custom_pack/assets/models/rifle.bbmodel", "tacz/custom_pack/scripts/logic.lua",
+                     "tacz/custom_pack/pack.zip", "tacz/custom_pack/assets/models/mesh.obj",
+                     "tacz/custom_pack/assets/models/part.geo",
+                     "resourcepacks/common.zip", "shaderpacks/glow.zip" })
         {
             var ok = Item(Path.GetFileName(okPath), "safe");
             ok.path = okPath;
             Installer.Validate(BundleWith(new[] { Item("MediaChat.jar", "core") }, ok));
         }
+        // Large pack sample (~5300 entries) validates cleanly; above MaxPackEntries is rejected
+        var manyFiles = Enumerable.Range(0, 5300).Select(i =>
+        {
+            var entry = Item($"f{i}.json", "x");
+            entry.path = $"kubejs/data/pack/recipes/f{i}.json";
+            return entry;
+        }).ToArray();
+        var largePack = BundleWith(new[] { Item("MediaChat.jar", "core") }, manyFiles);
+        Installer.Validate(largePack);
+        var encodedLarge = Json.Encode(largePack);
+        Assert(Json.Decode<Pack>(encodedLarge).files.Length == 5300, "large 5300-file manifest JSON roundtrips");
+        var overLimitFiles = Enumerable.Range(0, Installer.MaxPackEntries + 1).Select(i =>
+        {
+            var entry = Item($"f{i}.json", "x");
+            entry.path = $"kubejs/data/pack/f{i}.json";
+            return entry;
+        }).ToArray();
+        await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(BundleWith(Array.Empty<Mod>(), overLimitFiles))));
+
         var mismatched = Item("other.toml", "safe");
         mismatched.path = "config/settings.toml";
         await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(Bundle(mismatched))));
@@ -1166,6 +1202,180 @@ internal static class Tests
             "self-update reports indeterminate manifest check and determinate artifact download progress");
     }
 
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_open(byte[] filename, out IntPtr db);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr callback, IntPtr arg, out IntPtr errMsg);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int sqlite3_close(IntPtr db);
+
+    private static void ExecSqlite(string path, string sql)
+    {
+        var pathBytes = Encoding.UTF8.GetBytes(path + "\0");
+        var sqlBytes = Encoding.UTF8.GetBytes(sql + "\0");
+        Assert(sqlite3_open(pathBytes, out var db) == 0 && db != IntPtr.Zero, "open test sqlite db");
+        try { Assert(sqlite3_exec(db, sqlBytes, IntPtr.Zero, IntPtr.Zero, out _) == 0, "exec test sqlite sql"); }
+        finally { sqlite3_close(db); }
+    }
+
+    private static async Task NeoForgeAndLoaderCompatibility(string root)
+    {
+        // Manifest neoForgeVersion defaults, validation, and preservation through OptionalMods.Select
+        Assert(PackArchive.ResolveNeoForgeVersion((Pack)null) == PackArchive.NeoForgeVersion, "default NeoForge version when pack null");
+        Assert(PackArchive.ResolveNeoForgeVersion(Bundle(Item("a.jar", "a"))) == "21.1.268", "default NeoForge version when omitted");
+        var customPack = Bundle(Item("a.jar", "a"));
+        customPack.neoForgeVersion = "21.1.172";
+        Installer.Validate(customPack);
+        Assert(PackArchive.ResolveNeoForgeVersion(customPack) == "21.1.172", "custom NeoForge version resolved");
+        customPack.neoForgeVersion = "21.1.172-beta";
+        Installer.Validate(customPack);
+        var optMod = Item("opt.jar", "opt");
+        optMod.id = "opt1";
+        customPack.optionalGroups = new[] { new OptionalModGroup { id = "g1", name = "G1", mods = new[] { optMod } } };
+        Assert(OptionalMods.Select(customPack, new[] { "opt1" }).neoForgeVersion == "21.1.172-beta",
+            "OptionalMods.Select preserves neoForgeVersion");
+        foreach (var badVersion in new[] { "", " ", "bad", "21.1;evil", "../1.2.3", "21.1 268", new string('1', 65), "21.1.268\n" })
+        {
+            var invalid = Bundle(Item("a.jar", "a"));
+            invalid.neoForgeVersion = badVersion;
+            await Reject<InvalidDataException>(() => Task.Run(() => Installer.Validate(invalid)));
+        }
+
+        // Archive writers emit custom neoForgeVersion into both mmc-pack.json and modrinth.index.json
+        var fake = new Fake();
+        var core = Item("core.jar", "core-bytes");
+        var archivePack = new Pack { version = "2.1.0", neoForgeVersion = "21.1.199", mods = new[] { core } };
+        fake.Manifest = archivePack;
+        fake.Data[core.name] = "core-bytes";
+        using var api = new Api(Origin, fake);
+        var outDir = Directory.CreateDirectory(Path.Combine(root, "nf-archives")).FullName;
+        var mmcZip = Path.Combine(outDir, "custom.zip");
+        await PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip, mmcZip, archivePack, api, Token, null, CT);
+        using (var zip = new ZipArchive(File.OpenRead(mmcZip), ZipArchiveMode.Read))
+        {
+            using var ms = new MemoryStream();
+            zip.GetEntry("mmc-pack.json").Open().CopyTo(ms);
+            var mmc = Json.Decode<MmcPackManifest>(ms.ToArray());
+            Assert(mmc.components.Single(c => c.uid == "net.neoforged").version == "21.1.199",
+                "mmc-pack.json uses manifest neoForgeVersion");
+        }
+        var mrZip = Path.Combine(outDir, "custom.mrpack");
+        await PackArchive.BuildAsync(LauncherArchiveFormat.ModrinthMrpack, mrZip, archivePack, api, Token, null, CT);
+        using (var zip = new ZipArchive(File.OpenRead(mrZip), ZipArchiveMode.Read))
+        {
+            using var ms = new MemoryStream();
+            zip.GetEntry("modrinth.index.json").Open().CopyTo(ms);
+            var index = Json.Decode<ModrinthIndex>(ms.ToArray());
+            Assert(index.dependencies["neoforge"] == "21.1.199" && index.dependencies["minecraft"] == PackArchive.MinecraftVersion,
+                "modrinth.index.json uses manifest neoForgeVersion");
+        }
+
+        // Targeted Prism/MultiMC mmc-pack.json inspection
+        var prismRoot = Directory.CreateDirectory(Path.Combine(root, "loader-prism")).FullName;
+        var prismInst = Directory.CreateDirectory(Path.Combine(prismRoot, "instances", "pack1")).FullName;
+        var prismGame = Directory.CreateDirectory(Path.Combine(prismInst, ".minecraft")).FullName;
+        var prismProfile = new Profile("Prism / pack1", prismGame, @"C:\P\prismlauncher.exe", prismRoot, "prismlauncher.exe");
+        var mmcFile = Path.Combine(prismInst, "mmc-pack.json");
+
+        void WriteMmc(params MmcPackComponent[] components) =>
+            File.WriteAllBytes(mmcFile, Json.Encode(new MmcPackManifest { formatVersion = 1, components = components }));
+
+        WriteMmc(
+            new MmcPackComponent { uid = "net.minecraft", version = "1.21.1", important = true },
+            new MmcPackComponent { uid = "net.neoforged", version = "21.1.268", important = false });
+        var beforeBytes = File.ReadAllBytes(mmcFile);
+        var match = LoaderCompatibility.Check(prismProfile, "21.1.268");
+        Assert(match.Status == LoaderCompatibilityStatus.Match && !match.NeedsWarning && !match.IsMismatch &&
+            File.ReadAllBytes(mmcFile).SequenceEqual(beforeBytes), "Prism matching NeoForge detected read-only");
+
+        WriteMmc(
+            new MmcPackComponent { uid = "net.minecraft", version = "1.21.1", important = true },
+            new MmcPackComponent { uid = "net.neoforged", version = "21.1.200", important = false });
+        beforeBytes = File.ReadAllBytes(mmcFile);
+        var mismatch = LoaderCompatibility.Check(prismProfile, "21.1.268");
+        Assert(mismatch.Status == LoaderCompatibilityStatus.NeoForgeMismatch && mismatch.IsMismatch &&
+            mismatch.Message.Contains("21.1.200") && mismatch.Message.Contains("21.1.268") &&
+            File.ReadAllBytes(mmcFile).SequenceEqual(beforeBytes), "Prism NeoForge mismatch warns without modifying file");
+        Assert(LoaderCompatibility.Check(prismProfile, "21.1.200").Status == LoaderCompatibilityStatus.Match,
+            "recommended NeoForge change flips compatibility check to match");
+
+        WriteMmc(
+            new MmcPackComponent { uid = "net.minecraft", version = "1.21.1", important = true },
+            new MmcPackComponent { uid = "net.fabricmc.fabric-loader", version = "0.16.9", important = false });
+        var fabric = LoaderCompatibility.Check(prismProfile, "21.1.268");
+        Assert(fabric.Status == LoaderCompatibilityStatus.LoaderMismatch && fabric.IsMismatch && fabric.Message.Contains("Fabric 0.16.9"),
+            "Prism Fabric loader mismatch detected");
+
+        WriteMmc(new MmcPackComponent { uid = "net.minecraft", version = "1.21.1", important = true });
+        var vanilla = LoaderCompatibility.Check(prismProfile, "21.1.268");
+        Assert(vanilla.Status == LoaderCompatibilityStatus.LoaderMismatch && vanilla.IsMismatch && vanilla.Message.Contains("Vanilla"),
+            "Prism Vanilla mismatch detected");
+
+        WriteMmc(
+            new MmcPackComponent { uid = "net.minecraft", version = "1.20.4", important = true },
+            new MmcPackComponent { uid = "net.neoforged", version = "21.1.268", important = false });
+        var mcMismatch = LoaderCompatibility.Check(prismProfile, "21.1.268");
+        Assert(mcMismatch.Status == LoaderCompatibilityStatus.MinecraftMismatch && mcMismatch.IsMismatch && mcMismatch.Message.Contains("1.20.4"),
+            "Prism Minecraft version mismatch detected");
+
+        WriteMmc(
+            new MmcPackComponent { uid = "net.minecraft", version = "1.21.1", important = true },
+            new MmcPackComponent { uid = "net.neoforged", version = "21.1.268", important = false },
+            new MmcPackComponent { uid = "net.fabricmc.fabric-loader", version = "0.16.9", important = false });
+        Assert(!LoaderCompatibility.Inspect(prismProfile).IsKnown &&
+            LoaderCompatibility.Check(prismProfile, "21.1.268").Status == LoaderCompatibilityStatus.Unknown,
+            "conflicting loaders reported as Unknown");
+
+        File.WriteAllText(mmcFile, "{broken");
+        Assert(LoaderCompatibility.Check(prismProfile, "21.1.268").Status == LoaderCompatibilityStatus.Unknown,
+            "corrupt mmc-pack.json reported as Unknown");
+
+        // Modrinth profile.json (string and object loader_version)
+        var mrProfileDir = Directory.CreateDirectory(Path.Combine(root, "mr-json-profile")).FullName;
+        var mrJsonProfile = new Profile("Modrinth / json", mrProfileDir);
+        File.WriteAllText(Path.Combine(mrProfileDir, "profile.json"),
+            "{\"metadata\":{\"game_version\":\"1.21.1\",\"loader\":\"neoforge\",\"loader_version\":{\"id\":\"21.1.180\"}}}");
+        var mrObj = LoaderCompatibility.Check(mrJsonProfile, "21.1.268");
+        Assert(mrObj.Status == LoaderCompatibilityStatus.NeoForgeMismatch && mrObj.Detected.LoaderVersion == "21.1.180" &&
+            mrObj.Detected.Source == "profile.json", "Modrinth profile.json object loader_version detected");
+        File.WriteAllText(Path.Combine(mrProfileDir, "profile.json"),
+            "{\"metadata\":{\"game_version\":\"1.21.1\",\"loader\":\"neoforge\",\"loader_version\":\"21.1.268\"}}");
+        Assert(LoaderCompatibility.Check(mrJsonProfile, "21.1.268").Status == LoaderCompatibilityStatus.Match,
+            "Modrinth profile.json string loader_version matches");
+
+        // Modrinth app.db SQLite targeted read-only lookup
+        var mrAppRoot = Directory.CreateDirectory(Path.Combine(root, "ModrinthApp")).FullName;
+        var mrDbProfileDir = Directory.CreateDirectory(Path.Combine(mrAppRoot, "profiles", "MyNeoPack")).FullName;
+        Directory.CreateDirectory(Path.Combine(mrAppRoot, "profiles", "MissingRow"));
+        var dbPath = Path.Combine(mrAppRoot, "app.db");
+        ExecSqlite(dbPath,
+            "CREATE TABLE profiles (path TEXT PRIMARY KEY, game_version TEXT, mod_loader TEXT, mod_loader_version TEXT);" +
+            "INSERT INTO profiles VALUES ('MyNeoPack', '1.21.1', 'neoforge', '21.1.150');");
+        var mrDbBefore = File.ReadAllBytes(dbPath);
+        var mrDbCheck = LoaderCompatibility.Check(new Profile("Modrinth / MyNeoPack", mrDbProfileDir), "21.1.268");
+        Assert(mrDbCheck.Status == LoaderCompatibilityStatus.NeoForgeMismatch && mrDbCheck.Detected.Source == "app.db" &&
+            mrDbCheck.Detected.LoaderVersion == "21.1.150" && File.ReadAllBytes(dbPath).SequenceEqual(mrDbBefore),
+            "Modrinth app.db read-only lookup detects NeoForge mismatch");
+        Assert(LoaderCompatibility.Check(new Profile("Modrinth / MissingRow", Path.Combine(mrAppRoot, "profiles", "MissingRow")), "21.1.268").Status == LoaderCompatibilityStatus.Unknown,
+            "missing Modrinth app.db row reported as Unknown");
+
+        // Manual folder fallback
+        var manualDir = Directory.CreateDirectory(Path.Combine(root, "manual-folder")).FullName;
+        var manualCheck = LoaderCompatibility.Check(new Profile("Manual", manualDir), "21.1.211");
+        Assert(manualCheck.Status == LoaderCompatibilityStatus.Unknown && !manualCheck.IsMismatch && manualCheck.NeedsWarning &&
+            manualCheck.Message.Contains("1.21.1") && manualCheck.Message.Contains("21.1.211"),
+            "manual folder shows helpful Unknown notice with recommended Minecraft and NeoForge");
+
+        foreach (var result in new[] { mismatch, fabric, vanilla, mcMismatch, mrObj, mrDbCheck, manualCheck })
+        {
+            Assert(result.Title.IndexOf('ё') < 0 && result.Title.IndexOf('Ё') < 0 && result.Title.IndexOf('—') < 0 &&
+                result.Message.IndexOf('ё') < 0 && result.Message.IndexOf('Ё') < 0 && result.Message.IndexOf('—') < 0,
+                "compatibility notices avoid yo and em dash");
+        }
+    }
+
     public static async Task<int> Main()
     {
         string basePath = AppDomain.CurrentDomain.BaseDirectory;
@@ -1175,8 +1385,8 @@ internal static class Tests
             Find(root);
             WindowDefaults(root);
             GameGuardAndAutoUpdate(root);
-            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root), LauncherArchivesAndProgress(root));
-            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI, launcher archives, progress)");
+            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root), LauncherArchivesAndProgress(root), NeoForgeAndLoaderCompatibility(root));
+            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI, launcher archives, progress, NeoForge compatibility)");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }

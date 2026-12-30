@@ -4,7 +4,7 @@ import {join} from 'node:path'
 import {check,hash,root,session,Store,type Routes,type Session} from './core'
 import {HEARTBEAT_MS,MAX_CLIENTS_PER_USER,MAX_STREAM_QUEUE,MAX_TOTAL_CLIENTS} from './events'
 import {stream} from './files'
-import {effectivePackRelease,modrinthProjectId,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
+import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,modrinthProjectId,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
 import {readModPresentation,type ModPresentation} from './pack-presentation'
 
 type PackSubscriber={
@@ -179,11 +179,11 @@ export function pack(s:Store,route:Routes){
         group.mods.push({...entry,title,version,iconUrl:icon?'/api/pack/icons/'+entry.sha256:undefined,
           modrinthProjectId:modrinthProjectId(entry)})
       }
-      return {version:snapshot.version,mods,files,optionalGroups:[...groups.values()]}
+      return {version:snapshot.version,neoForgeVersion:snapshot.neoForgeVersion,mods,files,optionalGroups:[...groups.values()]}
     }
     const mods=(await manifest()).map(({path,...entry})=>entry)
     const version=hash(JSON.stringify(mods)).slice(0,16)
-    if(withOptional)return {version,mods,files:[],optionalGroups:[]}
+    if(withOptional)return {version,neoForgeVersion:DEFAULT_NEOFORGE_VERSION,mods,files:[],optionalGroups:[]}
     return {version,mods}
   })
   route('GET','/api/pack/icons/:digest',async(req,{digest})=>{
@@ -199,7 +199,7 @@ export function pack(s:Store,route:Routes){
     const active=session(s,req,'desktop')
     const published=await publishedFile(s,digest,active.userId)
     if(published)return stream(req,published.path,published.name,published.kind==='mod'?'application/java-archive':published.kind==='resourcepack'||published.kind==='shader'?'application/zip':'application/octet-stream')
-    check(!publishedPack(s,active.userId),'Версия сборки изменилась. Обновите список.',404)
+    check(!effectivePackRelease(s,active.userId),'Версия сборки изменилась. Обновите список.',404)
     const entry=(await manifest()).find(m=>m.sha256===digest)
     check(entry,'Версия сборки изменилась. Обновите список.',404)
     return stream(req,entry.path,entry.name,'application/java-archive')

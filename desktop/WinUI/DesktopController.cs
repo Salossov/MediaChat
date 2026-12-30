@@ -77,6 +77,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool packCheckQueued;
     private bool packUpdateAvailable;
     private bool buildInstalled;
+    private string recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
+    private LoaderCompatibilityResult loaderCompatibility;
     private int accountGeneration;
     private string status = "";
     private string serverError = "";
@@ -167,6 +169,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         }
     }
     public string SelectedPath => SelectedProfile?.Folder ?? "";
+    public bool ShowLoaderNotice => IsAuthenticated && SelectedProfile != null && loaderCompatibility?.NeedsWarning == true;
+    public bool IsLoaderMismatch => loaderCompatibility?.IsMismatch == true;
+    public string LoaderNoticeTitle => loaderCompatibility?.Title ?? "";
+    public string LoaderNoticeMessage => loaderCompatibility?.Message ?? "";
+    public InfoBarSeverity LoaderNoticeSeverity => IsLoaderMismatch ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
     public bool IsBusy => active != null;
     public bool HasProgress => IsBusy && progressVisible;
     public bool IsProgressIndeterminate => progressIndeterminate;
@@ -282,6 +289,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(AllowLivePacks));
         Changed(nameof(AutomaticAppUpdates));
         Changed(nameof(AppVersion));
+        Changed(nameof(ShowLoaderNotice));
+        Changed(nameof(IsLoaderMismatch));
+        Changed(nameof(LoaderNoticeTitle));
+        Changed(nameof(LoaderNoticeMessage));
+        Changed(nameof(LoaderNoticeSeverity));
         var shouldCheck = !exiting && ServerReady && AutomaticAppUpdates && selfUpdater.HasTrustedKeys;
         if (shouldCheck && !timer.IsRunning) timer.Start();
         if (!shouldCheck) timer.Stop();
@@ -457,6 +469,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 SetAccount(null);
                 updateNotice = null;
                 LastSelfUpdateStatus = null;
+                recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
+                SetLoaderCompatibility(null);
                 ResetDeferral();
                 Connect(next);
                 ReplaceLaunchers(Array.Empty<LauncherOption>(), null);
@@ -584,6 +598,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         session = null;
         brokerConfig = null;
         SetAccount(null);
+        recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
+        SetLoaderCompatibility(null);
         ResetDeferral();
         tray?.SetStatus(null);
         ReplaceProfiles(Array.Empty<Profile>(), null);
@@ -660,6 +676,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             SetPackAction(false, false);
             SetGameRunning(gameRunning, false);
+            SetLoaderCompatibility(null);
             RequestPackCheck();
         }
         Changed(nameof(SelectedProfile));
@@ -679,9 +696,55 @@ internal sealed class DesktopController : INotifyPropertyChanged
         var current = session;
         BuildStatus = IsAuthenticated && folder != null ? "Проверяем сборку..." : "Сборка не выбрана";
         _ = ObserveGameAsync();
-        if (!IsAuthenticated || current == null || folder == null || exiting) return;
+        if (!IsAuthenticated || current == null || folder == null || exiting)
+        {
+            SetLoaderCompatibility(null);
+            return;
+        }
         _ = RefreshBuildStatusAsync(folder, storage, ct);
+        _ = RefreshLoaderCompatibilityAsync(SelectedProfile, recommendedNeoForgeVersion, ct);
         _ = LoadBrokerConfigAsync(folder, current.Token, ct);
+    }
+
+    private void SetLoaderCompatibility(LoaderCompatibilityResult result)
+    {
+        loaderCompatibility = result;
+        Changed(nameof(ShowLoaderNotice));
+        Changed(nameof(IsLoaderMismatch));
+        Changed(nameof(LoaderNoticeTitle));
+        Changed(nameof(LoaderNoticeMessage));
+        Changed(nameof(LoaderNoticeSeverity));
+    }
+
+    private void UpdateRecommendedNeoForge(Pack manifest)
+    {
+        var resolved = PackArchive.ResolveNeoForgeVersion(manifest);
+        if (string.Equals(recommendedNeoForgeVersion, resolved, StringComparison.OrdinalIgnoreCase)) return;
+        recommendedNeoForgeVersion = resolved;
+        var profile = SelectedProfile;
+        var ct = selectionLifetime?.Token ?? originLifetime.Token;
+        if (IsAuthenticated && profile != null && !exiting)
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!exiting && EqualPath(SelectedProfile?.Folder, profile.Folder))
+                    _ = RefreshLoaderCompatibilityAsync(profile, resolved, ct);
+            });
+    }
+
+    private async Task RefreshLoaderCompatibilityAsync(Profile profile, string recommended, CancellationToken ct)
+    {
+        try
+        {
+            var result = await Task.Run(() => LoaderCompatibility.Check(profile, recommended), ct);
+            ct.ThrowIfCancellationRequested();
+            if (EqualPath(SelectedProfile?.Folder, profile.Folder))
+                SetLoaderCompatibility(result);
+        }
+        catch (Exception)
+        {
+            if (!ct.IsCancellationRequested && EqualPath(SelectedProfile?.Folder, profile.Folder))
+                SetLoaderCompatibility(null);
+        }
     }
 
     private async Task RefreshBuildStatusAsync(string folder, Storage currentStorage, CancellationToken ct)
@@ -958,13 +1021,39 @@ internal sealed class DesktopController : INotifyPropertyChanged
         return profile.InstanceId != null ? "Найден и выбран инстанс лаунчера." : "Папка сборки выбрана.";
     });
 
-    internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync("Открываем лаунчер...", ct =>
+    internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync("Проверяем запуск...", async ct =>
     {
         ct.ThrowIfCancellationRequested();
-        if (!StartProcess(MediaChat.Profiles.StartInfo(SelectedProfile, SelectedLauncher.ExecutablePath)))
-            return Task.FromResult("Не удалось запустить лаунчер.");
-        launchedGameFolder = SelectedProfile?.Folder;
-        return Task.FromResult("Лаунчер запущен.");
+        var profile = SelectedProfile;
+        var launcher = SelectedLauncher;
+        if (profile != null)
+        {
+            var compat = await Task.Run(() => LoaderCompatibility.Check(profile, recommendedNeoForgeVersion), ct);
+            if (EqualPath(SelectedProfile?.Folder, profile.Folder))
+                SetLoaderCompatibility(compat);
+            if (compat.IsMismatch)
+            {
+                var details = new StackPanel { Spacing = 8 };
+                details.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    IsClosable = false,
+                    Severity = InfoBarSeverity.Warning,
+                    Title = compat.Title,
+                    Message = compat.Message
+                });
+                details.Children.Add(new LocationLink { Location = profile.Folder });
+                details.Children.Add(DialogText("Можно продолжить запуск с текущей версией загрузчика или отменить и выбрать другой инстанс."));
+                if (!await ConfirmAsync("Несовместимая версия загрузчика", details, ct, "Все равно играть"))
+                    return "Запуск отменен.";
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        Status = "Открываем лаунчер...";
+        if (!StartProcess(MediaChat.Profiles.StartInfo(profile, launcher.ExecutablePath)))
+            return "Не удалось запустить лаунчер.";
+        launchedGameFolder = profile?.Folder;
+        return "Лаунчер запущен.";
     });
 
     internal Task ChooseLauncherAsync() => RunAsync("Выберите EXE лаунчера Minecraft.", async ct =>
@@ -1470,6 +1559,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var manifest = await api.Manifest(token, ct);
         Installer.Validate(manifest);
+        UpdateRecommendedNeoForge(manifest);
         return manifest;
     }
 
@@ -1606,6 +1696,24 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 return "В наборе нет файлов для установки.";
             var details = new StackPanel { Spacing = 6 };
             details.Children.Add(DialogText($"Версия {pack.version}, файлов: {files.Length}"));
+            if (!liveOnly)
+            {
+                var profile = EqualPath(SelectedProfile?.Folder, folder)
+                    ? SelectedProfile
+                    : new Profile("", folder, SelectedLauncher?.ExecutablePath);
+                var compat = await Task.Run(() => LoaderCompatibility.Check(profile, PackArchive.ResolveNeoForgeVersion(pack)), ct);
+                if (EqualPath(SelectedProfile?.Folder, folder))
+                    SetLoaderCompatibility(compat);
+                if (compat.NeedsWarning)
+                    details.Children.Add(new InfoBar
+                    {
+                        IsOpen = true,
+                        IsClosable = false,
+                        Severity = compat.IsMismatch ? InfoBarSeverity.Warning : InfoBarSeverity.Informational,
+                        Title = compat.Title,
+                        Message = compat.Message
+                    });
+            }
             foreach (var file in files.Take(8))
                 details.Children.Add(new LocationLink { Location = Path.Combine(folder, file), Caption = file });
             if (files.Length > 8) details.Children.Add(DialogText("И еще " + (files.Length - 8)));

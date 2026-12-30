@@ -213,6 +213,13 @@
                                     <local:LocationLink x:Name="ProfilePath"
                                                         Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
                                                         AutomationProperties.Name="Папка сборки" Visibility="Collapsed" />
+                                    <InfoBar x:Name="LoaderNoticeBar"
+                                             IsOpen="{x:Bind Controller.ShowLoaderNotice, Mode=OneWay}"
+                                             IsClosable="False"
+                                             Severity="{x:Bind Controller.LoaderNoticeSeverity, Mode=OneWay}"
+                                             Title="{x:Bind Controller.LoaderNoticeTitle, Mode=OneWay}"
+                                             Message="{x:Bind Controller.LoaderNoticeMessage, Mode=OneWay}"
+                                             Visibility="Collapsed" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button Style="{StaticResource AccentButtonStyle}" MinWidth="100" MinHeight="36"
                                                 AutomationProperties.Name="Играть"

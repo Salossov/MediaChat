@@ -1,11 +1,12 @@
 import {unlink} from 'node:fs/promises'
 import {statSync} from 'node:fs'
 import {join} from 'node:path'
-import {randomBytes,randomInt} from 'node:crypto'
+import {createHash,randomBytes,randomInt} from 'node:crypto'
 import sharp from 'sharp'
 import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,type Routes,type User} from './core'
 import {drive,driveAccess,uploadFolder} from './drive'
 import {publishLookEvent} from './events'
+import {resolveOfficialLook} from './looks'
 import {preparePackAnimation} from './chat-media'
 import {
   DEFAULT_SHARED_DRIVE_QUOTA_BYTES,
@@ -254,6 +255,47 @@ async function texture(raw:unknown,height:number){
     return await image.png().toBuffer()
   }catch{check(false,'Нужен корректный PNG 64 × '+height+'.')}
 }
+const MAX_SKIN_HISTORY_LIMIT=48
+const DEFAULT_SKIN_HISTORY_LIMIT=12
+const SKIN_HISTORY_CURSOR_RE=/^(\d{1,16}):([0-9a-f-]{1,64})$/i
+const sha256Bytes=(data:Uint8Array)=>createHash('sha256').update(data).digest('hex')
+function parseSkinHistoryCursor(raw:string|null){
+  if(!raw)return null
+  const match=SKIN_HISTORY_CURSOR_RE.exec(raw.trim())
+  check(match,'Некорректный курсор истории скинов.')
+  const ts=Number(match[1])
+  check(Number.isSafeInteger(ts)&&ts>=0,'Некорректный курсор истории скинов.')
+  return {ts,id:match[2]!}
+}
+function recordSkinHistory(s:Store,userId:string,data:Uint8Array,thin:boolean,atMs:number,bumpExisting:boolean){
+  const sha256=sha256Bytes(data)
+  const thinInt=thin?1:0
+  s.run(
+    'INSERT INTO skin_history(id,userId,sha256,thin,data,createdAt,lastUsedAt) VALUES(?,?,?,?,?,?,?) ON CONFLICT(userId,sha256,thin) DO NOTHING',
+    uuid(),userId,sha256,thinInt,data,atMs,atMs
+  )
+  if(bumpExisting){
+    s.run(
+      'UPDATE skin_history SET lastUsedAt=? WHERE userId=? AND sha256=? AND thin=? AND lastUsedAt<?',
+      atMs,userId,sha256,thinInt,atMs
+    )
+  }
+  return sha256
+}
+function ensureActiveSkinHistory(s:Store,userId:string){
+  const active=s.one<{skin:Uint8Array<ArrayBuffer>|null,thin:boolean|number}>(
+    'SELECT skin,thin FROM users WHERE id=?',
+    userId
+  )
+  if(!active?.skin)return {sha256:null as string|null,thin:0}
+  const thin=Boolean(active.thin)
+  const sha256=recordSkinHistory(s,userId,active.skin,thin,Date.now(),false)
+  return {sha256,thin:thin?1:0}
+}
+function latestSkinHistoryTs(s:Store,userId:string){
+  const row=s.one<{ts:number|string|bigint|null}>('SELECT max(lastUsedAt) ts FROM skin_history WHERE userId=?',userId)
+  return Number(row?.ts??0)
+}
 export function media(s:Store,route:Routes){
   for(const method of ['GET','HEAD'] as const)route(method,'/watermedia/',()=>new Response(method==='HEAD'?null:'WaterMedia',{headers:{
     'Content-Type':'text/plain; charset=utf-8','Content-Length':'10','Cache-Control':'no-store',
@@ -303,6 +345,69 @@ export function media(s:Store,route:Routes){
     check(link,'Не удалось опубликовать медиа.',503)
     return {ok:true,waterUri:'water://remote/'+link.id,waterUrl:s.config.origin+'/watermedia/'+link.id}
   })
+  const serveLookPng=(data:Uint8Array<ArrayBuffer>|null)=>{
+    check(data,'Нет текстуры.',404)
+    return new Response(data,{
+      headers:{
+        'Content-Type':'image/png',
+        'Content-Length':String(data.byteLength),
+        'Cache-Control':'private, no-store',
+        'X-Content-Type-Options':'nosniff',
+        'Content-Security-Policy':"default-src 'none'; sandbox",
+        'Referrer-Policy':'no-referrer',
+        'X-Frame-Options':'DENY'
+      }
+    })
+  }
+  route('GET','/api/look',async req=>{
+    const {userId}=session(s,req,'web')
+    await resolveOfficialLook(s,userId,false)
+    return s.user(userId)
+  })
+  route('GET','/api/look/history',req=>{
+    const {userId}=session(s,req,'web')
+    const url=new URL(req.url)
+    const rawLimit=url.searchParams.get('limit')
+    const limit=rawLimit===null?DEFAULT_SKIN_HISTORY_LIMIT:Number(rawLimit)
+    check(Number.isSafeInteger(limit)&&limit>=1&&limit<=MAX_SKIN_HISTORY_LIMIT,'Укажите лимит от 1 до '+MAX_SKIN_HISTORY_LIMIT+'.')
+    const cursor=parseSkinHistoryCursor(url.searchParams.get('before'))
+    const active=ensureActiveSkinHistory(s,userId)
+    type HistoryRow={id:string,sha256:string,thin:boolean|number,createdAt:number|string|bigint,lastUsedAt:number|string|bigint}
+    const rows=cursor
+      ?s.all<HistoryRow>(
+        `SELECT id,sha256,thin,createdAt,lastUsedAt FROM skin_history
+         WHERE userId=? AND (lastUsedAt<? OR (lastUsedAt=? AND id<?))
+         ORDER BY lastUsedAt DESC,id DESC LIMIT ?`,
+        userId,cursor.ts,cursor.ts,cursor.id,limit+1
+      )
+      :s.all<HistoryRow>(
+        `SELECT id,sha256,thin,createdAt,lastUsedAt FROM skin_history
+         WHERE userId=? ORDER BY lastUsedAt DESC,id DESC LIMIT ?`,
+        userId,limit+1
+      )
+    const hasMore=rows.length>limit
+    const page=hasMore?rows.slice(0,limit):rows
+    const last=hasMore?page[page.length-1]:null
+    return {
+      items:page.map(row=>({
+        id:row.id,
+        url:'/api/look/history/'+encodeURIComponent(row.id),
+        thin:Boolean(row.thin),
+        createdAt:new Date(Number(row.createdAt)).toISOString(),
+        lastUsedAt:new Date(Number(row.lastUsedAt)).toISOString(),
+        active:active.sha256!==null&&row.sha256===active.sha256&&Number(row.thin)===active.thin
+      })),
+      nextCursor:last?`${Number(last.lastUsedAt)}:${last.id}`:null
+    }
+  })
+  route('GET','/api/look/history/:id',(req,{id})=>{
+    const {userId}=session(s,req,'web')
+    const row=s.one<{data:Uint8Array<ArrayBuffer>|null}>(
+      'SELECT data FROM skin_history WHERE id=? AND userId=?',
+      id,userId
+    )
+    return serveLookPng(row?.data??null)
+  })
   route('POST','/api/look',async req=>{
     session(s,req,'web')
     const b=await json(req,4300000)
@@ -311,11 +416,40 @@ export function media(s:Store,route:Routes){
     const skin=await texture(b.skin,64),cape=await texture(b.cape,32),wings=await texture(b.wings,32)
     const userId=s.atomic(()=>{
       const current=session(s,req,'web')
+      const prev=s.one<{skin:Uint8Array<ArrayBuffer>|null,thin:boolean|number}>(
+        'SELECT skin,thin FROM users WHERE id=?',
+        current.userId
+      )
+      const nowMs=Date.now()
+      const prevSha=prev?.skin?recordSkinHistory(s,current.userId,prev.skin,Boolean(prev.thin),nowMs,false):null
+      const prevThin=Boolean(prev?.thin)
       s.run('UPDATE users SET skin=?,cape=?,wings=?,thin=?,revision=revision+1 WHERE id=?',skin,cape,wings,+thin,current.userId)
+      if(skin){
+        const newSha=sha256Bytes(skin)
+        const changed=prevSha!==newSha||prevThin!==thin
+        const ts=changed?Math.max(nowMs,latestSkinHistoryTs(s,current.userId)+1):nowMs
+        recordSkinHistory(s,current.userId,skin,thin,ts,changed)
+      }
       return current.userId
     })
     publishLookEvent(s,userId)
     return s.user(userId)
+  })
+  route('GET','/api/looks/:id/official/:part',(req,{id,part})=>{
+    const current=session(s,req)
+    if(current.kind==='game')permit(s.gameUser(current.userId),'game.join')
+    check(['skin','cape','wings'].includes(part))
+    const officialCol=part==='skin'?'officialSkin':part==='cape'?'officialCape':'officialWings'
+    const row=s.one<{
+      official:Uint8Array<ArrayBuffer>|null
+      minecraft:string|null
+      identityKind:string|null
+    }>(
+      `SELECT u.${officialCol} official,u.minecraft,i.kind identityKind
+       FROM users u LEFT JOIN identities i ON i.userId=u.id WHERE u.id=?`,
+      id
+    )
+    return serveLookPng(row?.minecraft&&row.identityKind!=='guest'?row.official:null)
   })
   route('GET','/api/looks/:id/:part',(req,{id,part})=>{
     const current=session(s,req)
@@ -333,18 +467,7 @@ export function media(s:Store,route:Routes){
       id
     )
     const data=row?.custom??(row?.minecraft&&row.identityKind!=='guest'?row.official:null)
-    check(data,'Нет текстуры.',404)
-    return new Response(data,{
-      headers:{
-        'Content-Type':'image/png',
-        'Content-Length':String(data.byteLength),
-        'Cache-Control':'private, no-store',
-        'X-Content-Type-Options':'nosniff',
-        'Content-Security-Policy':"default-src 'none'; sandbox",
-        'Referrer-Policy':'no-referrer',
-        'X-Frame-Options':'DENY'
-      }
-    })
+    return serveLookPng(data)
   })
   route('POST','/api/files',req=>upload(s,req))
   drive(s,route)

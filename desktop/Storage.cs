@@ -192,7 +192,7 @@ internal sealed class Storage
         if (receipt == null || !PackArchive.IsValidExportId(receipt.ExportId) ||
             !PackArchive.IsValidExportMarkerName(receipt.MarkerFileName) ||
             receipt.MarkerFileName != PackArchive.ExportMarkerPrefix + receipt.ExportId ||
-            receipt.Files == null || receipt.Files.Count == 0 || receipt.Files.Count > 2048)
+            receipt.Files == null || receipt.Files.Count == 0 || receipt.Files.Count > Installer.MaxPackEntries)
             throw new InvalidDataException("Некорректная запись экспорта сборки.");
         if (receipt.OptionalGroupIds != null &&
             (receipt.OptionalGroupIds.Length > 2048 || receipt.OptionalGroupIds.Any(id => !OptionalMods.ValidGroupId(id))))

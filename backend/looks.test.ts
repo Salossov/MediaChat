@@ -265,6 +265,30 @@ describe('game looks API',()=>{
 
     // Wardrobe (s.user) must NOT bake official fallback as explicit custom override
     expect(db.user(ids.alice).look).toEqual({skin:null,cape:null,wings:null,thin:false})
+    expect(db.user(ids.alice).officialLook).toEqual({
+      skin:'/api/looks/'+ids.alice+'/official/skin?v=1',
+      cape:'/api/looks/'+ids.alice+'/official/cape?v=1',
+      wings:null,
+      thin:true
+    })
+    expect(db.user(ids.alice).effectiveLook).toEqual({
+      skin:'/api/looks/'+ids.alice+'/skin?v=1',
+      cape:'/api/looks/'+ids.alice+'/cape?v=1',
+      wings:null,
+      thin:true
+    })
+
+    // GET /api/look returns custom + official + effective metadata for web session and rejects unauth/game tokens
+    await expect(call('GET','/api/look',new Request(origin+'/api/look'))).rejects.toMatchObject({status:401})
+    await expect(call('GET','/api/look',new Request(origin+'/api/look',{
+      headers:{Authorization:'Bearer '+tokens.aliceGame}
+    }))).rejects.toMatchObject({status:403})
+    const webLook=await call('GET','/api/look',new Request(origin+'/api/look',{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    })) as {look:Record<string,unknown>,officialLook:Record<string,unknown>,effectiveLook:Record<string,unknown>}
+    expect(webLook.look).toEqual({skin:null,cape:null,wings:null,thin:false})
+    expect(webLook.officialLook).toEqual(db.user(ids.alice).officialLook!)
+    expect(webLook.effectiveLook).toEqual(db.user(ids.alice).effectiveLook!)
 
     // Game looks API returns same-origin revisioned paths + effective slim model + signed official property
     const lookRes=await call('POST','/api/game/looks',new Request(origin+'/api/game/looks',{
@@ -301,11 +325,36 @@ describe('game looks API',()=>{
     }),{id:ids.alice,part:'skin'})).rejects.toMatchObject({status:403})
 
     // Custom cape override takes precedence while official skin and slim model remain intact
-    await call('POST','/api/look',new Request(origin+'/api/look',{
+    const afterCape=await call('POST','/api/look',new Request(origin+'/api/look',{
       method:'POST',
       headers:{Cookie:'mc_session='+tokens.aliceWeb,'Content-Type':'application/json'},
       body:JSON.stringify({skin:null,cape:await dataUrl(customCapePng),wings:null,thin:false})
-    }))
+    })) as {look:Record<string,unknown>,officialLook:Record<string,unknown>,effectiveLook:Record<string,unknown>}
+    expect(afterCape.look).toEqual({skin:null,cape:'/api/looks/'+ids.alice+'/cape?v=2',wings:null,thin:false})
+    expect(afterCape.officialLook).toEqual({
+      skin:'/api/looks/'+ids.alice+'/official/skin?v=2',
+      cape:'/api/looks/'+ids.alice+'/official/cape?v=2',
+      wings:null,
+      thin:true
+    })
+    expect(afterCape.effectiveLook).toEqual({
+      skin:'/api/looks/'+ids.alice+'/skin?v=2',
+      cape:'/api/looks/'+ids.alice+'/cape?v=2',
+      wings:null,
+      thin:true
+    })
+
+    // Official-only endpoint still serves the Mojang cape even when custom cape overrides effective /api/looks/:id/cape
+    const officialCapeOnly=await call('GET','/api/looks/:id/official/:part',new Request(origin+String(afterCape.officialLook.cape),{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    }),{id:ids.alice,part:'cape'}) as Response
+    expect(officialCapeOnly.status).toBe(200)
+    expect(new Uint8Array(await officialCapeOnly.arrayBuffer())).toEqual(new Uint8Array(officialCapePng))
+    await expect(call('GET','/api/looks/:id/official/:part',new Request(origin+String(afterCape.officialLook.cape)),{id:ids.alice,part:'cape'}))
+      .rejects.toMatchObject({status:401})
+    await expect(call('GET','/api/looks/:id/official/:part',new Request(origin+String(afterCape.officialLook.cape),{
+      headers:{Authorization:'Bearer '+tokens.noJoinGame}
+    }),{id:ids.alice,part:'cape'})).rejects.toMatchObject({status:403})
     const overridden=await call('GET','/api/game/looks/:profileId',new Request(origin+'/api/game/looks/'+ids.aliceProfile,{
       headers:{Authorization:'Bearer '+tokens.bobGame}
     }),{profileId:ids.aliceProfile}) as Record<string,unknown>
@@ -339,12 +388,24 @@ describe('game looks API',()=>{
       headers:{Authorization:'Bearer '+tokens.bobGame}
     }),{id:ids.alice,part:'cape'}) as Response
     expect(new Uint8Array(await revertedCape.arrayBuffer())).toEqual(new Uint8Array(officialCapePng))
+    expect(db.user(ids.alice).look).toEqual({skin:null,cape:null,wings:null,thin:false})
+    expect(db.user(ids.alice).effectiveLook).toEqual({
+      skin:'/api/looks/'+ids.alice+'/skin?v=3',
+      cape:'/api/looks/'+ids.alice+'/cape?v=3',
+      wings:null,
+      thin:true
+    })
 
     // Guest accounts never fetch Mojang and never expose official fallback
     expect(await resolveOfficialLook(db,ids.bob,true)).toBeNull()
     expect(fetchSpy).toHaveBeenCalledTimes(3)
     db.run('UPDATE users SET officialSkinValue=?,officialSkinSignature=?,officialSkin=? WHERE id=?',
       encodedValue,signature,officialSkinPng,ids.bob)
+    expect(db.user(ids.bob).officialLook).toBeUndefined()
+    expect(db.user(ids.bob).effectiveLook).toEqual({skin:null,cape:null,wings:null,thin:false})
+    await expect(call('GET','/api/looks/:id/official/:part',new Request(origin+'/api/looks/'+ids.bob+'/official/skin?v=0',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }),{id:ids.bob,part:'skin'})).rejects.toMatchObject({status:404})
     const bobLook=await call('GET','/api/game/looks/:profileId',new Request(origin+'/api/game/looks/'+ids.bobProfile,{
       headers:{Authorization:'Bearer '+tokens.aliceGame}
     }),{profileId:ids.bobProfile}) as Record<string,unknown>
@@ -409,5 +470,259 @@ describe('game looks API',()=>{
       textures:{SKIN:{url:'https://evil.example/texture/0123abcd'}}
     })).toString('base64')
     expect(()=>parseOfficialTextures({id:carolUndashed,properties:[{name:'textures',value:badHostValue,signature}]},carolUndashed)).toThrow()
+  })
+
+  it('refreshes missing official skin via GET /api/look without relogin',async()=>{
+    const carolUndashed=ids.carolProfile.replaceAll('-','')
+    const officialSkinPng=await makePng(64,45,160,210)
+    const skinTexUrl='https://textures.minecraft.net/texture/dddddddddddddddddddddddddddddddd'
+    const value=Buffer.from(JSON.stringify({
+      profileId:carolUndashed,
+      textures:{SKIN:{url:skinTexUrl,metadata:{model:'slim'}}}
+    })).toString('base64')
+    const signature=Buffer.from('late-refresh-signature').toString('base64')
+    const carolWebToken='carol-web-token'
+    db.run('UPDATE users SET officialSkinAt=NULL WHERE id=?',ids.carol)
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(carolWebToken),ids.carol,'web',Date.now()+60_000)
+    expect(db.user(ids.carol).officialLook).toBeUndefined()
+    expect(db.user(ids.carol).effectiveLook).toEqual({skin:null,cape:null,wings:null,thin:false})
+
+    using fetchSpy=spyOn(globalThis,'fetch').mockImplementation(Object.assign(async(input:string|URL|Request)=>{
+      const url=typeof input==='string'?input:input instanceof URL?input.href:input.url
+      if(url===`https://sessionserver.mojang.com/session/minecraft/profile/${carolUndashed}?unsigned=false`){
+        return Response.json({id:carolUndashed,name:'Carol',properties:[{name:'textures',value,signature}]})
+      }
+      if(url===skinTexUrl)return new Response(officialSkinPng,{headers:{'Content-Type':'image/png'}})
+      return new Response(null,{status:404})
+    },{preconnect:fetch.preconnect}))
+
+    const refreshed=await call('GET','/api/look',new Request(origin+'/api/look',{
+      headers:{Cookie:'mc_session='+carolWebToken}
+    })) as {look:Record<string,unknown>,officialLook:Record<string,unknown>,effectiveLook:Record<string,unknown>}
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    expect(refreshed.look).toEqual({skin:null,cape:null,wings:null,thin:false})
+    expect(refreshed.officialLook).toEqual({
+      skin:'/api/looks/'+ids.carol+'/official/skin?v=1',
+      cape:null,
+      wings:null,
+      thin:true
+    })
+    expect(refreshed.effectiveLook).toEqual({
+      skin:'/api/looks/'+ids.carol+'/skin?v=1',
+      cape:null,
+      wings:null,
+      thin:true
+    })
+  })
+})
+
+describe('custom skin history API',()=>{
+  type HistoryItem={id:string,url:string,thin:boolean,createdAt:string,lastUsedAt:string,active:boolean}
+  type HistoryPage={items:HistoryItem[],nextCursor:string|null}
+
+  it('requires web session and isolates history list and textures per user',async()=>{
+    await expect(call('GET','/api/look/history',new Request(origin+'/api/look/history'))).rejects.toMatchObject({status:401})
+    await expect(call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Authorization:'Bearer '+tokens.bobGame}
+    }))).rejects.toMatchObject({status:403})
+
+    const bobSkin=await makePng(64,15,130,220)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(bobSkin),cape:null,wings:null,thin:true})
+    }))
+
+    const bobHistory=await call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(bobHistory.items).toHaveLength(1)
+    expect(bobHistory.items[0]!.url).toStartWith('/api/look/history/')
+    expect(bobHistory.items[0]!.thin).toBe(true)
+    expect(bobHistory.items[0]!.active).toBe(true)
+    expect(bobHistory.nextCursor).toBeNull()
+
+    // Bob can fetch his own history PNG with strict headers
+    const bobPng=await call('GET','/api/look/history/:id',new Request(origin+bobHistory.items[0]!.url,{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }),{id:bobHistory.items[0]!.id}) as Response
+    expect(bobPng.status).toBe(200)
+    expect(bobPng.headers.get('content-type')).toBe('image/png')
+    expect(bobPng.headers.get('cache-control')).toBe('private, no-store')
+    expect(bobPng.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(new Uint8Array(await bobPng.arrayBuffer())).toEqual(new Uint8Array(bobSkin))
+
+    // Alice cannot see or fetch Bob's history; game token and unauth are rejected
+    const aliceHistory=await call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    })) as HistoryPage
+    expect(aliceHistory.items).toEqual([])
+    await expect(call('GET','/api/look/history/:id',new Request(origin+bobHistory.items[0]!.url,{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    }),{id:bobHistory.items[0]!.id})).rejects.toMatchObject({status:404})
+    await expect(call('GET','/api/look/history/:id',new Request(origin+bobHistory.items[0]!.url,{
+      headers:{Authorization:'Bearer '+tokens.bobGame}
+    }),{id:bobHistory.items[0]!.id})).rejects.toMatchObject({status:403})
+    await expect(call('GET','/api/look/history/:id',new Request(origin+bobHistory.items[0]!.url),
+      {id:bobHistory.items[0]!.id})).rejects.toMatchObject({status:401})
+  })
+
+  it('persists guest history across clear/restore, deduplicates by PNG+arm model, and lazily includes legacy active custom skin',async()=>{
+    const legacySkin=await makePng(64,200,80,40)
+    const skinB=await makePng(64,40,200,120)
+    const skinC=await makePng(64,90,70,220)
+
+    // Simulate an older guest account that already had an active custom skin before skin_history existed
+    db.run('UPDATE users SET skin=?,thin=1,revision=5 WHERE id=?',legacySkin,ids.bob)
+
+    // Reading history lazily records the legacy active skin without a table-wide backfill scan
+    const initial=await call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(initial.items).toHaveLength(1)
+    expect(initial.items[0]!.thin).toBe(true)
+    expect(initial.items[0]!.active).toBe(true)
+
+    // Switching to skinB (wide) retains legacySkin (slim)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(skinB),cape:null,wings:null,thin:false})
+    }))
+
+    // Same PNG as skinB with thin=true creates a separate arm-model entry
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(skinB),cape:null,wings:null,thin:true})
+    }))
+
+    // Re-saving identical skinB + thin=true deduplicates (still 3 total rows)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(skinB),cape:null,wings:null,thin:true})
+    }))
+
+    // Saving skinC then clearing keeps all 4 entries in history
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(skinC),cape:null,wings:null,thin:false})
+    }))
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:null,wings:null,thin:false})
+    }))
+
+    // Indexed cursor pagination across all 4 rows
+    const page1=await call('GET','/api/look/history',new Request(origin+'/api/look/history?limit=2',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(page1.items).toHaveLength(2)
+    expect(page1.nextCursor).toBeTruthy()
+    expect(page1.items.every(item=>!item.active)).toBe(true)
+
+    const page2=await call('GET','/api/look/history',new Request(origin+'/api/look/history?limit=2&before='+encodeURIComponent(page1.nextCursor!),{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(page2.items).toHaveLength(2)
+    expect(page2.nextCursor).toBeNull()
+
+    const all=[...page1.items,...page2.items]
+    expect(new Set(all.map(i=>i.id)).size).toBe(4)
+    expect(all.map(i=>i.thin)).toEqual([false,true,false,true])
+
+    // Restoring legacySkin (last item) via POST /api/look keeps 4 deduplicated rows and moves it to top as active
+    const legacyEntry=all[3]!
+    const legacyResp=await call('GET','/api/look/history/:id',new Request(origin+legacyEntry.url,{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }),{id:legacyEntry.id}) as Response
+    const restoredPng=Buffer.from(await legacyResp.arrayBuffer())
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(restoredPng),cape:null,wings:null,thin:legacyEntry.thin})
+    }))
+
+    const afterRestore=await call('GET','/api/look/history',new Request(origin+'/api/look/history?limit=10',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    })) as HistoryPage
+    expect(afterRestore.items).toHaveLength(4)
+    expect(afterRestore.items[0]!.id).toBe(legacyEntry.id)
+    expect(afterRestore.items[0]!.active).toBe(true)
+    expect(afterRestore.items[0]!.thin).toBe(true)
+
+    // Invalid limit and cursor return 400
+    await expect(call('GET','/api/look/history',new Request(origin+'/api/look/history?limit=0',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }))).rejects.toMatchObject({status:400})
+    await expect(call('GET','/api/look/history',new Request(origin+'/api/look/history?before=bad-cursor',{
+      headers:{Cookie:'mc_session='+tokens.bobWeb}
+    }))).rejects.toMatchObject({status:400})
+  })
+
+  it('keeps linked Microsoft license intact when saving custom skin, resetting to official, and restoring from history',async()=>{
+    const officialPng=await makePng(64,10,160,240)
+    const customPng=await makePng(64,230,90,40)
+    const sig=Buffer.from('linked-history-sig').toString('base64')
+    const val=Buffer.from(JSON.stringify({profileId:ids.aliceProfile.replaceAll('-',''),textures:{}})).toString('base64')
+    db.run('UPDATE users SET officialSkinValue=?,officialSkinSignature=?,officialSkin=?,officialThin=0 WHERE id=?',
+      val,sig,officialPng,ids.alice)
+
+    // Save custom slim skin on linked Microsoft account
+    const saved=await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.aliceWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(customPng),cape:null,wings:null,thin:true})
+    })) as {linked:boolean,look:{skin:string|null,thin:boolean},officialLook?:{skin:string|null,thin:boolean}}
+    expect(saved.linked).toBe(true)
+    expect(saved.look.skin).toBeTruthy()
+    expect(saved.look.thin).toBe(true)
+    expect(saved.officialLook?.skin).toBeTruthy()
+    expect(saved.officialLook?.thin).toBe(false)
+
+    // Reset to official ("К лицензии"): clears custom override, preserves license and official skin, retains history
+    const reset=await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.aliceWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:null,cape:null,wings:null,thin:false})
+    })) as {linked:boolean,look:{skin:string|null},officialLook?:{skin:string|null},effectiveLook?:{skin:string|null,thin:boolean}}
+    expect(reset.linked).toBe(true)
+    expect(reset.look.skin).toBeNull()
+    expect(reset.officialLook?.skin).toBeTruthy()
+    expect(reset.effectiveLook?.skin).toBeTruthy()
+    expect(reset.effectiveLook?.thin).toBe(false)
+
+    const afterReset=await call('GET','/api/look/history',new Request(origin+'/api/look/history',{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    })) as HistoryPage
+    expect(afterReset.items).toHaveLength(1)
+    expect(afterReset.items[0]!.active).toBe(false)
+    expect(afterReset.items[0]!.thin).toBe(true)
+
+    // Restore from history without touching license or official cache
+    const item=afterReset.items[0]!
+    const pngResp=await call('GET','/api/look/history/:id',new Request(origin+item.url,{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    }),{id:item.id}) as Response
+    const restoredBytes=Buffer.from(await pngResp.arrayBuffer())
+    const restored=await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.aliceWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin:await dataUrl(restoredBytes),cape:null,wings:null,thin:item.thin})
+    })) as {linked:boolean,look:{skin:string|null,thin:boolean},effectiveLook?:{thin:boolean}}
+    expect(restored.linked).toBe(true)
+    expect(restored.look.skin).toBeTruthy()
+    expect(restored.look.thin).toBe(true)
+    expect(restored.effectiveLook?.thin).toBe(true)
+
+    // Official PNG remains intact and separate
+    const offResp=await call('GET','/api/looks/:id/official/:part',new Request(origin+'/api/looks/'+ids.alice+'/official/skin?v=0',{
+      headers:{Cookie:'mc_session='+tokens.aliceWeb}
+    }),{id:ids.alice,part:'skin'}) as Response
+    expect(new Uint8Array(await offResp.arrayBuffer())).toEqual(new Uint8Array(officialPng))
   })
 })
