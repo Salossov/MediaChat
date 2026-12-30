@@ -48,7 +48,7 @@ export function broker(s:Store,route:Routes){
       check(found,'Код входа недействителен или уже использован.',403)
       const desktop=s.one<{userId:string}>('SELECT userId FROM sessions WHERE hash=? AND kind=? AND expires>?',found.session,'desktop',Date.now())
       check(desktop&&desktop.userId===found.userId,'Сеанс приложения завершен.',401)
-      check(s.user(found.userId).permissions.includes('game.join'),'Недостаточно прав для входа в игру.',403)
+      check(s.gameUser(found.userId).permissions.includes('game.join'),'Недостаточно прав для входа в игру.',403)
       const token=randomBytes(32).toString('base64url')
       const gameHash=hash(token)
       const expires=Date.now()+86400_000

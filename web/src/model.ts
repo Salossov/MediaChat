@@ -125,18 +125,25 @@ export const Wardrobe = (() => {
       g.restore()
     }
   }
-  function draw(canvas:HTMLCanvasElement,look:Look,degrees:number,part:Part){
+  function draw(canvas:HTMLCanvasElement,look:Look,degrees:number,part:Part,pitch=8){
     const g=canvas.getContext('2d')!
     g.resetTransform()
     g.clearRect(0,0,canvas.width,canvas.height)
-    const scale=canvas.width/36
+    const scale=Math.min(canvas.width/36,canvas.height/40)
     g.translate(canvas.width/2,canvas.height/2)
     g.scale(scale,scale)
     g.imageSmoothingEnabled=false
-    g.fillStyle='#0c0b2099'
-    g.beginPath();g.ellipse(0,16,9,1.8,0,0,Math.PI*2);g.fill()
     const angle=degrees*Math.PI/180, c=Math.cos(angle), s=Math.sin(angle)
-    const project=([x,y,z]:Point)=>[x*c-z*s,y*.99+(z*c+x*s)*.14,(z*c+x*s)*.99-y*.14]
+    const tilt=Math.max(-35,Math.min(45,pitch))*Math.PI/180, cp=Math.cos(tilt), sp=Math.sin(tilt)
+    const shadowAlpha=Math.max(0,Math.min(1,(tilt+0.12)/0.25))
+    if(shadowAlpha>0){
+      g.fillStyle=`rgba(12,11,32,${(0.6*shadowAlpha).toFixed(3)})`
+      g.beginPath();g.ellipse(0,16*cp,9,Math.max(1.2,1.8+Math.max(0,sp-0.14)*7),0,0,Math.PI*2);g.fill()
+    }
+    const project=([x,y,z]:Point)=>{
+      const x1=x*c-z*s, z1=z*c+x*s
+      return [x1,y*cp+z1*sp,z1*cp-y*sp]
+    }
     const faces:{depth:number,paint:()=>void}[]=[]
     function box(img:Texture,center:Point,w:number,h:number,d:number,u:number,v:number,extra=0,roll=0,mirror=false){
       const X=w/2+extra,Y=h/2+extra,Z=d/2+extra
@@ -158,6 +165,7 @@ export const Wardrobe = (() => {
       face([-X,-Y,-Z],[-X,-Y,Z],[-X,Y,-Z],0,d,d,h,.24)
       face([X,-Y,Z],[X,-Y,-Z],[X,Y,Z],w+d,d,d,h,.2)
       face([-X,-Y,-Z],[X,-Y,-Z],[-X,-Y,Z],d,0,w,d,0)
+      face([-X,Y,Z],[X,Y,Z],[-X,Y,-Z],d+w,0,w,d,.3)
     }
     const body=texture(look,'skin')!, thin=look.thin?3:4
     function layer(position:Point,w:number,h:number,d:number,x:number,y:number,u:number,v:number){

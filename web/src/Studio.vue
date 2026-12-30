@@ -1,13 +1,27 @@
 <script setup lang="ts">
-import {ref,shallowRef,computed,watch,onMounted,onUnmounted} from 'vue'
-import {Sticker,Plus,Type,Music2,Layers,Play,Pause,SkipBack,SkipForward,FolderOpen,Upload,Download,CloudUpload,LoaderCircle,RotateCw,FlipHorizontal2,Undo2,ChevronLeft,ChevronRight,Clapperboard,Save,FolderClock,X,SlidersHorizontal,ImagePlus,Maximize2,Menu,Scissors,Images} from 'lucide-vue-next'
+import {ref,shallowRef,computed,watch,onMounted,onUnmounted,nextTick} from 'vue'
+import {Sticker,Plus,Type,Music2,Layers,Play,Pause,SkipBack,SkipForward,FolderOpen,Upload,Download,CloudUpload,LoaderCircle,Undo2,ChevronLeft,ChevronRight,Clapperboard,Save,FolderClock,X,SlidersHorizontal,ImagePlus,Maximize2,Menu,Scissors,Images} from 'lucide-vue-next'
 import {useSite} from './store'
 import {uploadFile,errorText,get,editorFile,type FileItem} from './api'
 import {renderProject} from './render'
 import {clamp,time,round,newClip,defaults,inspect,renderData,type Asset,type Clip,type Lane} from './cut'
+import {
+  CONTAINER_ORDER,
+  VIDEO_CODECS,
+  VIDEO_CONTAINERS,
+  compatibleCodecs,
+  pickCompatibleCodec,
+  probeVideoEncoderSupport,
+  resolveExportSpec,
+  videoFilename,
+  type CodecCapability,
+  type VideoCodec,
+  type VideoContainer,
+} from './videoExport'
 import MovieMonitor from './MovieMonitor.vue'
 import CutTracks from './CutTracks.vue'
 import Converter from './Converter.vue'
+import FrameTools from './FrameTools.vue'
 import './cut.css'
 const props=defineProps<{source?:File}>()
 const emit=defineEmits<{saved:[id:string]}>()
@@ -21,18 +35,50 @@ const assets=shallowRef<Asset[]>([])
 const items=ref<Clip[]>([])
 const selected=ref(''),head=ref(0),playing=ref(false)
 const name=ref('Новый проект'),ratio=ref('16:9'),resolution=ref(720),fps=ref(30)
+const container=ref<VideoContainer>('mp4'),videoCodec=ref<VideoCodec>('h264')
+const codecSupport=ref<Partial<Record<VideoCodec,CodecCapability>>>({
+  h264:{supported:true,codecString:'libx264'},
+  vp9:{supported:true,codecString:'libvpx-vp9'},
+})
+const probingCodecs=ref(false)
+const availableCodecs=computed(()=>compatibleCodecs(container.value))
+const exportSpec=computed(()=>resolveExportSpec(container.value,videoCodec.value))
+const selectedCodecCapability=computed(()=>codecSupport.value[exportSpec.value.codec])
+const canExportSelected=computed(()=>!busy.value&&hasPicture.value&&!probingCodecs.value&&(selectedCodecCapability.value?.supported!==false))
 const busy=ref(''),error=ref(''),saved=ref(''),rendered=shallowRef<File>(),download=ref('')
 const controls=ref<'main'|'color'>('main')
 const sheet=ref<'bin'|'properties'|'menu'|''>('')
 const soundInput=ref<HTMLInputElement>()
-function toggleSheet(next:typeof sheet.value){
-  pause()
-  sheet.value=sheet.value===next?'':next
+const titleInput=ref<HTMLTextAreaElement>()
+const binPanel=ref<HTMLElement>(), inspectorPanel=ref<HTMLElement>()
+const keyboardInset=ref(0)
+function updateKeyboardInset(){
+  const viewport=window.visualViewport
+  keyboardInset.value=viewport?Math.max(0,window.innerHeight-viewport.height-viewport.offsetTop):0
 }
-function mobileText(){
-  add()
+let sheetTrigger:HTMLElement|null=null
+function closeSheet(restoreFocus=true){
+  sheet.value=''
+  if(restoreFocus)sheetTrigger?.focus({preventScroll:true})
+  sheetTrigger=null
+}
+async function toggleSheet(next:typeof sheet.value,e:MouseEvent){
+  pause()
+  if(sheet.value===next){closeSheet();return}
+  sheetTrigger=e.currentTarget as HTMLElement
+  sheet.value=next
+  await nextTick()
+  if(sheet.value!==next)return
+  const panel=next==='bin'?binPanel.value:next==='properties'?inspectorPanel.value:undefined
+  panel?.querySelector<HTMLButtonElement>('.cut-mobile-only')?.focus({preventScroll:true})
+}
+async function mobileText(e:MouseEvent){
+  if(!add())return
+  sheetTrigger=e.currentTarget as HTMLElement
   sheet.value='properties'
-  requestAnimationFrame(()=>document.querySelector<HTMLTextAreaElement>('.cut-inspector textarea')?.focus())
+  await nextTick()
+  titleInput.value?.focus({preventScroll:true})
+  titleInput.value?.select()
 }
 const duration=computed(()=>round(Math.max(0,...items.value.map(c=>c.at+c.duration))))
 const width=computed(()=>ratio.value==='16:9'?resolution.value*16/9:resolution.value)
@@ -65,9 +111,35 @@ function invalidate(){
   if(download.value)URL.revokeObjectURL(download.value)
   download.value='';rendered.value=undefined;saved.value=''
 }
-watch([items,fps,ratio,resolution,name],invalidate,{deep:true})
+watch([items,fps,ratio,resolution,name,container,videoCodec],invalidate,{deep:true})
+watch(container,next=>{
+  const compatible=pickCompatibleCodec(next,videoCodec.value)
+  if(compatible!==videoCodec.value)videoCodec.value=compatible
+  void refreshCodecCapabilities()
+})
+watch([resolution,ratio,fps],()=>{
+  if(delivery.value?.open)void refreshCodecCapabilities()
+})
+async function refreshCodecCapabilities(){
+  probingCodecs.value=true
+  try{
+    const list=availableCodecs.value
+    const next={...codecSupport.value}
+    for(const c of list){
+      next[c]=await probeVideoEncoderSupport(c,width.value,height.value,fps.value)
+    }
+    codecSupport.value=next
+  }finally{
+    probingCodecs.value=false
+  }
+}
+function openExport(){
+  pause();error.value=''
+  delivery.value?.showModal()
+  void refreshCodecCapabilities()
+}
 watch(duration,d=>{if(head.value>d)seek(d)})
-watch(quick,()=>{pause();sheet.value=''})
+watch(quick,()=>{pause();closeSheet(false)})
 const snapshot=()=>JSON.stringify({items:items.value,selected:selected.value,head:head.value})
 function remember(){
   pause()
@@ -91,15 +163,16 @@ function edit(id:string,patch:Partial<Clip>){
 }
 function change(patch:Partial<Clip>){remember();edit(selected.value,patch)}
 function add(a?:Asset,lane:Lane=a?.kind==='audio'?'audio':a?'video':'text',at?:number){
-  if((a?.kind==='audio'&&lane!=='audio')||(a&&a.kind!=='audio'&&!['video','layer'].includes(lane)))return
+  if((a?.kind==='audio'&&lane!=='audio')||(a&&a.kind!=='audio'&&!['video','layer'].includes(lane)))return false
   const pos=at??(lane==='video'?Math.max(0,...items.value.filter(i=>i.lane==='video').map(i=>i.at+i.duration)):head.value)
-  if(pos>=1800){error.value='Максимальная длина проекта 30 минут.';return}
-  sheet.value=''
+  if(pos>=1800){error.value='Максимальная длина проекта 30 минут.';return false}
+  if(sheet.value)closeSheet()
   remember()
   const clip=newClip(lane,round(pos),a)
   clip.duration=Math.min(clip.duration,1800-clip.at)
   if(lane==='text'&&duration.value>pos)clip.duration=Math.min(clip.duration,duration.value-pos)
   items.value.push(clip);select(clip.id);seek(clip.at)
+  return true
 }
 function drop(id:string,lane:Lane,t:number){
   const asset=assets.value.find(a=>a.id===id)
@@ -170,13 +243,24 @@ async function fromDisk(f:FileItem){
 async function render(){
   if(!hasPicture.value||busy.value)return
   error.value='';pause();invalidate()
+  const spec=exportSpec.value
+  const capability=await probeVideoEncoderSupport(spec.codec,width.value,height.value,fps.value)
+  codecSupport.value={...codecSupport.value,[spec.codec]:capability}
+  if(!capability.supported){
+    error.value=capability.reason||'Выбранный кодек недоступен в этом браузере.'
+    return
+  }
   controller=new AbortController()
   busy.value='Подготовка дорожек'
   try{
-    const job=await renderData(ordered.value,assets.value,width.value,height.value,fps.value)
+    const job=await renderData(ordered.value,assets.value,width.value,height.value,fps.value,{
+      container:spec.container,
+      videoCodec:spec.codec,
+      audioCodec:spec.audioCodec,
+    })
     const result=await renderProject(job,msg=>busy.value=msg,controller.signal)
-    const filename=(name.value.trim().replace(/[^\p{L}\p{N} _.-]/gu,'_')||'Монтаж')+'.mp4'
-    rendered.value=new File([result],filename,{type:'video/mp4'})
+    const filename=videoFilename(name.value,spec.ext)
+    rendered.value=new File([result],filename,{type:result.type||spec.mime})
     download.value=URL.createObjectURL(result)
   }catch(e){if(!controller.signal.aborted)error.value=errorText(e)}
   finally{busy.value=''}
@@ -204,7 +288,11 @@ async function localDraft(open:boolean){
     })
     const tx=db.transaction('drafts',open?'readonly':'readwrite')
     const store=tx.objectStore('drafts')
-    const req=open?store.get(key):store.put({name:name.value,ratio:ratio.value,fps:fps.value,resolution:resolution.value,clips:JSON.stringify(items.value),assets:assets.value.map(a=>({id:a.id,file:a.file}))},key)
+    const req=open?store.get(key):store.put({
+      name:name.value,ratio:ratio.value,fps:fps.value,resolution:resolution.value,
+      container:container.value,videoCodec:videoCodec.value,
+      clips:JSON.stringify(items.value),assets:assets.value.map(a=>({id:a.id,file:a.file}))
+    },key)
     db.close()
     await new Promise<void>((resolve,reject)=>{tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error)})
     if(!open){site.note('Проект сохранен в этом браузере');return}
@@ -217,18 +305,22 @@ async function localDraft(open:boolean){
     for(const a of assets.value)URL.revokeObjectURL(a.url)
     assets.value=next;items.value=JSON.parse(data.clips)
     name.value=data.name;ratio.value=data.ratio;fps.value=data.fps;resolution.value=data.resolution
+    const restoredSpec=resolveExportSpec(data.container,data.videoCodec)
+    container.value=restoredSpec.container;videoCodec.value=restoredSpec.codec
     select(items.value[0]?.id??'');seek(0);history.value=[];future.value=[]
   }catch(e){error.value=errorText(e)}
   finally{busy.value=''}
 }
 function keys(e:KeyboardEvent){
-  if(e.key==='Escape'&&sheet.value){sheet.value='';return}
-  if(quick.value||busy.value||delivery.value?.open||disk.value?.open||(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]'))return
+  if(e.defaultPrevented||e.isComposing||quick.value||delivery.value?.open||disk.value?.open)return
+  if(e.key==='Escape'&&sheet.value){e.preventDefault();closeSheet();return}
+  const target=e.target as HTMLElement
+  if(busy.value||target?.closest('input,textarea,select,[contenteditable]'))return
   const ctrl=e.ctrlKey||e.metaKey
   if(ctrl&&e.code==='KeyZ')undo(e.shiftKey)
   else if(ctrl&&e.code==='KeyD')duplicate()
   else if(ctrl&&e.code==='KeyS')void localDraft(false)
-  else if(e.code==='Space')play()
+  else if(e.code==='Space'&&!target?.closest('button,a[href]'))play()
   else if(e.code==='KeyS'&&!ctrl)split()
   else if(e.key==='Delete')remove()
   else if(e.key==='ArrowRight'||e.key==='ArrowLeft')seek(head.value+(e.key==='ArrowLeft'?-1:1)/fps.value)
@@ -236,14 +328,25 @@ function keys(e:KeyboardEvent){
   e.preventDefault()
 }
 function paste(e:ClipboardEvent){if(!quick.value&&e.clipboardData?.files.length){e.preventDefault();void load(Array.from(e.clipboardData.files))}}
-onMounted(()=>{window.addEventListener('keydown',keys);window.addEventListener('paste',paste);if(props.source&&!quick.value)void load([props.source])})
-onUnmounted(()=>{pause();controller.abort();invalidate();for(const a of assets.value)URL.revokeObjectURL(a.url);window.removeEventListener('keydown',keys);window.removeEventListener('paste',paste)})
+onMounted(()=>{
+  window.addEventListener('keydown',keys);window.addEventListener('paste',paste)
+  window.visualViewport?.addEventListener('resize',updateKeyboardInset)
+  window.visualViewport?.addEventListener('scroll',updateKeyboardInset)
+  if(props.source&&!quick.value)void load([props.source])
+})
+onUnmounted(()=>{
+  pause();controller.abort();invalidate()
+  for(const a of assets.value)URL.revokeObjectURL(a.url)
+  window.removeEventListener('keydown',keys);window.removeEventListener('paste',paste)
+  window.visualViewport?.removeEventListener('resize',updateKeyboardInset)
+  window.visualViewport?.removeEventListener('scroll',updateKeyboardInset)
+})
 const adjustments={brightness:'Яркость',contrast:'Контраст',saturation:'Насыщенность'}
 </script>
 <template>
   <div class="cut-title" :class="{'cut-menu-open':sheet==='menu'}">
-    <button v-if="!quick" class="cut-mobile-only" aria-label="Меню редактора" :aria-expanded="sheet==='menu'" @click="toggleSheet('menu')"><X v-if="sheet==='menu'"/><Menu v-else/></button>
-    <div class="cut-modes">
+    <button v-if="!quick" class="cut-mobile-only" aria-label="Меню редактора" :aria-expanded="sheet==='menu'" @click="toggleSheet('menu',$event)"><X v-if="sheet==='menu'"/><Menu v-else/></button>
+    <div class="cut-modes" role="group" aria-label="Режим редактора">
       <button :aria-pressed="!quick" data-action="movie-mode" @click="quick=false"><Clapperboard/>Монтаж</button>
       <button :aria-pressed="quick" data-action="sticker-mode" @click="quick=true"><Sticker/>Стикеры и эмодзи</button>
     </div>
@@ -251,21 +354,23 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       <input v-model="name" aria-label="Название проекта" maxlength="70" class="cut-project">
       <button title="Открыть последний проект в браузере" :disabled="!!busy" @click="localDraft(true)"><FolderClock/></button>
       <button title="Сохранить проект в браузере (Ctrl+S)" :disabled="!!busy||!items.length" @click="localDraft(false)"><Save/></button>
-      <button class="cut-export" :disabled="!!busy||!hasPicture" @click="pause();error='';delivery?.showModal()"><Upload/>Экспорт</button>
+      <button class="cut-export" :disabled="!!busy||!hasPicture" @click="openExport"><Upload/>Экспорт</button>
     </template>
   </div>
   <Converter v-if="quick" :source="quickFile" @saved="emit('saved',$event)"/>
-  <div v-else class="cut" :data-sheet="sheet" @dragover.prevent @drop.prevent="load(Array.from($event.dataTransfer?.files??[]))">
-    <div v-if="sheet" class="cut-shade" @click="sheet=''"></div>
-    <aside class="cut-bin">
+  <div v-else class="cut" :data-sheet="sheet" :style="{'--cut-keyboard':keyboardInset+'px'}" @dragover.prevent @drop.prevent="load(Array.from($event.dataTransfer?.files??[]))">
+    <div v-if="sheet" class="cut-shade" @click="closeSheet()"></div>
+    <aside id="cut-bin" ref="binPanel" class="cut-bin" aria-label="Медиатека">
       <div class="cut-bar"><strong>Медиатека</strong><small>{{assets.length}}</small><div class="cut-flex"/>
         <button title="Добавить текст" @click="add()"><Type/></button>
-        <button v-if="site.user" title="Добавить с диска MediaChat" @click="showDisk"><FolderOpen/></button>
-        <button class="cut-mobile-only" title="Закрыть медиатеку" @click="sheet=''"><X/></button>
+        <button class="cut-mobile-only" title="Закрыть медиатеку" @click="closeSheet()"><X/></button>
       </div>
       <input hidden ref="input" type="file" multiple aria-label="Медиа для монтажа" accept=".mp4,.mov,.webm,.mkv,.avi,.m4v,.png,.jpg,.jpeg,.webp,.avif,.mp3,.wav,.m4a,.ogg,.flac,.aac" @change="incoming">
-      <div class="cut-library">
+      <div class="cut-imports">
         <button class="cut-import" :disabled="!!busy" @click="input?.click()"><Plus/>Импорт медиа</button>
+        <button v-if="site.user" class="cut-import" title="Добавить с диска MediaChat" :disabled="!!busy" @click="showDisk"><FolderOpen/>С диска MediaChat</button>
+      </div>
+      <div class="cut-library">
         <p v-if="!assets.length" class="cut-empty-list">Перетащите видео, фото или звук в редактор.</p>
         <article v-for="a in assets" :key="a.id" draggable="true" @dragstart="$event.dataTransfer?.setData('asset',a.id)" :title="a.file.name">
           <button class="cut-thumb" aria-label="Добавить на дорожку" @click="add(a)">
@@ -297,10 +402,10 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
         <output>{{time(duration)}}</output>
       </div>
     </section>
-    <aside class="cut-inspector">
+    <aside id="cut-properties" ref="inspectorPanel" class="cut-inspector" aria-label="Свойства проекта и клипа">
       <div class="cut-bar"><SlidersHorizontal/><strong>{{selectedClip?'Свойства':'Проект'}}</strong><div class="cut-flex"/>
         <button v-if="selectedClip" class="cut-deselect" title="Параметры проекта" @click="select('')"><Clapperboard/></button>
-        <button class="cut-mobile-only" title="Закрыть свойства" @click="sheet=''"><X/></button>
+        <button class="cut-mobile-only" title="Закрыть свойства" @click="closeSheet()"><X/></button>
       </div>
       <div class="cut-fields" v-if="selectedClip" :key="selected">
         <div class="cut-asset-name">{{source(selectedClip)?.file.name||'Текстовый слой'}}</div>
@@ -316,16 +421,15 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
         </template>
         <template v-else>
           <template v-if="selectedClip.lane==='text'">
-            <textarea v-model="selectedClip.text" maxlength="300" aria-label="Текст титра" @focus="remember"/>
+            <textarea ref="titleInput" v-model="selectedClip.text" maxlength="300" aria-label="Текст титра" @focus="remember"/>
             <label>Цвет текста<input type="color" v-model="selectedClip.color" @pointerdown="remember"></label>
             <label>Размер шрифта<output>{{selectedClip.font}}%</output><input type="range" min="2" max="32" v-model.number="selectedClip.font" @pointerdown="remember" @keydown="remember"></label>
           </template>
           <template v-if="visual(selectedClip)">
             <div class="cut-transform">
               <button :aria-pressed="selectedClip.fill" @click="change({fill:!selectedClip.fill})">{{selectedClip.fill?'Заполнение':'Вписать'}}</button>
-              <button title="Повернуть" @click="change({rotation:(selectedClip.rotation+90)%360})"><RotateCw/></button>
-              <button title="Отразить" :aria-pressed="selectedClip.flip" @click="change({flip:!selectedClip.flip})"><FlipHorizontal2/></button>
-              <button title="Сбросить кадр" @click="change({...defaults})"><Undo2/></button>
+              <FrameTools :disabled="!!busy" :flipped="selectedClip.flip"
+                @rotate="change({rotation:(selectedClip.rotation+90)%360})" @flip="change({flip:!selectedClip.flip})" @reset="change({...defaults})"/>
             </div>
             <label>Масштаб<output>{{Math.round(selectedClip.zoom*100)}}%</output><input type="range" min=".1" max="3" step=".01" v-model.number="selectedClip.zoom" @pointerdown="remember" @keydown="remember"></label>
           </template>
@@ -345,8 +449,9 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
         <label>Разрешение<select v-model="resolution"><option v-for="v in [360,540,720,1080]" :value="v">{{v}}p</option></select></label>
         <label>Частота<select v-model="fps"><option v-for="v in [24,25,30,50,60]" :value="v">{{v}} к/с</option></select></label>
         <label>Размер кадра<output>{{width}} × {{height}}</output></label>
-        <label>Контейнер<output>MP4</output></label>
-        <label>Видео / звук<output>H.264 / AAC</output></label>
+        <label>Контейнер<select v-model="container"><option v-for="c in CONTAINER_ORDER" :key="c" :value="c">{{VIDEO_CONTAINERS[c].label}}</option></select></label>
+        <label>Видеокодек<select v-model="videoCodec"><option v-for="c in availableCodecs" :key="c" :value="c">{{VIDEO_CODECS[c].label}}</option></select></label>
+        <label>Видео / звук<output>{{exportSpec.codecLabel}} / {{exportSpec.audioLabel}}</output></label>
         <button class="cut-import" @click="add()"><Type/>Добавить текст</button>
       </div>
     </aside>
@@ -354,36 +459,41 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       :undoable="!!history.length" :redoable="!!future.length" :splittable="splittable"
       @select="select" @seek="seek" @begin="remember" @edit="edit" @drop="drop" @split="split" @remove="remove" @duplicate="duplicate" @undo="undo()" @redo="undo(true)"/>
     <div class="cut-dock" role="toolbar" aria-label="Инструменты монтажа">
-      <button @click="toggleSheet('bin')"><Images/>Медиа</button>
+      <button aria-controls="cut-bin" :aria-expanded="sheet==='bin'" @click="toggleSheet('bin',$event)"><Images/>Медиа</button>
       <button @click="soundInput?.click()"><Music2/>Звук</button>
       <button @click="mobileText"><Type/>Текст</button>
       <button :disabled="!splittable" @click="split"><Scissors/>Разрезать</button>
-      <button @click="toggleSheet('properties')"><SlidersHorizontal/>Свойства</button>
-      <input ref="soundInput" hidden type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac" multiple @change="incoming">
+      <button aria-controls="cut-properties" :aria-expanded="sheet==='properties'" @click="toggleSheet('properties',$event)"><SlidersHorizontal/>Свойства</button>
+      <input ref="soundInput" hidden type="file" aria-label="Звук для монтажа" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac" multiple @change="incoming">
     </div>
     <div v-if="error&&!delivery?.open" class="cut-warning" role="alert">{{error}}<button @click="error=''"><X/></button></div>
-    <dialog ref="disk" class="cut-dialog">
-      <div class="cut-bar"><strong>Диск MediaChat</strong><div class="cut-flex"/><button title="Закрыть" @click="disk?.close()"><X/></button></div>
-      <input v-model="diskSearch" placeholder="Поиск по имени">
-      <p v-if="!matchingFiles.length">Доступных медиафайлов нет.</p>
-      <button class="cut-file" v-for="f in matchingFiles" @click="fromDisk(f)"><Plus/>{{f.name}}</button>
+    <dialog ref="disk" class="cut-dialog" aria-labelledby="cut-disk-heading">
+      <div class="cut-bar"><strong id="cut-disk-heading">Диск MediaChat</strong><div class="cut-flex"/><button title="Закрыть" @click="disk?.close()"><X/></button></div>
+      <input v-model="diskSearch" type="search" placeholder="Поиск по имени" aria-label="Поиск медиа по имени" autofocus>
+      <p v-if="!matchingFiles.length" role="status">{{diskSearch.trim()?'Файлы не найдены.':'Доступных медиафайлов нет.'}}</p>
+      <button class="cut-file" v-for="f in matchingFiles" :key="f.id" @click="fromDisk(f)"><Plus/>{{f.name}}</button>
     </dialog>
     <dialog @close="delivery?.querySelector('video')?.pause()" ref="delivery" class="cut-dialog" @cancel="busy&&$event.preventDefault()">
       <div class="cut-bar"><strong>Экспорт видео</strong><div class="cut-flex"/><button title="Закрыть" :disabled="!!busy" @click="delivery?.close()"><X/></button></div>
       <div class="cut-fields">
         <label>Разрешение<select v-model="resolution" :disabled="!!busy"><option v-for="v in [360,540,720,1080]" :value="v">{{v}}p</option></select></label>
         <label>Частота<select v-model="fps" :disabled="!!busy"><option v-for="v in [24,25,30,50,60]" :value="v">{{v}} к/с</option></select></label>
-        <p>{{width}} × {{height}} · {{time(duration)}} · MP4 · H.264 / AAC</p>
-        <small>Монтаж выполняется в браузере. На диск попадет только сохраненная копия.</small>
+        <label>Контейнер<select v-model="container" :disabled="!!busy"><option v-for="c in CONTAINER_ORDER" :key="c" :value="c">{{VIDEO_CONTAINERS[c].label}}</option></select></label>
+        <label>Видеокодек<select v-model="videoCodec" :disabled="!!busy">
+          <option v-for="c in availableCodecs" :key="c" :value="c">{{VIDEO_CODECS[c].label}}{{codecSupport[c]?.supported===false?' — недоступен':''}}</option>
+        </select></label>
+        <p>{{width}} × {{height}} · {{time(duration)}} · {{exportSpec.label}} · {{exportSpec.codecLabel}} / {{exportSpec.audioLabel}}</p>
+        <small>{{VIDEO_CODECS[exportSpec.codec].hint}}. На диск попадет только сохраненная копия.</small>
+        <p v-if="selectedCodecCapability?.supported===false" role="status" class="cut-codec-note">{{selectedCodecCapability.reason}}</p>
         <p v-if="error" role="alert" class="error">{{error}}</p>
         <template v-if="busy"><span role="status">{{busy}}</span><button v-if="!rendered" @click="controller.abort()">Остановить экспорт</button></template>
         <template v-else-if="rendered">
           <video :src="download" controls playsinline preload="metadata"/>
-          <a class="cut-export" :href="download" :download="rendered.name"><Download/>Скачать MP4 · {{(rendered.size/1048576).toFixed(2)}} МиБ</a>
+          <a class="cut-export" :href="download" :download="rendered.name"><Download/>Скачать {{exportSpec.label}} · {{(rendered.size/1048576).toFixed(2)}} МиБ</a>
           <button v-if="site.can('files.upload')" :disabled="!!saved" @click="saveCopy"><CloudUpload/>{{saved?'Копия сохранена':'Сохранить копию на диске'}}</button>
           <button @click="sticker(rendered)"><Sticker/>Открыть в редакторе стикеров</button>
         </template>
-        <button v-else class="cut-export" @click="render">Создать MP4</button>
+        <button v-else class="cut-export" :disabled="!canExportSelected" @click="render">Создать {{exportSpec.label}}</button>
       </div>
     </dialog>
   </div>

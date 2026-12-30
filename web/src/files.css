@@ -1,5 +1,25 @@
-.drive{display:grid;grid-template-columns:198px minmax(0,1fr);gap:30px;align-items:start;min-height:60vh;--quiet:#91a19e}
-.drive-rail{display:grid;gap:22px;position:sticky;top:15px}
+.drive{display:grid;grid-template-columns:clamp(198px,16vw,256px) minmax(0,1fr);gap:clamp(20px,2vw,36px);align-items:start;width:100%;min-width:0;min-height:60vh;--quiet:#91a19e}
+.drive-rail{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;position:sticky;top:15px}
+.drive-admin-toggle{min-height:42px;gap:8px;border:1px solid var(--line);border-radius:9px;color:var(--text);font-size:14px}
+.drive-admin-toggle:hover{background:var(--well)}
+.drive-admin-toggle[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+.drive-admin .drive-places{display:grid;gap:3px;max-height:calc(100dvh - 110px);overflow-y:auto;scrollbar-width:thin}
+.drive-admin .drive-admin-row{width:100%;min-width:0;min-height:42px;justify-content:flex-start;gap:10px;padding:9px 10px;text-align:left}
+.drive-admin .drive-admin-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drive-admin .drive-admin-row svg,.drive-admin .drive-admin-row .player-avatar{flex:none}
+.drive-admin-users-state{display:grid;gap:4px;padding:6px 10px;color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.drive-admin-users-error{color:var(--error)}
+.drive-admin-users-error .link{justify-self:flex-start;padding:0;min-height:28px;font-size:13px}
+.drive-context-menu{position:fixed;z-index:40;display:grid;gap:2px;min-width:210px;max-width:min(280px,calc(100vw - 16px));padding:6px;border:1px solid var(--line);border-radius:10px;background:var(--well);box-shadow:0 12px 32px #0008}
+.drive-context-menu button{display:flex;align-items:center;justify-content:flex-start;gap:10px;width:100%;min-height:38px;padding:8px 10px;border-radius:7px;color:var(--text);font-size:14px;font-weight:500;text-align:left;white-space:nowrap}
+.drive-context-menu button:hover,.drive-context-menu button:focus-visible{background:var(--surface);outline:none}
+.drive-context-menu button:focus-visible{box-shadow:inset 0 0 0 1px var(--accent)}
+.drive-context-menu button.danger-item{color:#ffaba3}
+.drive-context-menu button.danger-item:hover,.drive-context-menu button.danger-item:focus-visible{background:#4b181866}
+.drive-context-menu button:disabled{opacity:.5}
+.drive-admin .drive-columns>span:first-child,.drive-admin .drive-entry .drive-item{grid-column:1/3}
+.drive-admin .files-empty h1{font-size:22px;margin:0}
+.drive-admin .files-empty p{color:var(--dim);font-size:14px}
 .drive-upload{display:flex;align-items:center;justify-content:center;gap:10px;position:relative;cursor:pointer;width:100%;font-size:15px}
 .drive-upload input{position:absolute;inset:0;opacity:0;cursor:inherit}
 .drive-upload.muted{cursor:default;opacity:.5}
@@ -17,7 +37,7 @@
 .drive-searchbar label{background:var(--well);padding:0 16px;min-height:44px;border-radius:12px;color:var(--dim);flex:1}
 .drive-searchbar input{font-size:15px}
 .drive-heading{justify-content:space-between;margin-top:8px}
-.drive .drive-heading h1{margin:0;font-size:26px}
+.drive .drive-heading h1{margin:0;font-size:26px;overflow-wrap:anywhere}
 .drive-view{padding:3px;background:var(--well);border-radius:9px;gap:3px}
 .drive-view button{border-radius:7px}
 .drive-path{overflow:auto;scrollbar-width:thin}
@@ -65,6 +85,7 @@
 .drive-detail h2,.drive dialog h2{overflow-wrap:anywhere;font-size:18px}
 .drive-detail .spread .icon{margin-right:-7px}
 .drive-detail .secondary,.drive-detail .primary,.drive-detail>.link{display:flex;align-items:center;justify-content:center;gap:8px;min-height:39px;text-decoration:none;font-size:14px}
+.drive-detail .drive-delete{color:var(--error)}
 .drive-preview{background:#0d1113;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;min-height:148px;border-radius:8px;overflow:hidden}
 .drive-preview button{width:100%;min-height:148px;flex-direction:column;color:#8fbded}
 .drive-preview img,.drive-preview video{display:block;width:100%;height:clamp(150px,22vh,258px);object-fit:contain}
@@ -107,10 +128,13 @@
 @media(max-width:750px){
  .drive{grid-template-columns:minmax(0,1fr);gap:14px}
  .drive-rail{position:static;grid-template-columns:auto minmax(0,1fr);gap:14px;align-items:center;min-width:0}
+ .drive-admin-toggle{grid-column:1/-1;min-height:36px;font-size:13px}
+ .drive-admin .drive-places{display:grid;max-height:220px;overflow-y:auto;gap:3px}
+ .drive-admin .drive-admin-row{flex:initial;max-width:none;justify-content:flex-start}
  .drive-capacity{grid-column:2;grid-row:1;gap:6px;border:0;padding:0}
  .drive-capacity span{display:none}
  .drive-places{grid-column:1/-1;display:flex;overflow:auto;scrollbar-width:thin;gap:5px}
- .drive-places button{min-height:37px;padding:9px 11px}
+ .drive-places button{flex:none;min-height:37px;padding:9px 11px}
  .drive-work{gap:12px}
  .drive-searchbar{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:5px}
  .drive-searchbar label{padding:0 10px}
@@ -125,6 +149,7 @@
 }
 @media(max-width:460px){
  .drive-searchbar label{grid-column:1/-1}
+ .drive-searchbar:not(:has(.secondary)) label{grid-column:1/3}
  .drive-searchbar .secondary{justify-self:start;min-height:36px}
  .drive-filters select{font-size:12px}
  .drive-filters select:last-child{flex-basis:100%}

@@ -1,22 +1,23 @@
-import {actor,check,json,now,ok,permissions,permit,Store,str,uuid,type User,type Role,type Routes} from './core'
+import {actor,check,highestRole,json,now,ok,permissions,permit,Store,str,uuid,type User,type Role,type Routes} from './core'
+import {minecraftPermissionNode,minecraftRoleProtected} from './minecraft-permissions'
 
 function keys(raw:unknown){
   check(Array.isArray(raw)&&raw.length<=permissions.length&&raw.every(p=>permissions.includes(p)),'Неверный список прав.')
   return [...new Set<string>(raw)]
 }
-function highest(roles:Role[],user:User){
-  return Math.max(...roles.filter(r=>user.roleIds.includes(r.id)).map(r=>r.position))
-}
 function manageable(user:User,roles:Role[],role:Role){
-  check(!role.system&&role.position<highest(roles,user),'Нельзя менять системную, равную или более высокую роль.',403)
-  check([...role.allow,...role.deny].every(p=>user.permissions.includes(p)),'Нельзя управлять правами, которых у вас нет.',403)
+  check(!role.system&&role.position<highestRole(roles,user),'Нельзя менять системную, равную или более высокую роль.',403)
+  check(user.isOwner||[...role.allow,...role.deny].every(p=>user.permissions.includes(p)),'Нельзя управлять правами, которых у вас нет.',403)
 }
 function editRole(s:Store,me:User,roles:Role[],id:string){
+  check(id!=='owner','Владение нельзя изменять через панель управления.',403)
   const role=roles.find(r=>r.id===id)
   check(role,'Роль не найдена.',404)
   manageable(me,roles,role)
-  for(const {userId} of s.all<{userId:string}>('SELECT userId FROM membership WHERE roleId=?',id)){
-    check(userId!==me.id&&highest(roles,s.user(userId,roles))<highest(roles,me),'Роль используется игроком с равным или более высоким приоритетом.',403)
+  if(!me.isOwner){
+    for(const {userId} of s.all<{userId:string}>('SELECT userId FROM membership WHERE roleId=?',id)){
+      check(userId!==me.id&&highestRole(roles,s.user(userId,roles))<highestRole(roles,me),'Роль используется игроком с равным или более высоким приоритетом.',403)
+    }
   }
 }
 export function administration(s:Store,route:Routes){
@@ -25,10 +26,40 @@ export function administration(s:Store,route:Routes){
     const roles=s.roles()
     const users=s.all<{id:string}>('SELECT id FROM users ORDER BY name').map(({id})=>{
       const user=s.user(id,roles)
-      if(!me.roleIds.includes('owner')&&me.id!==id)user.email=''
+      if(!me.isOwner&&me.id!==id)user.email=''
       return user
     })
-    return {users,roles,permissions}
+    const minecraftRoleIds=s.all<{roleId:string}>('SELECT DISTINCT roleId FROM minecraft_role_permissions').map(row=>row.roleId)
+    return {users,roles,permissions,minecraftRoleIds}
+  })
+  route('GET','/api/admin/roles/:id/minecraft', (req,{id})=>{
+    actor(s,req,'roles.view')
+    check(s.roles().some(role=>role.id===id),'Роль не найдена.',404)
+    const nodes=s.all<{node:string,allowed:number|null}>(`SELECT n.node,p.allowed FROM minecraft_permission_nodes n
+      LEFT JOIN minecraft_role_permissions p ON p.node=n.node AND p.roleId=? ORDER BY n.node`,id)
+    return {nodes:nodes.map(({node,allowed})=>({node,allowed:allowed===null?null:!!allowed}))}
+  })
+  route('POST','/api/admin/roles/:id/minecraft',async(req,{id})=>{
+    const {node,allowed}=await json(req)
+    const me=actor(s,req,'minecraft.permissions.manage')
+    check(minecraftPermissionNode(node)&&(allowed===null||typeof allowed==='boolean'),'Некорректное право Minecraft.')
+    return s.atomic(()=>{
+      s.run('UPDATE roles SET position=position WHERE id=?',id)
+      if(!(me.isOwner&&id==='everyone'))editRole(s,me,s.roles(),id)
+      check(s.one('SELECT 1 FROM minecraft_permission_nodes WHERE node=?',node),'Право не зарегистрировано сервером NeoForge.',404)
+      if(allowed===null)s.run('DELETE FROM minecraft_role_permissions WHERE roleId=? AND node=?',id,node)
+      else s.run(`INSERT INTO minecraft_role_permissions(roleId,node,allowed) VALUES(?,?,?)
+        ON CONFLICT(roleId,node) DO UPDATE SET allowed=excluded.allowed`,id,node,+allowed)
+      s.audit(me.id,'role.minecraft',id)
+      return ok
+    })
+  })
+  route('GET','/api/admin/roles/:id/history',(req,{id})=>{
+    actor(s,req,'roles.view')
+    check(s.roles().some(role=>role.id===id),'Роль не найдена.',404)
+    return {events:s.all<{id:number,actorName:string|null,createdAt:string}>(`SELECT a.id,u.name actorName,a.createdAt
+      FROM audit a LEFT JOIN users u ON a.actor=u.id WHERE a.target=? AND a.operation IN ('role.save','role.minecraft')
+      ORDER BY a.id DESC LIMIT 50`,id)}
   })
   route('POST','/api/admin/roles',async req=>{
     const b=await json(req)
@@ -44,6 +75,8 @@ export function administration(s:Store,route:Routes){
     check(!allow.some(k=>deny.includes(k)),'Право нельзя одновременно разрешить и запретить.')
     manageable(me,roles,{id,name,color,position,allow,deny,system:false})
     s.atomic(()=>{
+      s.run('UPDATE roles SET position=position WHERE id=?',id)
+      if(minecraftRoleProtected(s,id))permit(me,'minecraft.permissions.manage')
       s.run(`INSERT INTO roles(id,name,color,position,allow,deny) VALUES(?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,position=excluded.position,
         allow=excluded.allow,deny=excluded.deny WHERE roles.system=0`,id,name,color,position,JSON.stringify(allow),JSON.stringify(deny))
@@ -55,6 +88,8 @@ export function administration(s:Store,route:Routes){
     const me=actor(s,req,'roles.manage')
     editRole(s,me,s.roles(),id)
     s.atomic(()=>{
+      s.run('UPDATE roles SET position=position WHERE id=?',id)
+      if(minecraftRoleProtected(s,id))permit(me,'minecraft.permissions.manage')
       s.run('DELETE FROM roles WHERE id=? AND system=0',id)
       s.audit(me.id,'role.delete',id)
     })
@@ -64,25 +99,33 @@ export function administration(s:Store,route:Routes){
     const b=await json(req)
     const me=actor(s,req,'roles.view')
     const roles=s.roles(),target=s.user(id,roles)
-    check(me.id!==id&&highest(roles,target)<highest(roles,me),'Нельзя менять себя, равного или старшего.',403)
+    const lower=me.id!==id&&highestRole(roles,target)<highestRole(roles,me)
+    check(b.isOwner===undefined,'Владение нельзя изменять через панель управления.',403)
     check(b.roleIds!==undefined||b.quota!==undefined)
+    const hierarchyError='Нельзя менять себя, равного или старшего.'
     return s.atomic(()=>{
       if(b.roleIds!==undefined){
+        check(lower||me.isOwner&&target.isOwner,hierarchyError,403)
         permit(me,'roles.assign')
-        check(Array.isArray(b.roleIds)&&b.roleIds.length<=roles.length)
+        check(Array.isArray(b.roleIds))
         const wanted=new Set(b.roleIds.map(k=>str(k)))
-        wanted.add('everyone')
-        for(const key of new Set([...target.roleIds,...wanted])){
+        check(!wanted.has('owner'),'Владение нельзя изменять через панель управления.',403)
+        check(b.roleIds.length<=roles.length)
+        if(!target.isOwner)wanted.add('everyone')
+        for(const key of [...new Set([...target.roleIds,...wanted])].sort()){
           if(target.roleIds.includes(key)===wanted.has(key))continue
           const role=roles.find(r=>r.id===key)
           check(role,'Роль не найдена.',404)
-          manageable(me,roles,role)
+          if(key!=='everyone'||!me.isOwner)manageable(me,roles,role)
+          s.run('UPDATE roles SET position=position WHERE id=?',key)
+          if(minecraftRoleProtected(s,key))permit(me,'minecraft.permissions.manage')
           if(wanted.has(key))s.run('INSERT INTO membership VALUES(?,?)',id,key)
           else s.run('DELETE FROM membership WHERE userId=? AND roleId=?',id,key)
         }
         s.audit(me.id,'role.assign',id)
       }
       if(b.quota!==undefined){
+        check(lower,hierarchyError,403)
         permit(me,'quota.manage')
         check(typeof b.quota==='number'&&Number.isSafeInteger(b.quota)&&b.quota>=0,'Некорректная квота.')
         s.run('UPDATE users SET quota=? WHERE id=?',b.quota,id)

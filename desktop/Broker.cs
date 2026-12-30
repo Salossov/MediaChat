@@ -100,7 +100,11 @@ internal sealed class Broker : IDisposable
                 security.SetAccessRuleProtection(true, false);
                 security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User,
                     PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance, AccessControlType.Allow));
+#if NET
+                using var pipe = NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, 1,
+#else
                 using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+#endif
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
                 await pipe.WaitForConnectionAsync(stop.Token).ConfigureAwait(false);
                 using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);

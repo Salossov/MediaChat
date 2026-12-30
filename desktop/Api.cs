@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -16,7 +17,11 @@ public sealed class Account
 {
     public string id { get; set; }
     public string name { get; set; }
+    public string handle { get; set; }
+    public AccountLook look { get; set; }
 }
+
+public sealed class AccountLook { public string skin { get; set; } }
 
 public sealed class Device
 {
@@ -38,11 +43,25 @@ public sealed class Pack
     public string version { get; set; }
     public Mod[] mods { get; set; }
     public Mod[] files { get; set; }
+    public OptionalModGroup[] optionalGroups { get; set; }
+}
+
+public sealed class OptionalModGroup
+{
+    public string id { get; set; }
+    public string name { get; set; }
+    public Mod[] mods { get; set; }
 }
 
 public sealed class Mod
 {
+    public string id { get; set; }
+    public string[] requires { get; set; }
     public string name { get; set; }
+    public string title { get; set; }
+    public string version { get; set; }
+    public string iconUrl { get; set; }
+    public string modrinthProjectId { get; set; }
     public string path { get; set; }
     public string sha256 { get; set; }
     public long size { get; set; }
@@ -85,16 +104,28 @@ internal sealed class ApiError : Exception
 
 internal sealed class Api : IDisposable
 {
+    private const string DefaultOrigin = "http://127.0.0.1:3210";
     private readonly HttpClient client;
     private readonly HttpClient modrinth;
     internal string Origin => client.BaseAddress.GetLeftPart(UriPartial.Authority);
 
+    internal static string NormalizeOrigin(string address)
+    {
+        var value = (address ?? DefaultOrigin).Trim();
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
+            || uri.UserInfo != "" || uri.PathAndQuery != "/" || uri.Fragment != ""
+            || value.IndexOf('\\') >= 0 || value.IndexOf('@') >= 0)
+            throw new InvalidDataException("Укажите HTTPS-адрес или локальный HTTP без пути, параметров и логина.");
+        var firstSlash = value.IndexOf('/', uri.Scheme.Length + 3);
+        if (firstSlash >= 0 && firstSlash != value.Length - 1)
+            throw new InvalidDataException("Укажите адрес сервера без пути.");
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
     internal Api(string address, HttpMessageHandler handler = null, HttpMessageHandler modrinthHandler = null)
     {
-        if (!Uri.TryCreate(address ?? "http://127.0.0.1:3210", UriKind.Absolute, out var uri)
-            || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
-            || uri.UserInfo != "" || uri.PathAndQuery != "/" || uri.Fragment != "")
-            throw new InvalidDataException("MEDIA_CHAT_URL должен содержать адрес HTTPS или локальный HTTP без пути.");
+        var uri = new Uri(NormalizeOrigin(address));
         client = new HttpClient(handler ?? new HttpClientHandler
         {
             AllowAutoRedirect = false, UseCookies = false, UseProxy = !uri.IsLoopback
@@ -107,13 +138,22 @@ internal sealed class Api : IDisposable
 
     private async Task<HttpResponseMessage> Request(string path, string token, string json, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, path);
+        if (!TryResolve(path, out var uri)) throw new InvalidDataException("Запрос должен вести на выбранный сервер MediaChat.");
+        using var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, uri);
         if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (json != null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
         var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (response.IsSuccessStatusCode) return response;
         response.Dispose();
         throw new ApiError(response.StatusCode);
+    }
+
+    private bool TryResolve(string path, out Uri uri)
+    {
+        uri = null;
+        return !string.IsNullOrEmpty(path) && Uri.TryCreate(client.BaseAddress, path, out uri) &&
+            uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 &&
+            string.Equals(uri.GetLeftPart(UriPartial.Authority), Origin, StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<long> Copy(HttpContent content, Stream output, long limit, CancellationToken ct)
@@ -153,6 +193,7 @@ internal sealed class Api : IDisposable
             throw new InvalidDataException("Некорректная ссылка подтверждения.");
         using var expires = CancellationTokenSource.CreateLinkedTokenSource(ct);
         expires.CancelAfter(TimeSpan.FromSeconds(Math.Min(device.expiresIn, 300)));
+        ct.ThrowIfCancellationRequested();
         open(new Uri(device.verificationUrl), device.code);
         var secret = "{\"secret\":" + Encoding.UTF8.GetString(Json.Encode(device.secret)) + "}";
         try
@@ -173,8 +214,63 @@ internal sealed class Api : IDisposable
         }
     }
 
+    internal async Task<byte[]> HealthDocument(CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(6));
+        using var response = await Request("/api/health", null, null, timeout.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK ||
+            response.Content.Headers.ContentType?.MediaType != "application/json")
+            throw new InvalidDataException("Сервер не подтвердил, что это MediaChat.");
+        using var data = new MemoryStream();
+        await Copy(response.Content, data, 4096, timeout.Token).ConfigureAwait(false);
+        return data.ToArray();
+    }
+
     internal Task<Account> Me(string token, CancellationToken ct) => Read<Account>("/api/me", token, null, ct);
-    internal Task<Pack> Manifest(string token, CancellationToken ct) => Read<Pack>("/api/pack", token, null, ct);
+
+    internal async Task<byte[]> Skin(Account account, string token, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(account?.id) || string.IsNullOrWhiteSpace(account.look?.skin) ||
+            !TryResolve(account.look.skin, out var uri) || uri.AbsolutePath != "/api/looks/" + Uri.EscapeDataString(account.id) + "/skin")
+            return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        using var response = await Request(uri.AbsoluteUri, token, null, timeout.Token).ConfigureAwait(false);
+        if (response.Content.Headers.ContentType?.MediaType != "image/png") return null;
+        using var data = new MemoryStream();
+        await Copy(response.Content, data, 1024 * 1024, timeout.Token).ConfigureAwait(false);
+        var png = data.ToArray();
+        if (png.Length < 33 || png[0] != 137 || Encoding.ASCII.GetString(png, 1, 3) != "PNG" ||
+            Encoding.ASCII.GetString(png, 12, 4) != "IHDR" ||
+            png[16] != 0 || png[17] != 0 || png[18] != 0 || png[19] != 64 ||
+            png[20] != 0 || png[21] != 0 || png[22] != 0 || (png[23] != 64 && png[23] != 32))
+            return null;
+        return png;
+    }
+    internal Task<Pack> Manifest(string token, CancellationToken ct) => Read<Pack>("/api/pack?optional=1", token, null, ct);
+    internal Task<HttpResponseMessage> PackEvents(string token, CancellationToken ct) =>
+        Request("/api/pack/events", token, null, ct);
+    internal async Task<byte[]> ModIcon(Mod mod, string token, CancellationToken ct)
+    {
+        if (mod?.sha256?.Length != 64 || !mod.sha256.All(Uri.IsHexDigit) ||
+            !string.Equals(mod.iconUrl, "/api/pack/icons/" + mod.sha256, StringComparison.Ordinal)) return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(6));
+        using var output = new MemoryStream();
+        try
+        {
+            using var response = await Request(mod.iconUrl, token, null, timeout.Token).ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "image/png") return null;
+            await Copy(response.Content, output, 128 * 1024, timeout.Token).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (timeout.IsCancellationRequested) { return null; }
+        var png = output.ToArray();
+        if (png.Length < 33 || !png.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
+            Encoding.ASCII.GetString(png, 12, 4) != "IHDR" || png[16] != 0 || png[17] != 0 || png[18] != 0 ||
+            png[20] != 0 || png[21] != 0 || png[22] != 0 || png[19] is 0 or > 128 || png[23] is 0 or > 128) return null;
+        return png;
+    }
     internal Task<BrokerConfig> BrokerConfig(string token, CancellationToken ct) => Read<BrokerConfig>("/api/broker/config", token, null, ct);
     internal Task<BrokerCode> BrokerCode(string token, string server, string nonce, CancellationToken ct) =>
         Read<BrokerCode>("/api/broker/code", token, "{\"server\":" + Encoding.UTF8.GetString(Json.Encode(server)) +

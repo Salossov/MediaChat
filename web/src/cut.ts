@@ -1,4 +1,5 @@
 import { proxyMedia, type RenderClip, type RenderJob } from './render'
+import type { AudioCodec, VideoCodec, VideoContainer } from './videoExport'
 
 export type Lane='video'|'layer'|'text'|'audio'
 export type Asset={id:string,file:File,url:string,kind:'image'|'video'|'audio',duration:number,thumbs:string[],wave:string}
@@ -101,8 +102,15 @@ export function caption(ctx:CanvasRenderingContext2D,c:Clip){
   }
   ctx.restore()
 }
-export async function renderData(items:Clip[],assets:Asset[],width:number,height:number,fps:number){
-  const job:RenderJob={width,height,fps,clips:[],overlays:[],audio:[]}
+export async function renderData(
+  items:Clip[],
+  assets:Asset[],
+  width:number,
+  height:number,
+  fps:number,
+  exportOptions?:{container?:VideoContainer,videoCodec?:VideoCodec,audioCodec?:AudioCodec}
+){
+  const job:RenderJob={width,height,fps,...exportOptions,clips:[],overlays:[],audio:[]}
   for(const c of items){
     const {at,start,duration,volume}=c
     if(c.lane==='text'){

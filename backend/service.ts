@@ -17,11 +17,18 @@ import {events} from './events'
 
 export function createService(config:Config){
   const db=new Store(config)
-  const app=new Elysia({serve:{maxRequestBodySize:4*1024**3-1,hostname:process.env.MEDIA_CHAT_BIND||'127.0.0.1',idleTimeout:120}})
+  const app=new Elysia({
+    serve:{maxRequestBodySize:4*1024**3-1,hostname:process.env.MEDIA_CHAT_BIND||'127.0.0.1',idleTimeout:120},
+    websocket:{maxPayloadLength:8192,backpressureLimit:8192,closeOnBackpressureLimit:true}
+  })
   const limits=new Map<string,{count:number,until:number}>()
   const headRoutes: Array<{pattern:URLPattern,handler:Parameters<Routes>[2]}>=[]
   const host=new URL(config.origin).host
   const error=(message:string,status:number)=>Response.json({error:message},{status})
+  const foreignOrigin=(request:Request)=>{
+    const origin=request.headers.get('origin')
+    return !!(origin&&origin!==config.origin)||request.headers.get('sec-fetch-site')==='cross-site'
+  }
   app.onRequest(({request,server,set})=>{
     const url=new URL(request.url)
     if(!/^\/(?:f\/|watermedia\/|download\/|api\/(?:content|items|(?:pack|updater)\/files)\/)/.test(url.pathname)){
@@ -42,9 +49,7 @@ export function createService(config:Config){
         return handler(request,params)
       }
     }
-    const origin=request.headers.get('origin')
-    if((request.method==='POST'||url.pathname==='/api/microsoft/start')&&
-       ((origin&&origin!==config.origin)||request.headers.get('sec-fetch-site')==='cross-site'))
+    if((request.method==='POST'||url.pathname==='/api/microsoft/start'||url.pathname==='/api/pack/events'||url.pathname==='/api/chat/events')&&foreignOrigin(request))
       return error('Откройте страницу MediaChat.',403)
     if(['/api/login','/api/register','/api/device/start','/api/microsoft/start','/api/broker/code','/api/broker/redeem'].includes(url.pathname)){
       const key=(server?.requestIP(request)?.address||'local')+url.pathname
@@ -81,7 +86,18 @@ export function createService(config:Config){
   route('GET','/api/health',()=>({ok:true,version:releaseVersion}))
   auth(db,route)
   broker(db,route)
-  metrics(db,route)
+  const telemetry=metrics(db,route)
+  app.ws('/api/metrics/socket',{
+    beforeHandle({request}){
+      if(foreignOrigin(request))return error('Откройте страницу MediaChat.',403)
+      if(new URL(request.url).search)return error('Недопустимый адрес WebSocket.',400)
+      telemetry.authorizeSocket(request)
+    },
+    message(ws,message){
+      try{return telemetry.submitSocket(ws.data.request,message)}
+      catch(err){return {ok:false,status:err instanceof Problem?err.status:500}}
+    }
+  })
   updater(db,route)
   servers(db,route)
   community(db,route)

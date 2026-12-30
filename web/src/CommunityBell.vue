@@ -6,18 +6,21 @@ import { get } from './api'
 const emit=defineEmits<{open:[]}>()
 const unread=ref(0)
 let timer=0
+let version=0
 
 async function refresh(){
-  try{unread.value=(await get<{unread:number}>('/api/notifications')).unread}
-  catch{unread.value=0}
+  const request=++version
+  try{const result=await get<{unread:number}>('/api/notifications');if(request===version)unread.value=result.unread}
+  catch{}
 }
 
+defineExpose({refresh})
 onMounted(()=>{void refresh();timer=window.setInterval(refresh,30_000)})
 onBeforeUnmount(()=>window.clearInterval(timer))
 </script>
 
 <template>
-  <button class="community-bell" type="button" aria-label="Открыть сообщество и уведомления" :title="unread?`Непрочитанных уведомлений: ${unread}`:'Сообщество и уведомления'" @click="emit('open')">
+  <button class="community-bell" type="button" :aria-label="unread?`Открыть уведомления, непрочитанных: ${unread}`:'Открыть уведомления'" :title="unread?`Непрочитанных уведомлений: ${unread}`:'Уведомления'" @click="emit('open')">
     <Bell :size="18" aria-hidden="true"/><span v-if="unread" class="community-bell-count" aria-hidden="true">{{ unread>99?'99+':unread }}</span>
   </button>
 </template>

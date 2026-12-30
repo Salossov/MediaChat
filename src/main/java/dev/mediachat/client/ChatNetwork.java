@@ -90,6 +90,18 @@ final class ChatNetwork {
         return post("/api/chat/players", new JsonObject());
     }
 
+    static CompletableFuture<JsonObject> players(String handle) {
+        JsonObject query = new JsonObject();
+        query.addProperty("handle", handle);
+        return post("/api/chat/players", query);
+    }
+
+    static CompletableFuture<JsonObject> searchPlayers(String query) {
+        JsonObject body = new JsonObject();
+        body.addProperty("query", query == null ? "" : query.strip());
+        return post("/api/chat/players", body);
+    }
+
     static CompletableFuture<JsonObject> packs() {
         return get("/api/chat/packs");
     }
@@ -98,6 +110,13 @@ final class ChatNetwork {
         JsonObject body = new JsonObject();
         body.addProperty("added", added);
         return post("/api/chat/packs/" + encodePathSegment(packId) + "/collect", body);
+    }
+
+    static CompletableFuture<JsonObject> editPackItem(String packId, String itemId, String action, String targetPackId) {
+        JsonObject body = new JsonObject();
+        body.addProperty("action", action);
+        if (targetPackId != null) body.addProperty("targetPackId", targetPackId);
+        return post("/api/chat/packs/" + encodePathSegment(packId) + "/items/" + encodePathSegment(itemId) + "/action", body);
     }
 
     static CompletableFuture<JsonObject> history(String channelId, String before) {
@@ -226,14 +245,69 @@ final class ChatNetwork {
         return post("/api/chat/media/" + encodePathSegment(mediaId) + "/delete", new JsonObject());
     }
 
+    record ImageFetchResult(int statusCode, byte[] bytes, String etag, String lastModified,
+                            String cacheControl, String contentType, String vary) {
+        boolean notModified() { return statusCode == 304; }
+    }
+
+    static boolean requestsAnimatedFrames(String relativePath) {
+        return relativePath != null && relativePath.startsWith("/api/chat/pack-items/");
+    }
+
     static CompletableFuture<byte[]> downloadImageBytes(String relativePath) {
+        return fetchImage(relativePath, null, null).thenApply(ImageFetchResult::bytes);
+    }
+
+    static CompletableFuture<ImageFetchResult> fetchImage(String relativePath,
+                                                          String ifNoneMatch,
+                                                          String ifModifiedSince) {
         try {
-            if (relativePath == null || (!relativePath.startsWith("/api/chat/media/")
-                    && !relativePath.startsWith("/api/chat/pack-items/"))) {
-                return CompletableFuture.failedFuture(new IllegalArgumentException("Недопустимый адрес медиа"));
-            }
             String bearer = token();
             URI base = GameApi.origin();
+            String canonicalOrigin = ChatMediaDiskCache.normalizeOrigin(base);
+            return fetchImage(relativePath, canonicalOrigin, bearer, ifNoneMatch, ifModifiedSince);
+        } catch (RuntimeException error) {
+            return CompletableFuture.failedFuture(error);
+        }
+    }
+
+    static final String FRAMES_MODE_MCAN = "1";
+    static final String FRAMES_MODE_ORIGINAL = "original";
+    static final String FRAMES_MODE_VIDEO = "video";
+
+    static boolean isAllowedFramesMode(String framesMode) {
+        return FRAMES_MODE_MCAN.equals(framesMode)
+                || FRAMES_MODE_ORIGINAL.equals(framesMode)
+                || FRAMES_MODE_VIDEO.equals(framesMode);
+    }
+
+    static CompletableFuture<ImageFetchResult> fetchImage(String relativePath,
+                                                          String expectedOrigin,
+                                                          String bearer,
+                                                          String ifNoneMatch,
+                                                          String ifModifiedSince) {
+        return fetchImage(relativePath, expectedOrigin, bearer, ifNoneMatch, ifModifiedSince,
+                requestsAnimatedFrames(relativePath) ? FRAMES_MODE_MCAN : null);
+    }
+
+    static CompletableFuture<ImageFetchResult> fetchImage(String relativePath,
+                                                          String expectedOrigin,
+                                                          String bearer,
+                                                          String ifNoneMatch,
+                                                          String ifModifiedSince,
+                                                          String framesMode) {
+        try {
+            if (!ChatMediaDiskCache.isSafeRelativeMediaPath(relativePath)) {
+                return CompletableFuture.failedFuture(new IllegalArgumentException("Недопустимый адрес медиа"));
+            }
+            if (bearer == null || bearer.isBlank()) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Chat is available on the trusted network only"));
+            }
+            URI base = GameApi.origin();
+            String canonicalOrigin = ChatMediaDiskCache.normalizeOrigin(base);
+            if (expectedOrigin != null && !canonicalOrigin.equals(expectedOrigin)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Media origin changed"));
+            }
             URI target = base.resolve(relativePath);
             if (!base.getScheme().equalsIgnoreCase(target.getScheme())
                     || !base.getAuthority().equalsIgnoreCase(target.getAuthority())) {
@@ -242,19 +316,35 @@ final class ChatNetwork {
             HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(target)
                     .timeout(Duration.ofSeconds(20))
                     .header("Authorization", "Bearer " + bearer);
-            if (relativePath.startsWith("/api/chat/pack-items/")) {
-                requestBuilder.header("X-MediaChat-Frames", "1");
+            if (requestsAnimatedFrames(relativePath) && isAllowedFramesMode(framesMode)) {
+                requestBuilder.header("X-MediaChat-Frames", framesMode);
+            }
+            if (isSafeConditionalHeader(ifNoneMatch)) {
+                requestBuilder.header("If-None-Match", ifNoneMatch.trim());
+            }
+            if (isSafeConditionalHeader(ifModifiedSince)) {
+                requestBuilder.header("If-Modified-Since", ifModifiedSince.trim());
             }
             HttpRequest request = requestBuilder.GET().build();
             return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
                     .orTimeout(20, TimeUnit.SECONDS)
                     .thenApply(response -> {
                         try (InputStream in = response.body()) {
-                            if (response.statusCode() != 200) {
-                                throw new HttpStatusException(response.statusCode(),
-                                        "Media HTTP " + response.statusCode());
+                            int status = response.statusCode();
+                            String etag = response.headers().firstValue("ETag").orElse(null);
+                            String lastModified = response.headers().firstValue("Last-Modified").orElse(null);
+                            String cacheControl = response.headers().firstValue("Cache-Control").orElse(null);
+                            String contentType = response.headers().firstValue("Content-Type").orElse(null);
+                            String vary = response.headers().firstValue("Vary").orElse(null);
+                            if (status == 304) {
+                                return new ImageFetchResult(304, new byte[0], etag, lastModified,
+                                        cacheControl, contentType, vary);
                             }
-                            return readBounded(in, MAX_DOWNLOAD_BYTES);
+                            if (status != 200) {
+                                throw new HttpStatusException(status, "Media HTTP " + status);
+                            }
+                            return new ImageFetchResult(200, readBounded(in, MAX_DOWNLOAD_BYTES),
+                                    etag, lastModified, cacheControl, contentType, vary);
                         } catch (IOException error) {
                             throw new IllegalStateException("Ошибка чтения изображения", error);
                         }
@@ -262,6 +352,11 @@ final class ChatNetwork {
         } catch (RuntimeException error) {
             return CompletableFuture.failedFuture(error);
         }
+    }
+
+    private static boolean isSafeConditionalHeader(String value) {
+        return value != null && !value.isBlank() && value.length() <= 256
+                && value.indexOf('\r') < 0 && value.indexOf('\n') < 0 && value.indexOf('\0') < 0;
     }
 
     private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {

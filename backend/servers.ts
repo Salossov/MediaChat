@@ -72,9 +72,11 @@ export type AdminServerView=PublicServerView&{
   settings:ServerSettings
 }
 
-function staleMs(heartbeatIntervalSec:number){
+export const MAX_HEARTBEAT_STALE_MS=300_000
+
+export function staleMs(heartbeatIntervalSec:number){
   const interval=Number.isFinite(heartbeatIntervalSec)?heartbeatIntervalSec:15
-  return Math.max(45_000,Math.min(300_000,Math.round(interval*3*1000)))
+  return Math.max(45_000,Math.min(MAX_HEARTBEAT_STALE_MS,Math.round(interval*3*1000)))
 }
 
 function sessionCapSec(heartbeatIntervalSec:number){
@@ -95,7 +97,7 @@ function requireServer(s:Store,req:Request){
 
 function requireOwner(s:Store,req:Request){
   const me=actor(s,req,undefined,'web')
-  check(me.roleIds.includes('owner'),'Доступно только владельцу.',403)
+  check(me.isOwner,'Доступно только владельцу.',403)
   return me
 }
 

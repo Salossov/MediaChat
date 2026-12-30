@@ -1,5 +1,5 @@
 import {randomBytes} from 'node:crypto'
-import {check,permit,session,Store,type Routes} from './core'
+import {check,permit,session,Store,validParent,type Routes} from './core'
 import {PostgresStoreDb} from './postgres'
 import {blocked} from './community'
 import {license} from './identity'
@@ -84,6 +84,8 @@ type EventRecord=LookEventRecord|ChatEventRecord
 type Subscriber={
   userId:string
   sessionHash:string
+  sessionKind:'game'|'web'
+  streamKind:'game'|'chat'
   expiresAt:number
   closed:boolean
   controller:ReadableStreamDefaultController<Uint8Array>
@@ -107,14 +109,15 @@ function sseFrame(id:string,event:string,payload:Record<string,unknown>){
   return 'id: '+id+'\nevent: '+event+'\ndata: '+JSON.stringify(payload)+'\n\n'
 }
 
-function validGameSession(s:Store,sessionHash:string,userId:string){
+function validSession(s:Store,sessionHash:string,userId:string,kind:'game'|'web'){
   const row=s.one<{userId:string,kind:string}>(
     'SELECT userId,kind FROM sessions WHERE hash=? AND expires>?',
     sessionHash,Date.now()
   )
-  if(!row||row.kind!=='game'||row.userId!==userId)return false
+  if(!row||row.kind!==kind||row.userId!==userId)return false
+  if(kind==='game'&&!validParent(s,sessionHash))return false
   try{
-    return s.user(userId).permissions.includes('game.join')
+    return s.gameUser(userId).permissions.includes('game.join')
   }catch{
     return false
   }
@@ -139,6 +142,7 @@ function canReceiveChat(s:Store,userId:string,event:ChatEventRecord){
 
 function formatForSubscriber(s:Store,sub:Subscriber,record:EventRecord):string|null{
   if(record.type==='look'){
+    if(sub.streamKind==='chat')return null
     const isSelf=sub.userId===record.userId
     if(!record.profileId&&!isSelf)return null
     const payload:Record<string,unknown>={
@@ -197,7 +201,7 @@ function ensureHeartbeat(s:Store,hub:EventHub){
   hub.heartbeat=setInterval(()=>{
     const currentTime=Date.now()
     for(const sub of Array.from(hub.clients)){
-      if(currentTime>=sub.expiresAt||!validGameSession(s,sub.sessionHash,sub.userId)){
+      if(currentTime>=sub.expiresAt||!validSession(s,sub.sessionHash,sub.userId,sub.sessionKind)){
         closeSubscriber(hub,sub)
         continue
       }
@@ -215,7 +219,7 @@ function recordAndBroadcast(s:Store,hub:EventHub,record:EventRecord){
   if(hub.clients.size===0)return
   const currentTime=Date.now()
   for(const sub of Array.from(hub.clients)){
-    if(currentTime>=sub.expiresAt||!validGameSession(s,sub.sessionHash,sub.userId)){
+    if(currentTime>=sub.expiresAt||!validSession(s,sub.sessionHash,sub.userId,sub.sessionKind)){
       closeSubscriber(hub,sub)
       continue
     }
@@ -317,67 +321,72 @@ export function closeEvents(s:Store){
   }
 }
 
+function openEventStream(s:Store,hub:EventHub,req:Request,kind:'game'|'web',streamKind:'game'|'chat'){
+  const active=session(s,req,kind)
+  const viewer=s.gameUser(active.userId)
+  permit(viewer,'game.join')
+  check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
+  const userCount=hub.userCounts.get(viewer.id)??0
+  check(userCount<MAX_CLIENTS_PER_USER,'Слишком много подключений событий для этого аккаунта.',429)
+
+  const cursor=parseCursor(req)
+  const replay=replaySlice(hub,cursor)
+  let sub:Subscriber|null=null
+  const onAbort=()=>{if(sub)closeSubscriber(hub,sub)}
+
+  const stream=new ReadableStream<Uint8Array>({
+    start(controller){
+      sub={
+        userId:viewer.id,
+        sessionHash:active.hash,
+        sessionKind:kind,
+        streamKind,
+        expiresAt:Date.now()+MAX_STREAM_MS,
+        closed:false,
+        controller,
+        cleanup:()=>req.signal?.removeEventListener('abort',onAbort)
+      }
+      hub.clients.add(sub)
+      hub.userCounts.set(viewer.id,userCount+1)
+      ensureHeartbeat(s,hub)
+      req.signal?.addEventListener('abort',onAbort,{once:true})
+      if(req.signal?.aborted){
+        closeSubscriber(hub,sub)
+        return
+      }
+      const ready=sseFrame(hub.epoch+':'+hub.seq,'ready',{
+        epoch:hub.epoch,
+        seq:hub.seq,
+        resync:replay.resync
+      })
+      if(!sendRaw(hub,sub,'retry: '+RETRY_MS+'\n\n'+ready))return
+      for(const event of replay.events){
+        if(sub.closed)break
+        const frame=formatForSubscriber(s,sub,event)
+        if(frame)sendRaw(hub,sub,frame)
+      }
+    },
+    cancel(){
+      if(sub)closeSubscriber(hub,sub)
+    }
+  },{highWaterMark:MAX_STREAM_QUEUE})
+
+  return new Response(stream,{
+    status:200,
+    headers:{
+      'Content-Type':'text/event-stream; charset=utf-8',
+      'Cache-Control':'no-cache, no-store, no-transform',
+      'Connection':'keep-alive',
+      'X-Accel-Buffering':'no',
+      'X-Content-Type-Options':'nosniff',
+      'Referrer-Policy':'no-referrer',
+      'X-Frame-Options':'DENY'
+    }
+  })
+}
+
 export function events(s:Store,route:Routes){
   const hub=getOrCreateHub(s)
-  route('GET','/api/game/events',req=>{
-    const game=session(s,req,'game')
-    const viewer=s.user(game.userId)
-    permit(viewer,'game.join')
-    check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
-    const userCount=hub.userCounts.get(viewer.id)??0
-    check(userCount<MAX_CLIENTS_PER_USER,'Слишком много подключений событий для этого аккаунта.',429)
-
-    const cursor=parseCursor(req)
-    const replay=replaySlice(hub,cursor)
-    let sub:Subscriber|null=null
-    const onAbort=()=>{if(sub)closeSubscriber(hub,sub)}
-
-    const stream=new ReadableStream<Uint8Array>({
-      start(controller){
-        sub={
-          userId:viewer.id,
-          sessionHash:game.hash,
-          expiresAt:Date.now()+MAX_STREAM_MS,
-          closed:false,
-          controller,
-          cleanup:()=>req.signal?.removeEventListener('abort',onAbort)
-        }
-        hub.clients.add(sub)
-        hub.userCounts.set(viewer.id,userCount+1)
-        ensureHeartbeat(s,hub)
-        req.signal?.addEventListener('abort',onAbort,{once:true})
-        if(req.signal?.aborted){
-          closeSubscriber(hub,sub)
-          return
-        }
-        const ready=sseFrame(hub.epoch+':'+hub.seq,'ready',{
-          epoch:hub.epoch,
-          seq:hub.seq,
-          resync:replay.resync
-        })
-        if(!sendRaw(hub,sub,'retry: '+RETRY_MS+'\n\n'+ready))return
-        for(const event of replay.events){
-          if(sub.closed)break
-          const frame=formatForSubscriber(s,sub,event)
-          if(frame)sendRaw(hub,sub,frame)
-        }
-      },
-      cancel(){
-        if(sub)closeSubscriber(hub,sub)
-      }
-    },{highWaterMark:MAX_STREAM_QUEUE})
-
-    return new Response(stream,{
-      status:200,
-      headers:{
-        'Content-Type':'text/event-stream; charset=utf-8',
-        'Cache-Control':'no-cache, no-store, no-transform',
-        'Connection':'keep-alive',
-        'X-Accel-Buffering':'no',
-        'X-Content-Type-Options':'nosniff',
-        'Referrer-Policy':'no-referrer',
-        'X-Frame-Options':'DENY'
-      }
-    })
-  })
+  route('GET','/api/game/events',req=>openEventStream(s,hub,req,'game','game'))
+  route('GET','/api/chat/events',req=>openEventStream(s,hub,req,'web','chat'))
 }

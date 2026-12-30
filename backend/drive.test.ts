@@ -39,6 +39,40 @@ afterEach(()=>{handlers.clear();try{store?.db.close()}catch{}if(directory)direct
 afterAll(()=>{for(const path of directories)try{rmSync(path,{recursive:true,force:true})}catch{}})
 
 describe('drive routes',()=>{
+  it('keeps the common disk separate and creates public links only on request',async()=>{
+    store.run("INSERT INTO instance_owners(userId) VALUES('owner')")
+    store.run("INSERT INTO membership(userId,roleId) VALUES('editor','everyone')")
+    store.run("INSERT INTO files(id,ownerId,name,size,mime,createdAt) VALUES('private','owner','private.txt',8,'text/plain',CURRENT_TIMESTAMP)")
+    const upload=()=>new Request('http://localhost/api/shared-drive/files',{method:'POST',
+      headers:{cookie:'mc_session='+tokens.editor,'content-length':'5','x-file-name':'shared.txt'},body:'hello'})
+    await call('POST','/api/shared-drive/quota',request('owner',{quota:7}))
+    const file=await call('POST','/api/shared-drive/files',upload()) as {id:string,shareUrl:string|null}
+    expect(file.shareUrl).toBeNull()
+    const guest=new Request('http://localhost/api/shared-drive')
+    await problem(()=>call('GET','/api/shared-drive',guest),401)
+    await problem(()=>call('GET','/api/shared-drive/files/:id',guest,{id:file.id}),401)
+    const disk=await call('GET','/api/shared-drive',request('viewer')) as {used:number,quota:number,files:{id:string}[]}
+    expect(disk.files.map(row=>row.id)).toEqual([file.id])
+    expect(disk.used).toBe(5)
+    expect(disk.quota).toBe(7)
+    const response=await call('GET','/api/shared-drive/files/:id',request('viewer'),{id:file.id}) as Response
+    expect(await response.text()).toBe('hello')
+    expect(store.user('editor').used).toBe(0)
+    await problem(()=>call('POST','/api/shared-drive/files',upload()),413)
+    await problem(()=>call('POST','/api/shared-drive/quota',request('owner',{quota:4})),409)
+    await problem(()=>call('POST','/api/shared-drive/files/:id/share',request('viewer',{enabled:true}),{id:file.id}),403)
+    const share=await call('POST','/api/shared-drive/files/:id/share',request('editor',{enabled:true}),{id:file.id}) as {shareUrl:string}
+    const [,key,name]=new URL(share.shareUrl).pathname.split('/').slice(2)
+    const shared=await call('GET','/shared-drive/f/:key/:name',guest,{key,name}) as Response
+    expect(await shared.text()).toBe('hello')
+    await problem(()=>call('POST','/api/shared-drive/files/:id/delete',request('viewer',{}),{id:file.id}),403)
+    await call('POST','/api/shared-drive/files/:id/share',request('owner',{enabled:false}),{id:file.id})
+    await problem(()=>call('GET','/shared-drive/f/:key/:name',guest,{key,name}),404)
+    await call('POST','/api/shared-drive/files/:id/delete',request('editor',{}),{id:file.id})
+    expect(store.one('SELECT id FROM files WHERE id=?','private')).not.toBeNull()
+    expect(await call('GET','/api/shared-drive',request('viewer'))).toEqual({quota:7,used:0,files:[]})
+  })
+
   it('creates a folder, shares inherited editor access, and enforces viewer read-only access',async()=>{
     const folder=await call('POST','/api/drive/folders',request('owner',{name:'Shared',parentId:null})) as {id:string}
     const response=await call('POST','/api/drive/access',request('owner',{id:folder.id,name:'Editor',role:'editor'}))
@@ -290,6 +324,69 @@ describe('drive routes',()=>{
     await call('POST','/api/drive/action',request('owner',{action:'trash',ids:[uploaded.id]}))
     await call('POST','/api/drive/action',request('owner',{action:'purge',ids:[uploaded.id]}))
     expect(store.one('SELECT id FROM files WHERE id=?',uploaded.id)).toBeNull()
+  })
+
+  it('exposes boolean linkActive on admin player drive without leaking share capabilities and keeps privacy and audits',async()=>{
+    store.run("INSERT INTO roles(id,name,color,position,allow,deny,system) VALUES('files-admin','Files Admin','#82dfbf',50,'[\"files.manage\"]','[]',0)")
+    store.run("INSERT INTO membership(userId,roleId) VALUES('editor','files-admin')")
+    const now=new Date().toISOString()
+    for(const [id,name,share,trashedAt] of [
+      ['plain-file','plain.txt',null,null],
+      ['public-file','public.txt','secret-public-key',null],
+      ['water-file','water.mp4',null,null],
+      ['both-file','both.mp4','secret-both-key',null],
+      ['trashed-file','trashed.txt','secret-trashed-key',now]
+    ] as const){
+      writeFileSync(join(store.config.dir,'blobs',id),'hello')
+      store.run('INSERT INTO files(id,ownerId,name,size,mime,createdAt,share,trashedAt) VALUES(?,?,?,?,?,?,?,?)',
+        id,'owner',name,5,'text/plain',now,share,trashedAt)
+    }
+    store.run('INSERT INTO watermedia_links(id,fileId,ownerId,createdAt) VALUES(?,?,?,?)','secret-water-only','water-file','owner',now)
+    store.run('INSERT INTO watermedia_links(id,fileId,ownerId,createdAt) VALUES(?,?,?,?)','secret-water-both','both-file','owner',now)
+
+    await problem(()=>call('GET','/api/admin/users/:id/drive',request('viewer'),{id:'owner'}),403)
+    const adminView=await call('GET','/api/admin/users/:id/drive',request('editor'),{id:'owner'}) as {
+      user:{id:string,name:string},files:Array<Record<string,unknown>>
+    }
+    expect(adminView.user).toEqual({id:'owner',name:'Owner'})
+    expect(adminView.files.map(file=>({id:file.id,linkActive:file.linkActive}))).toEqual([
+      {id:'both-file',linkActive:true},
+      {id:'plain-file',linkActive:false},
+      {id:'public-file',linkActive:true},
+      {id:'water-file',linkActive:true}
+    ])
+    for(const file of adminView.files){
+      expect(file).not.toHaveProperty('share')
+      expect(file).not.toHaveProperty('shareName')
+      expect(file).not.toHaveProperty('shareUrl')
+      expect(file).not.toHaveProperty('waterUri')
+    }
+    const serialized=JSON.stringify(adminView)
+    expect(serialized).not.toContain('secret-public-key')
+    expect(serialized).not.toContain('secret-both-key')
+    expect(serialized).not.toContain('secret-water-only')
+    expect(serialized).not.toContain('secret-water-both')
+
+    await call('POST','/api/files/:id/share',request('editor',{enabled:false}),{id:'water-file'})
+    await call('POST','/api/files/:id/share',request('editor',{enabled:false}),{id:'both-file'})
+    const afterRevoke=await call('GET','/api/admin/users/:id/drive',request('editor'),{id:'owner'}) as {
+      files:Array<{id:string,linkActive:boolean}>
+    }
+    expect(afterRevoke.files.find(file=>file.id==='water-file')?.linkActive).toBe(false)
+    expect(afterRevoke.files.find(file=>file.id==='both-file')?.linkActive).toBe(false)
+    expect(afterRevoke.files.find(file=>file.id==='public-file')?.linkActive).toBe(true)
+
+    const audits=store.all<{actor:string,operation:string,target:string}>('SELECT actor,operation,target FROM audit ORDER BY id')
+    expect(audits).toContainEqual({actor:'editor',operation:'drive.read',target:'owner'})
+    expect(audits).toContainEqual({actor:'editor',operation:'file.revoke',target:'water-file'})
+    expect(audits).toContainEqual({actor:'editor',operation:'file.revoke',target:'both-file'})
+
+    await call('POST','/api/drive/access',request('owner',{id:'public-file',name:'Viewer',role:'viewer'}))
+    const viewerDrive=await call('GET','/api/drive',request('viewer')) as {files:Array<Record<string,unknown>>}
+    const sharedWithViewer=viewerDrive.files.find(file=>file.id==='public-file')
+    expect(sharedWithViewer).not.toHaveProperty('share')
+    expect(sharedWithViewer).not.toHaveProperty('shareUrl')
+    expect(sharedWithViewer).not.toHaveProperty('linkActive')
   })
 
   it('migrates an existing files table and preserves its records',()=>{

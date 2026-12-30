@@ -34,6 +34,15 @@ export function blocked(s:Store,a:string,b:string):boolean{
   return Boolean(s.one('SELECT 1 FROM community_blocks WHERE (fromId=? AND toId=?) OR (fromId=? AND toId=?)',a,b,b,a))
 }
 
+export function blockedIds(s:Store,userId:string):Set<string>{
+  if(!userId)return new Set()
+  schema(s)
+  return new Set(s.all<{id:string}>(
+    'SELECT CASE WHEN fromId=? THEN toId ELSE fromId END AS id FROM community_blocks WHERE fromId=? OR toId=?',
+    userId,userId,userId
+  ).map(row=>row.id))
+}
+
 export function notify(s:Store,userId:string,kind:string,text:string):void{
   schema(s)
   const safeKind=/^[a-z][a-z0-9._-]{0,47}$/.test(kind)?kind:'community.notice'
@@ -142,7 +151,7 @@ export function community(s:Store,route:Routes){
 
   route('POST','/api/community/announce',async req=>{
     const me=current(s,req)
-    check(me.roleIds.includes('owner'),'Объявления может публиковать только владелец.',403)
+    check(me.isOwner,'Объявления может публиковать только владелец.',403)
     const b=await json(req),text=str(b.text,500)
     const users=s.all<{id:string}>('SELECT id FROM users WHERE id<>?',me.id)
     s.atomic(()=>{for(const user of users)notify(s,user.id,'admin.announcement',text)})

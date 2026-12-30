@@ -34,11 +34,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 
 import static dev.mediachat.client.InventoryStyle.*;
 
 public final class ChatPreview extends ModularUIScreen {
-    private enum Popup { NONE, MENU, CHANNELS, PERMISSION, PICKER, ATTACH, PHOTO, DIRECT, GROUPS }
+    private enum Popup { NONE, MENU, CHANNELS, PERMISSION, PICKER, ATTACH, PHOTO, DIRECT, GROUPS, REACTION, PERSON }
     private record Box(int x, int y, int w, int h) {
         int right() { return x + w; }
         int bottom() { return y + h; }
@@ -72,8 +73,28 @@ public final class ChatPreview extends ModularUIScreen {
             return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
         }
     }
+    private record Sender(String id, String avatar, String skin, UUID profileId, String minecraftName, String handle) {
+        static final Sender UNKNOWN = new Sender("", "", "", null, "", "");
+
+        String label(String fallback) {
+            String name = minecraftName.isEmpty() ? fallback : minecraftName;
+            return handle.isEmpty() ? name : name + " @" + handle;
+        }
+    }
     private record Message(int avatar, String text, String image, String id, String clientId,
-                           String author, MessageMedia media, boolean pending, List<Span<MessageMedia>> inline) {}
+                           String author, MessageMedia media, boolean pending, List<Span<MessageMedia>> inline,
+                           Sender sender, long createdAt) {
+        String header() { return sender.label(author.isEmpty() ? NAMES[avatar] : author) + ":"; }
+    }
+    private record Reaction(String emoji, int count, boolean mine) {}
+    private record ReactionChoice(String key, String glyph, String label) {}
+    private static final List<ReactionChoice> REACTION_CHOICES = List.of(
+            new ReactionChoice(":heart:", ":красное_сердце:", "Сердце"),
+            new ReactionChoice(":smile:", ":улыбка:", "Улыбка"),
+            new ReactionChoice(":laugh:", ":смех:", "Смех"),
+            new ReactionChoice(":surprised:", ":удивление:", "Удивление"),
+            new ReactionChoice(":sad:", ":грусть:", "Грусть"),
+            new ReactionChoice(":angry:", ":злость:", "Злость"));
     private static final ResourceLocation INLINE_FONT = ResourceLocation.fromNamespaceAndPath("mediachat", "inline");
     private static final int INLINE_BASE = 0xe200;
     private record MessageMetrics(List<net.minecraft.util.FormattedCharSequence> lines, int iconWidth,
@@ -87,6 +108,8 @@ public final class ChatPreview extends ModularUIScreen {
     private static final int WHITE = 0xf3f6fa;
     private static final int LINE = 10;
     private static final int ROW = 30;
+    private static final int DEFAULT_PANEL_WIDTH = 280;
+    private static final int DEFAULT_PANEL_HEIGHT = 232;
     private static final int HISTORY_PAGE_SIZE = 60;
     private static final int HISTORY_TOP_BAR = 18;
     private static final int HISTORY_SCROLLBAR_W = 8;
@@ -108,7 +131,7 @@ public final class ChatPreview extends ModularUIScreen {
         boolean openedPhotos;
         final String icon;
         final List<Message> messages;
-        final Map<String, Integer> reactions = new HashMap<>();
+        final Map<String, List<Reaction>> reactions = new HashMap<>();
         boolean historyInitialized;
         boolean hasMoreHistory;
         boolean historyLoading;
@@ -150,7 +173,7 @@ public final class ChatPreview extends ModularUIScreen {
 
         String preview() {
             if (!draft.isBlank()) return "Черновик: " + draft;
-            if (messages.isEmpty()) return "Группа создана";
+            if (messages.isEmpty()) return isGroup || group != null ? "Группа создана" : "Нет сообщений";
             Message last = messages.getLast();
             String body = !last.text.isBlank() ? last.text : last.media != null ? switch (last.media.kind()) {
                 case "image" -> "Изображение";
@@ -171,7 +194,9 @@ public final class ChatPreview extends ModularUIScreen {
     private final ItemStack editIcon = new ItemStack(Items.FEATHER);
     private final Map<String, UIElement> elements = new HashMap<>();
     private final List<Target> targets = new ArrayList<>();
-    private List<JsonObject> directPlayers = List.of();
+    private final List<Target> reactionTargets = new ArrayList<>();
+    private final List<Target> senderTargets = new ArrayList<>();
+    private final ChatPlayerPicker directPicker;
     private List<JsonObject> publicGroups = List.of();
     private int groupsScroll;
     private final Chat local = new Chat("Сервер", "server", "", 0);
@@ -187,18 +212,20 @@ public final class ChatPreview extends ModularUIScreen {
     private Chat current;
     private Chat server;
     private EditBox input;
+    private ChatVanillaBridge vanilla;
+    private long systemEpoch = -1;
+    private long systemSequence = -1;
+    private List<ChatVanillaBridge.SystemMessage> systemMessages = List.of();
     private int draftScroll;
     private record DraftIcon(int start, int end, MessageMedia media) {}
     private Popup popup = Popup.NONE;
     private final MediaPicker picker = new MediaPicker(
-            code -> input.insertText(code),
-            this::sendSticker,
             this::sendCustomItem,
             this::toggleCollectPack,
             () -> popup = Popup.NONE);
-    private final ChatMenus menus = new ChatMenus(new String[0],
-            () -> popup = Popup.NONE, this::saveGroup);
+    private final ChatMenus menus;
     private final Set<String> trustedPackIds = new HashSet<>();
+    private final Map<String, String> packItemRevisions = new HashMap<>();
     private final Set<String> allowedPackIds = new HashSet<>();
     private final Set<String> allowedMessageIds = new HashSet<>();
     private boolean canViewPacks = true;
@@ -215,6 +242,11 @@ public final class ChatPreview extends ModularUIScreen {
     private String photoCacheKey;
     private String photoTitle = "";
     private String playerName = "Вы";
+    private Sender playerSender = Sender.UNKNOWN;
+    private Message reactionMessage;
+    private Message personMessage;
+    private int personX, personY;
+    private boolean reactionPending;
     private int maxScroll, listScroll, customWidth, customHeight, lastHistoryAreaH;
     private Box historyTrackBox;
     private Box jumpBottomBox;
@@ -245,6 +277,18 @@ public final class ChatPreview extends ModularUIScreen {
         super(ModularUI.of(UI.of(Objects.requireNonNull(XmlUtils.loadXml(
                 ResourceLocation.fromNamespaceAndPath("mediachat", "ui/chat.xml"))))), Component.literal("MediaChat"));
         this.parent = parent;
+        this.directPicker = new ChatPlayerPicker(
+                false,
+                ChatNetwork::searchPlayers,
+                this::isPlayerPickerSessionCurrent,
+                this::handlePlayerPickerError,
+                this::startDirect);
+        this.menus = new ChatMenus(
+                this::closeMenu,
+                this::saveGroup,
+                ChatNetwork::searchPlayers,
+                this::isPlayerPickerSessionCurrent,
+                this::handlePlayerPickerError);
         separateChannels = serverCount > 1 && !unifiedChat;
         this.unifiedChat = unifiedChat;
         current = server = global;
@@ -252,11 +296,11 @@ public final class ChatPreview extends ModularUIScreen {
             if (!element.getId().isEmpty()) elements.put(element.getId(), element);
         }
         elements.get("conversations").setDisplay(false);
+        picker.setItemAction(this::editPackItem);
     }
 
     @Override
     public void init() {
-        modularUI.ui.rootElement.layout(l -> l.width(width).height(height));
         layoutPanel();
         super.init();
         if (input != null) current.draft = input.getValue();
@@ -265,6 +309,7 @@ public final class ChatPreview extends ModularUIScreen {
         input.setMaxLength(2000);
         input.setFocused(true);
         input.setValue(current.draft);
+        vanilla = new ChatVanillaBridge(minecraft, this, input, font);
         screenClosed = false;
         syncSession();
         ClientEvents.setChatListener(eventListener);
@@ -276,7 +321,7 @@ public final class ChatPreview extends ModularUIScreen {
         ChatNetwork.SessionStamp now = ChatNetwork.sessionStamp();
         if (!Objects.equals(now, activeSession)) {
             boolean hadData = !local.messages.isEmpty() || !global.messages.isEmpty()
-                    || !conversations.isEmpty() || !publicGroups.isEmpty() || !directPlayers.isEmpty()
+                    || !conversations.isEmpty() || !publicGroups.isEmpty() || directPicker.isOpen()
                     || pendingUpload != null || !trustedPackIds.isEmpty();
             activeSession = now;
             sessionEpoch++;
@@ -316,6 +361,20 @@ public final class ChatPreview extends ModularUIScreen {
                 && (target == local ? localAvailable : target == global ? globalAvailable : conversations.contains(target));
     }
 
+    private boolean isPlayerPickerSessionCurrent() {
+        return !screenClosed
+                && activeSession != null
+                && activeSession.valid()
+                && activeSession.equals(ChatNetwork.sessionStamp())
+                && !activeSession.equals(revokedSession);
+    }
+
+    private void handlePlayerPickerError(Throwable failure) {
+        if (ChatNetwork.statusCode(failure) == 401 && activeSession != null && activeSession.valid()) {
+            revokeCurrentSession(activeSession, "Сеанс отозван. Войдите снова");
+        }
+    }
+
     private boolean handleGlobalAuthFailure(Throwable failure, long expectedEpoch, ChatNetwork.SessionStamp expectedSession) {
         if (!isRequestCurrent(expectedEpoch, expectedSession)) return true;
         if (ChatNetwork.statusCode(failure) == 401) {
@@ -346,7 +405,8 @@ public final class ChatPreview extends ModularUIScreen {
         global.title = "Общий";
         for (Chat chat : conversations) chat.resetMessages(clearDrafts);
         conversations.clear();
-        directPlayers = List.of();
+        directPicker.cancel();
+        menus.cancelPendingSearch();
         publicGroups = List.of();
         groupsScroll = 0;
         localAvailable = false;
@@ -357,6 +417,7 @@ public final class ChatPreview extends ModularUIScreen {
         current = server = global;
         if (input != null) input.setValue(clearDrafts ? "" : current.draft);
         trustedPackIds.clear();
+        packItemRevisions.clear();
         allowedPackIds.clear();
         allowedMessageIds.clear();
         canViewPacks = false;
@@ -369,6 +430,10 @@ public final class ChatPreview extends ModularUIScreen {
         photoCacheKey = null;
         photoTitle = "";
         playerName = "Вы";
+        playerSender = Sender.UNKNOWN;
+        reactionMessage = null;
+        reactionPending = false;
+        packItemPending = false;
         maxScroll = 0;
         listScroll = 0;
         historyTrackBox = null;
@@ -412,6 +477,7 @@ public final class ChatPreview extends ModularUIScreen {
                 canAddPacks = result.has("canAddPacks") && result.get("canAddPacks").getAsBoolean();
                 List<CustomPack> packs = new ArrayList<>();
                 trustedPackIds.clear();
+                packItemRevisions.clear();
                 if (result.has("packs")) {
                     for (JsonElement element : result.getAsJsonArray("packs")) {
                         JsonObject obj = element.getAsJsonObject();
@@ -426,13 +492,18 @@ public final class ChatPreview extends ModularUIScreen {
                         if (obj.has("items")) {
                             for (JsonElement itemEl : obj.getAsJsonArray("items")) {
                                 JsonObject itemObj = itemEl.getAsJsonObject();
+                                String itemId = itemObj.get("id").getAsString();
+                                String revision = jsonString(itemObj, "revision", "");
+                                packItemRevisions.put(itemId, revision);
                                 items.add(new CustomItem(
-                                        itemObj.get("id").getAsString(),
+                                        itemId,
                                         packId,
                                         itemObj.get("name").getAsString(),
                                         itemObj.get("url").getAsString(),
+                                        revision,
                                         official,
-                                        sticker));
+                                        sticker,
+                                        jsonBool(itemObj, "hidden")));
                             }
                         }
                         packs.add(new CustomPack(
@@ -445,7 +516,10 @@ public final class ChatPreview extends ModularUIScreen {
                                 trusted,
                                 added,
                                 obj.get("itemCount").getAsInt(),
-                                items));
+                                items,
+                                jsonBool(obj, "canEdit"),
+                                jsonInt(obj, "used", 0),
+                                jsonBool(obj, "canExceed") ? 0 : jsonInt(obj, "limit", 0)));
                     }
                 }
                 picker.setCustomPacks(canViewPacks, canAddPacks, packs);
@@ -459,6 +533,7 @@ public final class ChatPreview extends ModularUIScreen {
                     canViewPacks = false;
                     canAddPacks = false;
                     trustedPackIds.clear();
+                    packItemRevisions.clear();
                     picker.setCustomPacks(false, false, List.of());
                 }
             });
@@ -484,6 +559,25 @@ public final class ChatPreview extends ModularUIScreen {
         });
     }
 
+    private boolean packItemPending;
+
+    private void editPackItem(String packId, String itemId, String action, String targetPackId) {
+        if (!syncSession() || packItemPending) return;
+        packItemPending = true;
+        long epoch = sessionEpoch;
+        ChatNetwork.SessionStamp stamp = activeSession;
+        ChatNetwork.editPackItem(packId, itemId, action, targetPackId).whenComplete((result, error) -> minecraft.execute(() -> {
+            if (!isRequestCurrent(epoch, stamp)) return;
+            packItemPending = false;
+            if (error == null) {
+                setStatus("Набор обновлен", 2500);
+                refreshPacks(true);
+            } else if (!handleGlobalAuthFailure(error, epoch, stamp)) {
+                setStatus(ChatMediaInput.friendlyError(error, "Не удалось изменить стикер"), 4500);
+            }
+        }));
+    }
+
     private void refresh() {
         if (!syncSession() || refreshPending) return;
         long epoch = sessionEpoch;
@@ -493,7 +587,11 @@ public final class ChatPreview extends ModularUIScreen {
             if (!isRequestCurrent(epoch, stamp)) return;
             refreshPending = false;
             try {
-                playerName = result.getAsJsonObject("user").get("name").getAsString();
+                JsonObject user = result.getAsJsonObject("user");
+                playerName = user.get("name").getAsString();
+                playerSender = new Sender(jsonString(user, "id", ""), jsonString(user, "avatarUrl", ""),
+                        user.has("look") ? jsonString(user.getAsJsonObject("look"), "skin", "") : "", null,
+                        jsonString(user, "minecraftName", ""), jsonString(user, "handle", ""));
                 serverStatus = jsonString(result, "serverStatus", "legacy");
                 boolean sawLocal = false;
                 boolean sawGlobal = false;
@@ -664,7 +762,7 @@ public final class ChatPreview extends ModularUIScreen {
         });
     }
 
-    private Message parseMessage(JsonObject row, Map<String, Integer> reactionTarget) {
+    private Message parseMessage(JsonObject row, Map<String, List<Reaction>> reactionTarget) {
         String media = "";
         MessageMedia rich = null;
         String text = row.get("text").getAsString();
@@ -704,18 +802,39 @@ public final class ChatPreview extends ModularUIScreen {
         String id = row.get("id").getAsString();
         String clientId = jsonString(row, "clientId", "");
         String author = row.get("senderName").getAsString();
-        if (row.has("reactions")) {
-            int heartCount = 0;
-            for (JsonElement reactionElement : row.getAsJsonArray("reactions")) {
-                JsonObject reaction = reactionElement.getAsJsonObject();
-                if (reaction.get("emoji").getAsString().equals(":heart:")) {
-                    heartCount = reaction.get("count").getAsInt();
-                }
-            }
-            if (heartCount > 0) reactionTarget.put(id, heartCount);
+        if (row.has("reactions")) storeReactions(reactionTarget, id, row.getAsJsonArray("reactions"));
+        String senderId = jsonString(row, "senderId", "");
+        UUID profileId = null;
+        try {
+            String profile = jsonString(row, "senderProfileId", "");
+            if (!profile.isEmpty()) profileId = UUID.fromString(profile);
+        } catch (IllegalArgumentException ignored) {}
+        Sender sender = new Sender(senderId, jsonString(row, "senderAvatarUrl", ""),
+                jsonString(row, "senderSkinUrl", ""), profileId, jsonString(row, "senderMinecraftName", ""),
+                jsonString(row, "senderHandle", ""));
+        boolean self = !senderId.isEmpty() ? senderId.equals(playerSender.id()) : author.equals(playerName);
+        long createdAt = 0;
+        try {
+            createdAt = java.time.Instant.parse(jsonString(row, "createdAt", "")).toEpochMilli();
+        } catch (java.time.format.DateTimeParseException ignored) {}
+        return new Message(self ? 3 : 0, text, media, id, clientId, author, rich, false, List.copyOf(inline),
+                sender, createdAt);
+    }
+
+    private static void storeReactions(Map<String, List<Reaction>> target, String id, JsonArray rows) {
+        List<Reaction> reactions = new ArrayList<>();
+        for (JsonElement element : rows) {
+            JsonObject row = element.getAsJsonObject();
+            int count = jsonInt(row, "count", 0);
+            if (count > 0) reactions.add(new Reaction(jsonString(row, "emoji", ""), count, jsonInt(row, "me", 0) > 0));
         }
-        return new Message(author.equals(playerName) ? 3 : 0, text,
-                media, id, clientId, author, rich, false, List.copyOf(inline));
+        reactions.sort(java.util.Comparator.comparing(Reaction::emoji));
+        if (reactions.isEmpty()) target.remove(id);
+        else target.put(id, List.copyOf(reactions));
+    }
+
+    private static boolean jsonBool(JsonObject obj, String key) {
+        return obj.has(key) && !obj.get(key).isJsonNull() && obj.get(key).getAsBoolean();
     }
 
     private static MessageMedia packItem(String kind, JsonObject item) {
@@ -726,7 +845,7 @@ public final class ChatPreview extends ModularUIScreen {
 
     private void mergeSnapshot(Chat target, JsonArray rows, boolean initialReset) {
         List<Message> incoming = new ArrayList<>(rows.size());
-        Map<String, Integer> incomingReactions = new HashMap<>();
+        Map<String, List<Reaction>> incomingReactions = new HashMap<>();
         Set<String> incomingIds = new HashSet<>();
         Set<String> incomingClientIds = new HashSet<>();
         for (JsonElement item : rows) {
@@ -774,7 +893,7 @@ public final class ChatPreview extends ModularUIScreen {
             }
 
             List<Message> merged = new ArrayList<>();
-            Map<String, Integer> mergedReactions = new HashMap<>();
+            Map<String, List<Reaction>> mergedReactions = new HashMap<>();
             if (overlapIndex >= 0) {
                 Set<String> seenIds = new HashSet<>(incomingIds);
                 Set<String> seenClientIds = new HashSet<>(incomingClientIds);
@@ -784,7 +903,7 @@ public final class ChatPreview extends ModularUIScreen {
                     if (!older.id.isEmpty() && !seenIds.add(older.id)) continue;
                     if (!older.clientId.isEmpty() && !seenClientIds.add(older.clientId)) continue;
                     merged.add(older);
-                    Integer count = target.reactions.get(older.id);
+                    List<Reaction> count = target.reactions.get(older.id);
                     if (count != null) mergedReactions.put(older.id, count);
                 }
                 merged.addAll(incoming);
@@ -837,7 +956,7 @@ public final class ChatPreview extends ModularUIScreen {
             if (!existing.clientId.isEmpty()) existingClientIds.add(existing.clientId);
         }
         List<Message> older = new ArrayList<>();
-        Map<String, Integer> olderReactions = new HashMap<>();
+        Map<String, List<Reaction>> olderReactions = new HashMap<>();
         for (JsonElement item : rows) {
             Message msg = parseMessage(item.getAsJsonObject(), olderReactions);
             if ((!msg.id.isEmpty() && !existingIds.add(msg.id))
@@ -849,7 +968,7 @@ public final class ChatPreview extends ModularUIScreen {
         if (!older.isEmpty()) {
             target.messages.addAll(0, older);
             for (Message msg : older) {
-                Integer count = olderReactions.get(msg.id);
+                List<Reaction> count = olderReactions.get(msg.id);
                 if (count != null) target.reactions.put(msg.id, count);
             }
             target.time = "сейчас";
@@ -902,7 +1021,7 @@ public final class ChatPreview extends ModularUIScreen {
                     confirmed.clientId,
                     confirmed.author,
                     confirmed.media != null ? confirmed.media : prev.media,
-                    false, confirmed.inline);
+                    false, confirmed.inline, confirmed.sender, confirmed.createdAt);
             target.messages.set(existingIndex, resolved);
             for (int i = target.messages.size() - 1; i >= 0; i--) {
                 if (i == existingIndex) continue;
@@ -928,16 +1047,45 @@ public final class ChatPreview extends ModularUIScreen {
     }
 
     private void layoutPanel() {
-        int w = expanded ? width - 14 : customWidth > 0 ? customWidth : 244;
-        int h = expanded ? height - 14 : customHeight > 0 ? customHeight : 192;
-        elements.get("panel").layout(l -> l.width(Math.min(width - 14, w)).height(Math.min(height - 14, h)));
+        int vw = virtualWidth(), vh = virtualHeight();
+        modularUI.ui.rootElement.layout(l -> l.width(vw).height(vh));
+        int w = expanded ? vw - 14 - sidebarOffset() : customWidth > 0 ? customWidth : DEFAULT_PANEL_WIDTH;
+        int h = expanded ? vh - 14 : customHeight > 0 ? customHeight : DEFAULT_PANEL_HEIGHT;
+        elements.get("panel").layout(l -> l.width(Math.min(vw - 14, w)).height(Math.min(vh - 14, h)));
+    }
+
+    private boolean splitView() { return expanded && !listing && virtualWidth() >= 316; }
+
+    private int sidebarWidth() { return Mth.clamp(virtualWidth() / 3, 104, 196); }
+
+    private int sidebarOffset() { return splitView() ? sidebarWidth() + 6 : 0; }
+
+    private float screenScale() {
+        int minWidth = expanded ? 316 : 252;
+        return Math.min(menus.chatScale(), Math.max(0.5f, Math.min(width / (float) minWidth, height / 200f)));
+    }
+
+    private int virtualWidth() { return (int) (width / screenScale()); }
+    private int virtualHeight() { return (int) (height / screenScale()); }
+
+    private void closeMenu() {
+        popup = Popup.NONE;
+        layoutPanel();
     }
 
     private Box box(String id) {
         var e = elements.get(id);
-        return new Box(Math.round(e.getPositionX()), Math.round(e.getPositionY()),
+        return new Box(Math.round(e.getPositionX()) + sidebarOffset(), Math.round(e.getPositionY()),
                 Math.round(e.getSizeWidth()), Math.round(e.getSizeHeight()));
     }
+
+    private Box listArea() {
+        if (!splitView()) return box("conversations");
+        Box panel = box("panel");
+        return new Box(panel.x - sidebarOffset(), panel.y + 28, sidebarWidth(), panel.h - 28);
+    }
+
+    private boolean hasChatList() { return listing || splitView(); }
 
     private void showList(boolean value) {
         listing = value;
@@ -950,6 +1098,7 @@ public final class ChatPreview extends ModularUIScreen {
         historyTrackBox = null;
         jumpBottomBox = null;
         targets.clear();
+        layoutPanel();
     }
 
     private void back() {
@@ -1073,14 +1222,6 @@ public final class ChatPreview extends ModularUIScreen {
         }));
     }
 
-    private void sendSticker(String image) {
-        if (!syncSession() || current.remoteId.isEmpty()) return;
-        JsonObject media = new JsonObject();
-        media.addProperty("kind", "sticker");
-        media.addProperty("code", image);
-        startSend(current, "", image, media, null, "");
-    }
-
     private void sendCustomItem(CustomItem item) {
         if (!syncSession() || current.remoteId.isEmpty()) return;
         if (!item.sticker()) {
@@ -1110,7 +1251,7 @@ public final class ChatPreview extends ModularUIScreen {
     private void send(String image) {
         String text = input.getValue().strip();
         if (text.isEmpty() && image.isEmpty() && pendingUpload == null) return;
-        if (text.startsWith("/") && pendingUpload == null) {
+        if (current == local && text.startsWith("/") && pendingUpload == null) {
             if (text.length() > 1 && minecraft.player != null) {
                 minecraft.player.connection.sendCommand(text.substring(1));
             }
@@ -1171,7 +1312,8 @@ public final class ChatPreview extends ModularUIScreen {
             }
             media.add("inline", spans);
         }
-        target.messages.add(new Message(3, text, image, "", clientId, playerName, rich, true, inline));
+        target.messages.add(new Message(3, text, image, "", clientId, playerName, rich, true, inline, playerSender,
+                System.currentTimeMillis()));
         target.time = "сейчас";
         target.scroll = 0;
         attachLink = false;
@@ -1221,9 +1363,23 @@ public final class ChatPreview extends ModularUIScreen {
 
     @Override
     public void render(GuiGraphics g, int x, int y, float partialTick) {
+        float scale = screenScale();
+        int scaledX = (int) (x / scale), scaledY = (int) (y / scale);
+        g.pose().pushPose();
+        g.pose().scale(scale, scale, 1);
+        try {
+            renderChat(g, scaledX, scaledY, partialTick);
+        } finally {
+            g.pose().popPose();
+        }
+    }
+
+    private void renderChat(GuiGraphics g, int x, int y, float partialTick) {
         mouseX = x;
         mouseY = y;
         targets.clear();
+        reactionTargets.clear();
+        senderTargets.clear();
         super.render(g, x, y, partialTick);
         boolean sessionReady = syncSession();
         long now = System.currentTimeMillis();
@@ -1238,9 +1394,11 @@ public final class ChatPreview extends ModularUIScreen {
             statusUntilMs = 0;
         }
         Box panel = box("panel");
-        frame(g, panel.x, panel.y, panel.w, panel.h);
+        vanilla.setActive(popup == Popup.NONE && !listing && current == local && !attachLink && pendingUpload == null);
+        glassFrame(g, panel.x, panel.y, panel.w, panel.h);
+        if (splitView()) drawSidebar(g);
         if (listing) {
-            drawList(g);
+            drawList(g, listArea());
         } else {
             drawHistory(g);
             drawComposer(g, x, y, partialTick);
@@ -1252,16 +1410,24 @@ public final class ChatPreview extends ModularUIScreen {
         if (popup == Popup.NONE && box("settings").contains(x, y)) {
             g.renderTooltip(font, Component.literal("Настройки чата"), x, y);
         }
+        if (!listing && current == local && popup == Popup.NONE) {
+            g.pose().pushPose();
+            g.pose().translate(0, 0, 200);
+            vanilla.render(g, x, y, virtualWidth(), virtualHeight(), box("field").y);
+            g.pose().popPose();
+        }
         if (popup != Popup.NONE) {
             targets.clear();
             g.flush();
             g.pose().pushPose();
             g.pose().translate(0, 0, 200);
-            if (popup == Popup.MENU) menus.draw(g, width, height, panel.right(), panel.bottom(), x, y, partialTick);
+            if (popup == Popup.MENU) menus.draw(g, virtualWidth(), virtualHeight(), panel.right(), panel.bottom(), x, y, partialTick);
             else if (popup == Popup.CHANNELS) drawChannels(g);
             else if (popup == Popup.PICKER) {
-                picker.draw(g, font, width, height, panel.y, panel.right(), panel.bottom(), x, y, partialTick);
-            } else drawPopup(g);
+                picker.setStickerScale(menus.stickerScale());
+                picker.draw(g, font, virtualWidth(), virtualHeight(), panel.y, panel.right(), panel.bottom(), x, y, partialTick);
+                if (!statusText.isEmpty()) g.drawCenteredString(font, statusText, virtualWidth() / 2, 8, WHITE);
+            } else drawPopup(g, partialTick);
             g.pose().popPose();
         }
     }
@@ -1270,7 +1436,7 @@ public final class ChatPreview extends ModularUIScreen {
         Box title = box("title");
         int cy = title.y + title.h / 2;
         if (listing) {
-            g.drawString(font, "Чаты", panel.x + 9, cy - 4, TEXT, false);
+            g.drawString(font, "Чаты", panel.x + 9, cy - 4, WHITE, true);
             menuButton(g, new Box(title.right() - 154, title.y, 48, 18), "Группы", this::openGroups);
             menuButton(g, new Box(title.right() - 103, title.y, 34, 18), "ЛС +", this::openDirect);
             menuButton(g, new Box(title.right() - 66, title.y, 66, 18), "+ Группа", () -> openGroup(null));
@@ -1286,18 +1452,18 @@ public final class ChatPreview extends ModularUIScreen {
             int x = title.x + 3;
             drawBadge(g, current, x, cy - 8);
             x += 20;
-            if (current == server && separateChannels && localAvailable) {
-                g.drawString(font, "Чат", x, cy - 4, TEXT, false);
+            if (current == server && separateChannels && localAvailable && !splitView()) {
+                g.drawString(font, "Чат", x, cy - 4, WHITE, true);
                 Box channel = new Box(title.right() - 88, title.y, 88, title.h);
                 button(g, channel.x, channel.y, channel.w, channel.h, title.contains(mouseX, mouseY));
-                targets.add(new Target(title, () -> popup = Popup.CHANNELS));
+                targets.add(new Target(channel, () -> popup = Popup.CHANNELS));
                 g.drawCenteredString(font, font.plainSubstrByWidth(server.title, 66), channel.x + 38, cy - 4, 0xffff99);
                 for (int i = 0; i < 3; i++) g.hLine(channel.right() - 11 + i, channel.right() - 7 - i, cy - 1 + i, -1);
             } else {
                 String label = current == server ? server.title : current.title;
                 boolean group = current.isGroup || current.group != null;
                 int available = title.right() - x - (group ? 22 : 2);
-                g.drawString(font, font.plainSubstrByWidth(label, available), x, cy - 4, TEXT, false);
+                g.drawString(font, font.plainSubstrByWidth(label, available), x, cy - 4, WHITE, true);
                 if (group) {
                     Box edit = new Box(title.right() - 18, title.y, 18, 18);
                     menuButton(g, edit, "", () -> {
@@ -1314,10 +1480,7 @@ public final class ChatPreview extends ModularUIScreen {
             }
         }
         Box settings = box("settings");
-        menuButton(g, settings, "", () -> {
-            menus.openSettings(font);
-            popup = Popup.MENU;
-        });
+        menuButton(g, settings, "", () -> minecraft.setScreen(new ChatSettingsScreen(this, menus)));
         drawGear(g, settings.x + 3, settings.y + 3);
         Box expand = box("expand");
         menuButton(g, expand, "", this::expand);
@@ -1325,7 +1488,7 @@ public final class ChatPreview extends ModularUIScreen {
     }
 
     private void drawBadge(GuiGraphics g, Chat chat, int x, int y) {
-        if (chat == server) g.renderItem(serverIcon, x, y);
+        if (chat == local || chat == global) g.renderItem(serverIcon, x, y);
         else if (chat.group != null) g.renderItem(chat.group.badge(), x, y);
         else sprite(g, chat.icon, x, y, 16, 16);
     }
@@ -1422,30 +1585,8 @@ public final class ChatPreview extends ModularUIScreen {
     private void openGroup(ChatMenus.Group group) {
         if (!syncSession()) return;
         managingChat = null;
-        long epoch = sessionEpoch;
-        ChatNetwork.SessionStamp stamp = activeSession;
-        ChatNetwork.players().thenAccept(result -> minecraft.execute(() -> {
-            if (!isRequestCurrent(epoch, stamp)) return;
-            try {
-                var rows = result.getAsJsonArray("players");
-                String[] names = new String[rows.size()], ids = new String[rows.size()];
-                for (int i = 0; i < rows.size(); i++) {
-                    JsonObject player = rows.get(i).getAsJsonObject();
-                    names[i] = player.get("name").getAsString();
-                    ids[i] = player.get("id").getAsString();
-                }
-                menus.setPlayers(names, ids);
-                menus.openGroup(font, group);
-                popup = Popup.MENU;
-            } catch (RuntimeException ignored) {}
-        })).exceptionally(error -> {
-            minecraft.execute(() -> {
-                if (handleGlobalAuthFailure(error, epoch, stamp)) return;
-                if (!isRequestCurrent(epoch, stamp)) return;
-                setStatus(ChatMediaInput.friendlyError(error, "Не удалось загрузить игроков"), 4500);
-            });
-            return null;
-        });
+        menus.openGroup(font, group);
+        popup = Popup.MENU;
     }
 
     private void openManageGroup(Chat chat) {
@@ -1455,14 +1596,10 @@ public final class ChatPreview extends ModularUIScreen {
         ChatNetwork.SessionStamp stamp = activeSession;
         long channelGen = chat.channelGen;
         managingChat = chat;
-        var detailsFuture = ChatNetwork.groupDetails(channelId);
-        var playersFuture = ChatNetwork.players();
-        detailsFuture.thenCombine(playersFuture, (details, playersRes) -> new JsonObject[]{details, playersRes})
-                .thenAccept(pair -> minecraft.execute(() -> {
+        ChatNetwork.groupDetails(channelId)
+                .thenAccept(details -> minecraft.execute(() -> {
                     if (!isChannelRequestCurrent(epoch, stamp, chat, channelId, channelGen)) return;
                     try {
-                        JsonObject details = pair[0];
-                        JsonObject playersRes = pair[1];
                         JsonObject channel = details.getAsJsonObject("channel");
                         boolean owner = details.has("isOwner") && details.get("isOwner").getAsBoolean();
                         chat.title = channel.get("title").getAsString();
@@ -1489,26 +1626,15 @@ public final class ChatPreview extends ModularUIScreen {
                         chat.memberCount = members.size();
                         chat.requestCount = requests.size();
 
-                        List<String> inviteNames = new ArrayList<>();
-                        List<String> inviteIds = new ArrayList<>();
-                        for (JsonElement el : playersRes.getAsJsonArray("players")) {
-                            JsonObject p = el.getAsJsonObject();
-                            String uid = p.get("id").getAsString();
-                            if (!memberIds.contains(uid)) {
-                                inviteNames.add(p.get("name").getAsString());
-                                inviteIds.add(uid);
-                            }
-                        }
                         int icon = chat.group != null ? chat.group.icon() : 0;
                         chat.group = new ChatMenus.Group(chat.title, icon, accessFromString(chat.access), chat.fullHistory, Set.of());
-                        menus.setPlayers(inviteNames.toArray(new String[0]), inviteIds.toArray(new String[0]));
                         ChatMenus.ManageActions actions = new ChatMenus.ManageActions(
                                 ids -> inviteMembers(chat, ids),
                                 uid -> handleGroupRequest(chat, uid, true),
                                 uid -> handleGroupRequest(chat, uid, false),
                                 uid -> removeMember(chat, uid),
                                 () -> leaveGroup(chat));
-                        menus.openManageGroup(font, chat.group, owner, members, requests, actions);
+                        menus.openManageGroup(font, chat.group, owner, members, requests, memberIds, actions);
                         popup = Popup.MENU;
                     } catch (RuntimeException ignored) {}
                 })).exceptionally(error -> {
@@ -1528,13 +1654,10 @@ public final class ChatPreview extends ModularUIScreen {
         long channelGen = chat.channelGen;
         long epoch = sessionEpoch;
         ChatNetwork.SessionStamp stamp = activeSession;
-        ChatNetwork.groupDetails(channelId).thenCombine(ChatNetwork.players(),
-                        (details, playersRes) -> new JsonObject[]{details, playersRes})
-                .thenAccept(pair -> minecraft.execute(() -> {
+        ChatNetwork.groupDetails(channelId)
+                .thenAccept(details -> minecraft.execute(() -> {
                     if (!isChannelRequestCurrent(epoch, stamp, chat, channelId, channelGen)) return;
                     try {
-                        JsonObject details = pair[0];
-                        JsonObject playersRes = pair[1];
                         List<ChatMenus.Member> members = new ArrayList<>();
                         Set<String> memberIds = new HashSet<>();
                         for (JsonElement el : details.getAsJsonArray("members")) {
@@ -1553,18 +1676,7 @@ public final class ChatPreview extends ModularUIScreen {
                         }
                         chat.memberCount = members.size();
                         chat.requestCount = requests.size();
-                        List<String> inviteNames = new ArrayList<>();
-                        List<String> inviteIds = new ArrayList<>();
-                        for (JsonElement el : playersRes.getAsJsonArray("players")) {
-                            JsonObject p = el.getAsJsonObject();
-                            String uid = p.get("id").getAsString();
-                            if (!memberIds.contains(uid)) {
-                                inviteNames.add(p.get("name").getAsString());
-                                inviteIds.add(uid);
-                            }
-                        }
-                        menus.updateManageData(members, requests,
-                                inviteNames.toArray(new String[0]), inviteIds.toArray(new String[0]));
+                        menus.updateManageData(members, requests, memberIds);
                     } catch (RuntimeException ignored) {}
                 })).exceptionally(error -> {
                     minecraft.execute(() -> {
@@ -1674,28 +1786,22 @@ public final class ChatPreview extends ModularUIScreen {
 
     private void openDirect() {
         if (!syncSession()) return;
-        long epoch = sessionEpoch;
-        ChatNetwork.SessionStamp stamp = activeSession;
-        ChatNetwork.players().thenAccept(result -> minecraft.execute(() -> {
-            if (!isRequestCurrent(epoch, stamp)) return;
-            try {
-                directPlayers = new ArrayList<>();
-                for (JsonElement element : result.getAsJsonArray("players")) directPlayers.add(element.getAsJsonObject());
-                popup = Popup.DIRECT;
-            } catch (RuntimeException ignored) {}
-        })).exceptionally(error -> {
-            minecraft.execute(() -> {
-                if (handleGlobalAuthFailure(error, epoch, stamp)) return;
-                if (!isRequestCurrent(epoch, stamp)) return;
-                setStatus(ChatMediaInput.friendlyError(error, "Не удалось загрузить игроков"), 4500);
-            });
-            return null;
-        });
+        directPicker.open(font, "@ник", Set.of(), Set.of());
+        popup = Popup.DIRECT;
     }
 
-    private void startDirect(JsonObject player) {
+    private void closeDirect() {
+        directPicker.cancel();
+        popup = Popup.NONE;
+    }
+
+    private void startDirect(ChatPlayerPicker.PlayerOption player) {
+        if (player == null || player.id().isEmpty()) return;
+        startDirect(player.id(), player.displayName());
+    }
+
+    private void startDirect(String id, String name) {
         if (!syncSession()) return;
-        String id = player.get("id").getAsString();
         long epoch = sessionEpoch;
         ChatNetwork.SessionStamp stamp = activeSession;
         ChatNetwork.direct(id).thenAccept(result -> minecraft.execute(() -> {
@@ -1705,17 +1811,20 @@ public final class ChatPreview extends ModularUIScreen {
             Chat target = conversations.stream().filter(chat -> remoteId.equals(chat.remoteId)).findFirst().orElse(null);
             boolean fresh = target == null || !target.historyInitialized;
             if (target == null) {
-                target = new Chat(player.get("name").getAsString(), "avatar0", "", 0);
+                target = new Chat(jsonString(channel, "title", name), "avatar0", "", 0);
                 target.remoteId = remoteId;
                 conversations.addFirst(target);
             }
             mergeSnapshot(target, result.getAsJsonArray("messages"), fresh);
+            directPicker.cancel();
             select(target);
         })).exceptionally(error -> {
             minecraft.execute(() -> {
                 if (handleGlobalAuthFailure(error, epoch, stamp)) return;
                 if (!isRequestCurrent(epoch, stamp)) return;
-                setStatus(ChatMediaInput.friendlyError(error, "Не удалось открыть переписку"), 4500);
+                String message = ChatMediaInput.friendlyError(error, "Не удалось открыть переписку");
+                if (popup == Popup.DIRECT) directPicker.setError(message);
+                setStatus(message, 4500);
             });
             return null;
         });
@@ -1812,24 +1921,44 @@ public final class ChatPreview extends ModularUIScreen {
         }
     }
 
+    private List<Chat> displayedChats() {
+        List<Chat> chats = new ArrayList<>();
+        if (expanded && separateChannels) {
+            if (localAvailable) chats.add(local);
+            if (globalAvailable) chats.add(global);
+        }
+        if (chats.isEmpty()) chats.add(server);
+        chats.addAll(conversations);
+        return chats;
+    }
+
     private int listLimit(Box area) {
-        return Math.max(0, conversations.size() + 1 - (area.h - 8) / ROW);
+        return Math.max(0, displayedChats().size() - (area.h - 8) / ROW);
     }
 
     private int thumbHeight(Box area) {
         int track = area.h - 8;
-        return Math.max(12, track * (track / ROW) / (conversations.size() + 1));
+        return Math.max(12, track * (track / ROW) / displayedChats().size());
     }
 
     private void scrollList(double y) {
-        Box area = box("conversations");
+        Box area = listArea();
         int thumb = thumbHeight(area);
         double fraction = (y - area.y - 1 - thumb / 2.0) / (area.h - 8 - thumb);
         listScroll = (int)Math.round(Mth.clamp(fraction, 0.0, 1.0) * listLimit(area));
     }
 
-    private void drawList(GuiGraphics g) {
-        Box area = box("conversations");
+    private void drawSidebar(GuiGraphics g) {
+        Box area = listArea();
+        glassFrame(g, area.x, area.y - 28, area.w, area.h + 28);
+        g.drawString(font, "Чаты", area.x + 9, area.y - 18, WHITE, true);
+        menuButton(g, new Box(area.right() - 37, area.y - 22, 31, 17), "ЛС +", this::openDirect);
+        if (area.w >= 132) menuButton(g, new Box(area.right() - 83, area.y - 22, 43, 17), "Группы", this::openGroups);
+        drawList(g, area);
+    }
+
+    private void drawList(GuiGraphics g, Box area) {
+        var chats = displayedChats();
         int x = area.x + 6, w = area.w - 12;
         int rows = (area.h - 8) / ROW;
         int limit = listLimit(area);
@@ -1842,19 +1971,16 @@ public final class ChatPreview extends ModularUIScreen {
             slot(g, x + w + 1, area.y, 8, track + 2, 0xff444444);
             button(g, x + w + 2, area.y + 1 + pos, 6, thumb, false);
         }
-        slot(g, x, area.y, w, track + 2, 0xff454545);
+        glassSlot(g, x, area.y, w, track + 2, 0x7a161c25);
         Box inner = new Box(x + 1, area.y + 1, w - 2, track);
-        g.enableScissor(inner.x, inner.y, inner.right(), inner.bottom());
-        for (int i = listScroll; i < Math.min(listScroll + rows, conversations.size() + 1); i++) {
-            Chat chat = i == 0 ? server : conversations.get(i - 1);
+        scissor(g, inner.x, inner.y, inner.right(), inner.bottom());
+        for (int i = listScroll; i < Math.min(listScroll + rows, chats.size()); i++) {
+            Chat chat = chats.get(i);
             int y = inner.y + ROW * (i - listScroll);
             Box row = new Box(inner.x, y, inner.w, ROW);
             boolean hovered = row.contains(mouseX, mouseY);
-            button(g, row.x, row.y, row.w, row.h, hovered);
-            if (chat == current) {
-                g.fill(row.x + 2, y + 2, row.right() - 2, row.bottom() - 2, 0x66000000);
-                g.renderOutline(row.x + 1, y + 1, row.w - 2, row.h - 2, 0xffffe087);
-            }
+            int fill = chat == current ? 0xb73d5265 : hovered ? 0xa7394759 : 0x6026303d;
+            glassSlot(g, row.x, row.y, row.w, row.h, fill);
             targets.add(new Target(row, () -> select(chat)));
             int left = row.x + 5;
             slot(g, left, y + 4, 22, 22, 0xff575757);
@@ -1899,13 +2025,13 @@ public final class ChatPreview extends ModularUIScreen {
         image(g, "smile", new Box(emoji.x + 3, emoji.y + 3, 12, 12));
         menuButton(g, box("send"), "➤", () -> send(""));
         Box field = box("field");
-        slot(g, field.x, field.y, field.w, field.h, 0xff101010);
+        glassSlot(g, field.x, field.y, field.w, field.h, 0xa5141820);
         boolean writing = popup == Popup.NONE;
         if (input.isFocused() != writing) input.setFocused(writing);
         input.setPosition(field.x + 4, field.y + (field.h - 8) / 2);
         input.setWidth(Math.max(10, field.w - 8));
         String hint = current == server && !separateChannels ? server.title : current.title;
-        input.setSuggestion(input.getValue().isEmpty() ? " " + hint + (current == server && separateChannels && localAvailable ? " чат" : "") : null);
+        vanilla.applyPlaceholder(" " + hint + (current == server && separateChannels && localAvailable ? " чат" : ""));
         if (!renderDraft(g, writing)) input.render(g, x, y, partialTick);
     }
 
@@ -1949,7 +2075,7 @@ public final class ChatPreview extends ModularUIScreen {
         int left = input.getX(), y = input.getY(), right = left + input.getWidth();
         draftScroll = Mth.clamp(draftScroll, Math.max(0, caret - input.getWidth() + 2), caret);
         int x = left - draftScroll;
-        g.enableScissor(left, y - 2, right, y + 11);
+        scissor(g, left, y - 2, right, y + 11);
         pos = 0;
         for (var icon : icons) {
             String plain = text.substring(pos, icon.start);
@@ -1959,7 +2085,7 @@ public final class ChatPreview extends ModularUIScreen {
                 if (icon.media == null) {
                     g.drawString(font, MediaPicker.format(text.substring(icon.start, icon.end), WHITE), x, y, WHITE);
                 } else if (canViewPacks) {
-                    var entry = ChatImageCache.getOrFetch("pack:" + icon.media.refId(), "/api/chat/pack-items/" + icon.media.refId());
+                    var entry = ChatImageCache.getOrFetch(packCacheKey(icon.media.refId()), "/api/chat/pack-items/" + icon.media.refId());
                     if (entry != null) MediaPicker.drawCachedImage(g, entry, x, y - 1, 10);
                     else g.drawString(font, "·", x + 3, y, MUTED);
                 }
@@ -2025,24 +2151,28 @@ public final class ChatPreview extends ModularUIScreen {
         sprite(g, id, b.x, b.y, b.w, b.h);
     }
 
-    private int historyLineWidth(Box bounds, boolean withScrollbar) {
-        boolean avatars = menus.enabled(Setting.AVATARS);
-        int inset = avatars ? 16 : 4;
-        int areaW = Math.max(20, bounds.w - 14 - (withScrollbar ? HISTORY_SCROLLBAR_W + 2 : 0));
-        return Math.max(50, areaW - inset - 6);
+    private boolean personalConversation(Chat chat) {
+        return chat != local && chat != global;
+    }
+
+    private int messageLineWidth(Chat chat, int areaWidth, int inset) {
+        int available = areaWidth - inset - 6;
+        return Math.max(50, personalConversation(chat) ? available * 4 / 5 : available);
     }
 
     private int measureMessageHeight(Chat target, Message m) {
         Box bounds = box("messages");
-        int lineWidth = historyLineWidth(bounds, maxScroll > 0);
-        boolean reactions = menus.enabled(Setting.REACTIONS);
-        boolean load = target.openedPhotos || menus.enabled(target == server ? Setting.SERVER
-                : target.group != null ? Setting.GROUP : Setting.PERSONAL);
-        return measureMessage(m, lineWidth, load, reactions, false).height();
+        int inset = menus.enabled(Setting.AVATARS) ? 16 : 4;
+        int lineWidth = messageLineWidth(target, Math.max(20, bounds.w - 14 - (maxScroll > 0 ? HISTORY_SCROLLBAR_W + 2 : 0)), inset);
+        boolean reactions = menus.enabled(Setting.REACTIONS) && target.reactions.containsKey(m.id);
+        boolean load = target.openedPhotos || menus.enabled(!personalConversation(target) ? Setting.SERVER
+                : target.isGroup || target.group != null ? Setting.GROUP : Setting.PERSONAL);
+        return measureMessage(m, lineWidth, load, reactions, false, personalConversation(target)).height();
     }
 
-    private MessageMetrics measureMessage(Message m, int lineWidth, boolean load, boolean reactions, boolean fetchImages) {
-        String name = "<" + (m.author.isEmpty() ? NAMES[m.avatar] : m.author) + ">";
+    private MessageMetrics measureMessage(Message m, int lineWidth, boolean load, boolean reactions, boolean fetchImages,
+                                          boolean splitMessages) {
+        String name = m.header();
         int nameColor = m.pending ? MUTED : (menus.enabled(Setting.COLORS) ? COLORS[m.avatar] : WHITE);
         var heading = Component.literal(name + " ").withColor(nameColor);
         int cursor = 0;
@@ -2091,16 +2221,36 @@ public final class ChatPreview extends ModularUIScreen {
             } else if (m.media.isPackMedia()) {
                 packVisible = canViewPacks && isPackMediaVisible(m, m.media);
                 if (!canViewPacks || !packVisible) richHeight = 14;
-                else richHeight = m.media.isPackEmoji() ? 18 : 36;
+                else richHeight = m.media.isPackEmoji() ? 18 : Math.min(lineWidth, menus.stickerSize(32)) + 4;
             }
         }
         int extra = switch (m.image) {
             case "gallery" -> load ? galleryHeight + 4 : 14;
-            case "hidden" -> visible() ? 39 : 0;
-            default -> m.image.startsWith("sticker/") ? 34 : 0;
-        } + richHeight + mediaButtonHeight + (linkAttachment ? 15 : 0) + (reactions && !m.id.isEmpty() ? 15 : 0);
+            case "hidden" -> visible() ? Math.min(lineWidth, menus.stickerSize(38)) + 2 : 0;
+            default -> m.image.startsWith("sticker/") ? Math.min(lineWidth, menus.stickerSize(32)) + 2 : 0;
+        } + richHeight + mediaButtonHeight + (linkAttachment ? 15 : 0) + (reactions ? 11 : 0);
         return new MessageMetrics(lines, iconWidth, waterUri, mediaButtonHeight, linkAttachment,
-                readyImage, imageDrawW, imageDrawH, packVisible, richHeight, extra, lines.size() * LINE + extra);
+                readyImage, imageDrawW, imageDrawH, packVisible, richHeight, extra,
+                lines.size() * LINE + extra + (splitMessages ? 7 : 0));
+    }
+
+    private int bubbleContentWidth(Message message, MessageMetrics metrics, List<Reaction> reactions, int limit, int galleryWidth) {
+        int width = 24;
+        for (var line : metrics.lines()) width = Math.max(width, font.width(line) + metrics.iconWidth());
+        int media = 0;
+        if (metrics.waterUri() != null || metrics.linkAttachment()) media = 98;
+        if (message.media != null) {
+            int attached = message.media.isImage()
+                    ? Math.max(112, metrics.imageDrawW())
+                    : metrics.packVisible() ? metrics.richHeight() : 94;
+            media = Math.max(media, attached);
+        }
+        if (message.image.equals("gallery")) media = Math.max(media, galleryWidth);
+        if (message.image.startsWith("sticker/")) media = Math.max(media, menus.stickerSize(32));
+        if (message.image.equals("hidden")) media = Math.max(media, menus.stickerSize(38));
+        int reactionWidth = 0;
+        for (Reaction reaction : reactions) reactionWidth += 17 + font.width(Integer.toString(reaction.count()));
+        return Math.min(limit, Math.max(Math.max(width, media), reactionWidth));
     }
 
     private int historyThumbHeight(Box area) {
@@ -2125,46 +2275,95 @@ public final class ChatPreview extends ModularUIScreen {
         }
     }
 
+    private List<ChatVanillaBridge.SystemMessage> serverOutput() {
+        long epoch = ChatVanillaBridge.connectionEpoch();
+        long sequence = ChatVanillaBridge.latestSequence();
+        if (epoch != systemEpoch || sequence != systemSequence) {
+            systemEpoch = epoch;
+            systemSequence = sequence;
+            systemMessages = ChatVanillaBridge.systemMessages();
+        }
+        return systemMessages;
+    }
+
     private void drawHistory(GuiGraphics g) {
         Box bounds = box("messages");
         int barReserve = (!listing && (pendingUpload != null || !statusText.isEmpty())) ? 16 : 0;
         int frameH = Math.max(10, bounds.h - barReserve);
         boolean showScrollbar = maxScroll > 0;
         int contentRightPad = showScrollbar ? HISTORY_SCROLLBAR_W + 2 : 0;
-        slot(g, bounds.x + 6, bounds.y, bounds.w - 12, frameH, 0xff303030);
+        glassSlot(g, bounds.x + 6, bounds.y, bounds.w - 12, frameH, 0x9c131921);
         Box area = new Box(bounds.x + 7, bounds.y + 1, Math.max(20, bounds.w - 14 - contentRightPad), Math.max(8, frameH - 2));
         lastHistoryAreaH = area.h;
         historyTrackBox = null;
         jumpBottomBox = null;
         boolean avatars = menus.enabled(Setting.AVATARS);
         boolean reactions = menus.enabled(Setting.REACTIONS);
-        boolean load = current.openedPhotos || menus.enabled(current == server ? Setting.SERVER
-                : current.group != null ? Setting.GROUP : Setting.PERSONAL);
+        boolean splitMessages = personalConversation(current);
+        boolean load = current.openedPhotos || menus.enabled(!splitMessages ? Setting.SERVER
+                : current.isGroup || current.group != null ? Setting.GROUP : Setting.PERSONAL);
         int inset = avatars ? 16 : 4;
         int scroll = current.scroll;
-        int lineWidth = Math.max(50, area.w - inset - 6);
+        int lineWidth = messageLineWidth(current, area.w, inset);
         int galleryWidth = Math.min(lineWidth, expanded ? 240 : menus.enabled(Setting.LARGE) ? 196 : 140);
         int galleryHeight = galleryWidth / 3;
         var messages = current.messages;
+        List<ChatVanillaBridge.SystemMessage> system = current == local ? serverOutput() : List.of();
+        int systemIndex = system.size() - 1;
         int y = area.bottom() - 3 + scroll;
         int firstTarget = targets.size();
-        g.enableScissor(area.x, area.y, area.right(), area.bottom());
+        scissor(g, area.x, area.y, area.right(), area.bottom());
         if (messages.isEmpty() && current.group != null) {
             int cx = area.x + area.w / 2, cy = area.y + area.h / 2;
             g.renderItem(current.group.badge(), cx - 8, cy - 25);
             g.drawCenteredString(font, "Группа создана", cx, cy - 4, 0xffff99);
             g.drawCenteredString(font, "Участников: " + (current.group.players().size() + 1), cx, cy + 10, MUTED);
         }
-        for (int i = messages.size() - 1; i >= 0; i--) {
+        for (int i = messages.size() - 1; i >= 0 || systemIndex >= 0;) {
+            if (systemIndex >= 0 && (i < 0 || system.get(systemIndex).receivedAtMs() >= messages.get(i).createdAt())) {
+                var entry = system.get(systemIndex--);
+                var content = Component.empty()
+                        .append(Component.literal(entry.label() + " · ").withColor(MUTED))
+                        .append(entry.message());
+                var lines = font.split(content, lineWidth);
+                int rowHeight = lines.size() * LINE + 4;
+                y -= rowHeight;
+                if (y + rowHeight > area.y && y < area.bottom()) {
+                    int top = y + 2;
+                    for (var line : lines) {
+                        g.drawString(font, line, area.x + inset, top, WHITE);
+                        top += LINE;
+                    }
+                }
+                continue;
+            }
             Message m = messages.get(i);
-            MessageMetrics metrics = measureMessage(m, lineWidth, load, reactions, true);
+            List<Reaction> displayed = reactions ? current.reactions.getOrDefault(m.id, List.of()) : List.of();
+            MessageMetrics metrics = measureMessage(m, lineWidth, load, !displayed.isEmpty(), true, splitMessages);
             int h = metrics.height();
             if (i < messages.size() - 1 && menus.enabled(Setting.SPACED)) y -= 3;
+            i--;
             y -= h;
             if (y + h > area.y && y < area.bottom()) {
-                int left = area.x + inset;
-                if (avatars) sprite(g, "avatar" + m.avatar, area.x + 3, y, 9, 9);
-                int top = y + 1;
+                boolean own = m.avatar == 3;
+                int contentLeft = area.x + inset;
+                int contentWidth = lineWidth;
+                if (splitMessages) {
+                    contentWidth = bubbleContentWidth(m, metrics, displayed, lineWidth, galleryWidth);
+                    int bubbleWidth = contentWidth + inset + 5;
+                    int bubbleLeft = own ? area.right() - bubbleWidth - 3 : area.x + 3;
+                    contentLeft = bubbleLeft + inset;
+                    glassSlot(g, bubbleLeft, y + 1, bubbleWidth, h - 2, own ? 0xb7355059 : 0xb32c3543);
+                }
+                int left = contentLeft;
+                int top = y + (splitMessages ? 4 : 1);
+                if (avatars) drawSender(g, m, left - inset + 3, top - 1);
+                if (!m.sender.id().isEmpty() && !own) {
+                    int senderX = avatars ? left - inset + 3 : left;
+                    int senderWidth = Math.min(contentWidth, font.width(m.header()));
+                    Box senderBounds = new Box(senderX, top - 1, left - senderX + senderWidth, LINE).clippedTo(area);
+                    senderTargets.add(new Target(senderBounds, () -> openPersonMenu(m)));
+                }
                 for (var line : metrics.lines()) {
                     g.drawString(font, line, left, top, m.pending ? MUTED : WHITE);
                     if (!m.inline.isEmpty()) drawInline(g, m, line, left, top);
@@ -2223,7 +2422,7 @@ public final class ChatPreview extends ModularUIScreen {
                                 popup = Popup.PERMISSION;
                             });
                         } else {
-                            int size = m.media.isPackEmoji() ? 14 : 32;
+                            int size = m.media.isPackEmoji() ? 14 : Math.min(lineWidth, menus.stickerSize(32));
                             String key = mediaKey(m, m.media);
                             ChatImageCache.Entry entry = fetchItem(m, m.media);
                             if (entry != null) {
@@ -2238,8 +2437,7 @@ public final class ChatPreview extends ModularUIScreen {
                     }
                 }
                 if (metrics.iconWidth() > 0) {
-                    image(g, m.image, new Box(left + font.width(metrics.lines().getLast()) + 2,
-                            y + 1 + (metrics.lines().size() - 1) * LINE - 1, 10, 10));
+                    image(g, m.image, new Box(left + font.width(metrics.lines().getLast()) + 2, top - LINE - 1, 10, 10));
                 } else if (m.image.equals("gallery") && !load) {
                     menuButton(g, new Box(left, top, 112, 13), "Показать картинки", () -> current.openedPhotos = true);
                 } else if (m.image.equals("gallery")) {
@@ -2247,7 +2445,7 @@ public final class ChatPreview extends ModularUIScreen {
                     thumbnail(g, "lake", new Box(left, top + 1, first, galleryHeight));
                     thumbnail(g, "cabin", new Box(left + first + 2, top + 1, galleryWidth - first - 2, galleryHeight));
                 } else if (m.image.equals("hidden") && !visible()) {
-                    String name = "<" + (m.author.isEmpty() ? NAMES[m.avatar] : m.author) + ">";
+                    String name = m.header();
                     int start = left + font.width(name) + 5;
                     Box b = new Box(start, y, font.width("Стикер скрыт  >") + 10, LINE);
                     g.fill(b.x, b.y, b.right(), b.bottom(), 0xff555555);
@@ -2257,17 +2455,27 @@ public final class ChatPreview extends ModularUIScreen {
                         popup = Popup.PERMISSION;
                     });
                 } else if (m.image.startsWith("sticker/")) {
-                    MediaPicker.drawSticker(g, m.image, left, top, 32);
+                    MediaPicker.drawSticker(g, m.image, left, top, Math.min(lineWidth, menus.stickerSize(32)));
                 } else if (m.image.equals("hidden")) {
-                    image(g, "fox", new Box(left, top, 38, 38));
+                    int size = Math.min(lineWidth, menus.stickerSize(38));
+                    image(g, "fox", new Box(left, top, size, size));
                 }
                 if (reactions && !m.id.isEmpty()) {
-                    int ry = y + h - 12;
-                    int count = current.reactions.getOrDefault(m.id, 0);
-                    slot(g, left, ry, 42, 12, 0xff505050);
-                    image(g, "heart", new Box(left + 3, ry + 2, 9, 8));
-                    g.drawString(font, Integer.toString(count), left + 16, ry + 2, GOLD);
-                    targets.add(new Target(new Box(left, ry, 42, 12), () -> toggleReaction(m)));
+                    Box row = splitMessages
+                            ? new Box(left - inset, y, contentWidth + inset + 5, h).clippedTo(area)
+                            : new Box(area.x, y, area.w, h).clippedTo(area);
+                    reactionTargets.add(new Target(row, () -> openReactionPicker(m)));
+                    int actionX = splitMessages
+                            ? (own ? Math.max(area.x, row.x - 15) : Math.min(area.right() - 14, row.right() + 2))
+                            : area.right() - 14;
+                    Box add = new Box(actionX, Math.max(y, area.y), 13, 10);
+                    if (popup == Popup.NONE && (row.contains(mouseX, mouseY) || add.contains(mouseX, mouseY))) {
+                        g.fill(add.x, add.y, add.right(), add.bottom(), 0xff494949);
+                        g.drawCenteredString(font, "+", add.x + 6, add.y + 1, WHITE);
+                        targets.add(new Target(add, () -> openReactionPicker(m)));
+                    }
+                    drawReactionChips(g, m, displayed, left, y + h - (splitMessages ? 13 : 10),
+                            splitMessages ? left + contentWidth : area.right());
                 }
             }
         }
@@ -2310,8 +2518,7 @@ public final class ChatPreview extends ModularUIScreen {
 
     private boolean visible() { return showOnce || allowPack || menus.enabled(Setting.CUSTOM); }
     private boolean isPackMediaVisible(Message m, MessageMedia item) {
-        return item.official()
-                || trustedPackIds.contains(item.packId())
+        return m.pending || trustedPackIds.contains(item.packId())
                 || allowedPackIds.contains(item.packId())
                 || allowedMessageIds.contains(m.id + ":" + item.refId())
                 || menus.enabled(Setting.CUSTOM);
@@ -2319,7 +2526,11 @@ public final class ChatPreview extends ModularUIScreen {
 
     private String mediaKey(Message m, MessageMedia item) {
         return m.pending || trustedPackIds.contains(item.packId())
-                ? "pack:" + item.refId() : item.packCacheKey(current.remoteId, m.id);
+                ? packCacheKey(item.refId()) : item.packCacheKey(current.remoteId, m.id);
+    }
+
+    private String packCacheKey(String itemId) {
+        return CustomItem.packCacheKey(itemId, packItemRevisions.get(itemId));
     }
 
     private ChatImageCache.Entry fetchItem(Message m, MessageMedia item) {
@@ -2357,24 +2568,116 @@ public final class ChatPreview extends ModularUIScreen {
             return true;
         });
     }
-    private void toggleReaction(Message message) {
-        if (message.id.isEmpty() || !syncSession()) return;
+    private void drawSender(GuiGraphics g, Message message, int x, int y) {
+        Sender sender = message.sender;
+        ChatPlayerPicker.drawAvatar(g, minecraft, sender.avatar(), sender.skin(), sender.profileId(),
+                "avatar" + message.avatar, message.pending, x, y, 10);
+    }
+
+    private void drawReactionGlyph(GuiGraphics g, String emoji, int x, int y) {
+        for (ReactionChoice choice : REACTION_CHOICES) {
+            if (choice.key().equals(emoji)) {
+                g.drawString(font, MediaPicker.format(choice.glyph(), WHITE), x, y, WHITE, false);
+                return;
+            }
+        }
+        g.drawString(font, "•", x + 2, y, WHITE, false);
+    }
+
+    private void drawReactionChips(GuiGraphics g, Message message, List<Reaction> reactions, int left, int top, int right) {
+        for (int i = 0; i < reactions.size(); i++) {
+            Reaction reaction = reactions.get(i);
+            String number = Integer.toString(reaction.count());
+            int width = 15 + font.width(number);
+            if (left + width + (i + 1 < reactions.size() ? 14 : 0) > right) {
+                Box overflow = new Box(left, top, 12, 10);
+                g.drawCenteredString(font, "…", overflow.x + 6, top + 1, WHITE);
+                targets.add(new Target(overflow, () -> openReactionPicker(message)));
+                break;
+            }
+            Box chip = new Box(left, top, width, 10);
+            g.fill(chip.x, chip.y, chip.right(), chip.bottom(), reaction.mine() ? 0xff325c59 : 0xff454545);
+            drawReactionGlyph(g, reaction.emoji(), left + 2, top + 1);
+            g.drawString(font, number, left + 13, top + 1, WHITE, false);
+            targets.add(new Target(chip, () -> toggleReaction(message, reaction.emoji())));
+            left = chip.right() + 2;
+        }
+    }
+
+    private void openReactionPicker(Message message) {
+        reactionMessage = message;
+        popup = Popup.REACTION;
+    }
+
+    private void openPersonMenu(Message message) {
+        personMessage = message;
+        personX = mouseX;
+        personY = mouseY;
+        popup = Popup.PERSON;
+    }
+
+    private void drawPersonMenu(GuiGraphics g, int viewportW, int viewportH) {
+        Message message = personMessage;
+        if (message == null) return;
+        int w = Math.min(196, Math.max(132, font.width(message.header()) + 16));
+        int h = message.sender.handle().isEmpty() ? 48 : 68;
+        int x = Mth.clamp(personX, 4, viewportW - w - 4), y = Mth.clamp(personY, 4, viewportH - h - 4);
+        glassFrame(g, x, y, w, h);
+        g.drawString(font, font.plainSubstrByWidth(message.sender.label(message.author), w - 16), x + 8, y + 9, WHITE, true);
+        menuButton(g, new Box(x + 7, y + 23, w - 14, 18), "Написать", () -> {
+            popup = Popup.NONE;
+            startDirect(message.sender.id(), message.sender.minecraftName().isEmpty() ? message.author : message.sender.minecraftName());
+        });
+        if (!message.sender.handle().isEmpty()) {
+            menuButton(g, new Box(x + 7, y + 43, w - 14, 18), "Скопировать @ник", () -> {
+                minecraft.keyboardHandler.setClipboard("@" + message.sender.handle());
+                popup = Popup.NONE;
+                setStatus("Ник скопирован", 2500);
+            });
+        }
+    }
+
+    private void drawReactionPicker(GuiGraphics g) {
+        int width = REACTION_CHOICES.size() * 24 + 14;
+        int x = (virtualWidth() - width) / 2;
+        int y = (virtualHeight() - 51) / 2;
+        Message message = reactionMessage;
+        if (message == null) {
+            popup = Popup.NONE;
+            return;
+        }
+        frame(g, x, y, width, 51);
+        g.drawString(font, "Выбрать реакцию", x + 8, y + 9, TEXT, false);
+        menuButton(g, new Box(x + width - 25, y + 6, 18, 15), "×", () -> popup = Popup.NONE);
+        int left = x + 7;
+        for (ReactionChoice choice : REACTION_CHOICES) {
+            Box cell = new Box(left, y + 24, 22, 19);
+            button(g, cell.x, cell.y, cell.w, cell.h, cell.contains(mouseX, mouseY));
+            drawReactionGlyph(g, choice.key(), left + 6, y + 30);
+            targets.add(new Target(cell, () -> {
+                popup = Popup.NONE;
+                toggleReaction(message, choice.key());
+            }));
+            if (cell.contains(mouseX, mouseY)) g.renderTooltip(font, Component.literal(choice.label()), mouseX, mouseY);
+            left += 24;
+        }
+    }
+
+    private void toggleReaction(Message message, String emoji) {
+        if (message.id.isEmpty() || !syncSession() || reactionPending) return;
+        reactionPending = true;
         Chat target = current;
         String channelId = target.remoteId;
         long channelGen = target.channelGen;
         long epoch = sessionEpoch;
         ChatNetwork.SessionStamp stamp = activeSession;
-        ChatNetwork.react(message.id, ":heart:").thenAccept(result -> minecraft.execute(() -> {
+        ChatNetwork.react(message.id, emoji).thenAccept(result -> minecraft.execute(() -> {
+            if (isRequestCurrent(epoch, stamp)) reactionPending = false;
             if (!isChannelRequestCurrent(epoch, stamp, target, channelId, channelGen)) return;
-            int count = 0;
-            for (JsonElement element : result.getAsJsonArray("reactions")) {
-                JsonObject reaction = element.getAsJsonObject();
-                if (reaction.get("emoji").getAsString().equals(":heart:")) count = reaction.get("count").getAsInt();
-            }
-            if (count > 0) target.reactions.put(message.id, count);
-            else target.reactions.remove(message.id);
+            storeReactions(target.reactions, message.id, result.getAsJsonArray("reactions"));
         })).exceptionally(error -> {
             minecraft.execute(() -> {
+                if (isRequestCurrent(epoch, stamp)) reactionPending = false;
                 if (handleGlobalAuthFailure(error, epoch, stamp)) return;
                 if (!isChannelRequestCurrent(epoch, stamp, target, channelId, channelGen)) return;
                 if (ChatNetwork.statusCode(error) == 403 || ChatNetwork.statusCode(error) == 404) requestRefresh();
@@ -2392,8 +2695,21 @@ public final class ChatPreview extends ModularUIScreen {
         }));
     }
 
-    private void drawPopup(GuiGraphics g) {
+    private void drawPopup(GuiGraphics g, float partialTick) {
+        int width = virtualWidth(), height = virtualHeight();
+        if (popup == Popup.PERSON) {
+            drawPersonMenu(g, width, height);
+            return;
+        }
+        if (popup == Popup.DIRECT) {
+            drawDirectPopup(g, width, height, partialTick);
+            return;
+        }
         g.fill(0, 0, width, height, 0x99000000);
+        if (popup == Popup.REACTION) {
+            drawReactionPicker(g);
+            return;
+        }
         if (popup == Popup.GROUPS) {
             int maxRows = 5;
             int limit = Math.max(0, publicGroups.size() - maxRows);
@@ -2429,21 +2745,6 @@ public final class ChatPreview extends ModularUIScreen {
                 }
             }
             menuButton(g, new Box(x + 7, y + h - 22, 230, 18), "Закрыть", () -> popup = Popup.NONE);
-            return;
-        }
-        if (popup == Popup.DIRECT) {
-            int h = Math.min(174, 48 + directPlayers.size() * 25);
-            int x = width / 2 - 115, y = height / 2 - h / 2;
-            frame(g, x, y, 230, h);
-            g.drawString(font, "Новая переписка", x + 9, y + 8, TEXT, false);
-            int shown = Math.min(directPlayers.size(), (h - 34) / 25);
-            if (shown == 0) g.drawString(font, "Нет игроков для чата", x + 10, y + 31, MUTED, false);
-            for (int i = 0; i < shown; i++) {
-                JsonObject player = directPlayers.get(i);
-                int row = y + 25 + i * 25;
-                menuButton(g, new Box(x + 7, row, 216, 22), player.get("name").getAsString(), () -> startDirect(player));
-            }
-            menuButton(g, new Box(x + 7, y + h - 22, 216, 18), "Отмена", () -> popup = Popup.NONE);
             return;
         }
         if (popup == Popup.PHOTO) {
@@ -2521,6 +2822,52 @@ public final class ChatPreview extends ModularUIScreen {
         minecraft.setScreen(new WaterMediaScreen(this, uri));
     }
 
+    private void drawDirectPopup(GuiGraphics g, int width, int height, float partialTick) {
+        g.fill(0, 0, width, height, ChatPlayerPicker.MODAL_SCRIM);
+        int w = Mth.clamp(width - 12, 236, 272);
+        int h = Mth.clamp(height - 10, 178, 220);
+        int x = (width - w) / 2;
+        int y = (height - h) / 2;
+        ChatPlayerPicker.drawModalFrame(g, x, y, w, h);
+
+        g.drawString(font, "Новая переписка", x + 9, y + 9, WHITE, true);
+        Box close = new Box(x + w - 23, y + 5, 17, 17);
+        closeButton(g, close.x, close.y, close.w, close.contains(mouseX, mouseY));
+        targets.add(new Target(close, this::closeDirect));
+        g.hLine(x + 6, x + w - 7, y + 25, 0x669da7b7);
+
+        directPicker.tick();
+        directPicker.drawSearchField(g, font, x + 8, y + 29, w - 16, 18, mouseX, mouseY, partialTick, "@ник");
+
+        String status = directPicker.statusSummary();
+        String error = directPicker.errorMessage();
+        String hint = "Выберите игрока (можно и не в сети)";
+        int metaY = y + 51;
+        if (!error.isEmpty()) {
+            g.drawString(font, font.plainSubstrByWidth(error, w - 18), x + 9, metaY, 0xffffa6a6, false);
+        } else if (status.endsWith("...")) {
+            int sw = font.width(status);
+            g.drawString(font, status, x + w - 8 - sw, metaY, MUTED, false);
+            g.drawString(font, font.plainSubstrByWidth(hint, Math.max(40, w - 24 - sw)), x + 9, metaY, MUTED, false);
+        } else {
+            g.drawString(font, font.plainSubstrByWidth(hint, w - 18), x + 9, metaY, MUTED, false);
+        }
+
+        int listY = y + 63;
+        int footerLineY = y + h - 29;
+        int availableH = Math.max(ChatPlayerPicker.ROW_HEIGHT, footerLineY - listY - 4);
+        int maxRows = Mth.clamp((availableH + ChatPlayerPicker.ROW_GAP) / ChatPlayerPicker.ROW_STEP, 2, 4);
+        directPicker.drawList(g, font, minecraft, x + 8, listY, w - 16, maxRows, mouseX, mouseY);
+
+        g.hLine(x + 6, x + w - 7, footerLineY, 0x669da7b7);
+        glassMenuButton(g, new Box(x + 8, y + h - 24, w - 16, 18), "Отмена", WHITE, false, this::closeDirect);
+    }
+
+    private void glassMenuButton(GuiGraphics g, Box b, String text, int color, boolean accent, Runnable click) {
+        ChatPlayerPicker.drawGlassButton(g, font, b.x, b.y, b.w, b.h, text, color, b.contains(mouseX, mouseY), true, accent);
+        targets.add(new Target(b, click));
+    }
+
     private void menuButton(GuiGraphics g, Box b, String text, Runnable click) {
         button(g, b.x, b.y, b.w, b.h, b.contains(mouseX, mouseY));
         g.drawCenteredString(font, text, b.x + b.w / 2, b.y + (b.h - 8) / 2, WHITE);
@@ -2536,18 +2883,40 @@ public final class ChatPreview extends ModularUIScreen {
 
     private void expand() {
         expanded = !expanded;
-        layoutPanel();
+        if (expanded) back();
+        else layoutPanel();
     }
 
     @Override
     public boolean mouseClicked(double x, double y, int button) {
+        float scale = screenScale();
+        x /= scale;
+        y /= scale;
+        mouseX = (int) x;
+        mouseY = (int) y;
+        if (vanilla.mouseClicked(x, y, button)) return true;
+        if (popup == Popup.DIRECT && directPicker.mouseClicked(x, y, button)) return true;
         if (popup == Popup.MENU) {
-            if (button == 0) menus.click(x, y);
+            menus.click(x, y, button);
             return true;
         }
         if (popup == Popup.PICKER) {
             picker.click(x, y, button);
             return true;
+        }
+        if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT && popup == Popup.NONE && !listing) {
+            for (Target target : senderTargets) {
+                if (target.bounds.contains(x, y)) {
+                    target.action.run();
+                    return true;
+                }
+            }
+            for (Target target : reactionTargets) {
+                if (target.bounds.contains(x, y)) {
+                    target.action.run();
+                    return true;
+                }
+            }
         }
         if (button != 0) return false;
         if (popup == Popup.NONE) {
@@ -2557,8 +2926,8 @@ public final class ChatPreview extends ModularUIScreen {
                 dragging = true;
                 return true;
             }
-            if (listing) {
-                Box area = box("conversations");
+            if (hasChatList()) {
+                Box area = listArea();
                 int limit = listLimit(area);
                 if (limit > 0 && x >= area.right() - 14 && x < area.right() - 6 && area.contains(x, y)) {
                     scrolling = true;
@@ -2583,12 +2952,17 @@ public final class ChatPreview extends ModularUIScreen {
                 return true;
             }
         }
-        if (popup == Popup.PHOTO || popup == Popup.CHANNELS) popup = Popup.NONE;
+        if (popup == Popup.PHOTO || popup == Popup.CHANNELS || popup == Popup.REACTION || popup == Popup.PERSON) popup = Popup.NONE;
         return true;
     }
 
     @Override
     public boolean mouseDragged(double x, double y, int button, double dx, double dy) {
+        float scale = screenScale();
+        x /= scale;
+        y /= scale;
+        if (popup == Popup.DIRECT && directPicker.mouseDragged(x, y)) return true;
+        if (popup == Popup.MENU && menus.mouseDragged(x, y)) return true;
         if (scrolling) {
             scrollList(y);
             return true;
@@ -2598,8 +2972,8 @@ public final class ChatPreview extends ModularUIScreen {
             return true;
         }
         if (!dragging) return false;
-        customWidth = Mth.clamp((int)x - 7, 222, width - 14);
-        customHeight = Mth.clamp(height - (int)y - 7, 130, height - 14);
+        customWidth = Mth.clamp((int)x - 7, 222, virtualWidth() - 14);
+        customHeight = Mth.clamp(virtualHeight() - (int)y - 7, 130, virtualHeight() - 14);
         layoutPanel();
         return true;
     }
@@ -2607,11 +2981,21 @@ public final class ChatPreview extends ModularUIScreen {
     @Override
     public boolean mouseReleased(double x, double y, int button) {
         dragging = scrolling = historyScrolling = false;
+        directPicker.mouseReleased();
+        menus.mouseReleased();
         return true;
     }
 
     @Override
     public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+        float scale = screenScale();
+        x /= scale;
+        y /= scale;
+        if (vanilla.mouseScrolled(x, y, vertical)) return true;
+        if (popup == Popup.DIRECT) {
+            directPicker.mouseScrolled(x, y, vertical);
+            return true;
+        }
         if (popup == Popup.MENU) {
             menus.scroll(vertical);
             return true;
@@ -2622,28 +3006,29 @@ public final class ChatPreview extends ModularUIScreen {
         }
         if (popup == Popup.PICKER) picker.scroll(vertical);
         if (popup != Popup.NONE) return true;
-        Box area = box(listing ? "conversations" : "messages");
-        if (area.contains(x, y)) {
-            if (listing) {
-                listScroll = Mth.clamp(listScroll - (int)Math.signum(vertical), 0, listLimit(area));
-            } else {
-                current.scroll = Mth.clamp(current.scroll + (int)(vertical * LINE * 2), 0, maxScroll);
-                if (vertical > 0) maybeAutoLoadOlder();
-            }
+        if (hasChatList() && listArea().contains(x, y)) {
+            listScroll = Mth.clamp(listScroll - (int)Math.signum(vertical), 0, listLimit(listArea()));
+        } else if (!listing && box("messages").contains(x, y)) {
+            current.scroll = Mth.clamp(current.scroll + (int)(vertical * LINE * 2), 0, maxScroll);
+            if (vertical > 0) maybeAutoLoadOlder();
         }
         return true;
     }
 
     @Override
     public boolean keyPressed(int key, int scan, int mods) {
+        if (vanilla.keyPressed(key, scan, mods)) return true;
         if (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_F8) {
             if (popup == Popup.MENU) menus.cancel();
+            else if (popup == Popup.DIRECT) closeDirect();
             else if (popup != Popup.NONE) popup = Popup.NONE;
             else onClose();
         } else if (popup == Popup.MENU) {
             return menus.key(key, scan, mods);
         } else if (popup == Popup.PICKER) {
             return picker.key(key, scan, mods);
+        } else if (popup == Popup.DIRECT) {
+            return directPicker.keyPressed(key, scan, mods);
         } else if (popup == Popup.NONE && !listing) {
             int pageStep = Math.max(LINE * 4, lastHistoryAreaH - LINE * 2);
             if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) send("");
@@ -2660,7 +3045,11 @@ public final class ChatPreview extends ModularUIScreen {
             } else if (key == GLFW.GLFW_KEY_V && (mods & GLFW.GLFW_MOD_CONTROL) != 0
                     && ((mods & GLFW.GLFW_MOD_SHIFT) != 0 || minecraft.keyboardHandler.getClipboard().isEmpty())) {
                 beginClipboardPaste();
-            } else return editDraft(key, scan, mods);
+            } else {
+                boolean edited = editDraft(key, scan, mods);
+                vanilla.onInputChanged();
+                return edited;
+            }
         }
         return true;
     }
@@ -2669,11 +3058,17 @@ public final class ChatPreview extends ModularUIScreen {
     public boolean charTyped(char character, int mods) {
         if (popup == Popup.MENU) return menus.type(character, mods);
         if (popup == Popup.PICKER) return picker.type(character, mods);
-        return !listing && popup == Popup.NONE && input.charTyped(character, mods);
+        if (popup == Popup.DIRECT) return directPicker.charTyped(character, mods);
+        if (listing || popup != Popup.NONE || !input.charTyped(character, mods)) return false;
+        vanilla.onInputChanged();
+        return true;
     }
 
     @Override
     public void removed() {
+        if (vanilla != null) vanilla.close();
+        directPicker.cancel();
+        menus.cancelPendingSearch();
         screenClosed = true;
         sessionEpoch++;
         refreshPending = false;
@@ -2695,6 +3090,8 @@ public final class ChatPreview extends ModularUIScreen {
         uploadingMedia = false;
         historyScrolling = false;
         ClientEvents.clearChatListener(eventListener);
+        directPicker.cancel();
+        menus.cancelPendingSearch();
         clearPendingUpload(true);
         minecraft.setScreen(parent);
     }

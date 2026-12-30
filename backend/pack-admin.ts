@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto'
 import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
 import {basename,join} from 'node:path'
 import {actor,check,json,now,Problem,type Routes,type Store} from './core'
+import {validatePackDependencies} from './pack-dependencies'
 import {readArchiveFiles} from './pack-zip'
 
 const MAX_FILE=512*1024*1024
@@ -19,6 +20,8 @@ const TARGET_LOADER='neoforge'
 type Kind='mod'|'config'|'resourcepack'|'shader'
 export type ReleaseChannel='stable'|'test'
 type UpdateInfo={versionId:string,version:string,sha512:string,downloadUrl:string}
+type GroupLabel={id:string,name:string}
+type OptionalGroup=GroupLabel&{modIds:string[]}
 type Item={
   id:string
   path:string
@@ -37,12 +40,17 @@ type Item={
   updateAvailable?:UpdateInfo
   url:string
 }
+type PublishedItem=Item&{
+  optionalGroup?:GroupLabel
+  requires?:string[]
+}
 type State={
   revision:number
   publishedRevision:number
   publishedVersion:string|null
   items:Item[]
-  published:Item[]
+  published:PublishedItem[]
+  optionalGroups?:OptionalGroup[]
 }
 type ModrinthFile={
   hashes?:{sha1?:string,sha512?:string}
@@ -137,6 +145,8 @@ const base=(s:Store)=>join(s.config.dir,'pack-build')
 const filesDir=(s:Store)=>join(base(s),'files')
 const statePath=(s:Store)=>join(base(s),'state.json')
 const isMediaChatJar=(path:string)=>path.replaceAll('\\','/').toLowerCase()==='mods/mediachat.jar'
+const isUuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
+const validGroupName=(value:unknown):value is string=>typeof value==='string'&&value.length<=80&&value.trim().length>0&&!/[\x00-\x1f\x7f]/.test(value)
 const approvedPrefix=(path:string)=>
   path.startsWith('mods/')||
   path.startsWith('config/')||
@@ -191,12 +201,36 @@ function makeItem(s:Store,path:string,bytes:Uint8Array,source:Item['source']='up
   return {id:crypto.randomUUID(),path,name:filename,filename,kind,source,sha256,sha512,size:bytes.byteLength,updatedAt:now(),url:'/api/pack/files/'+sha256,...extra}
 }
 function put(state:State,item:Item){
-  check(state.items.length<MAX_ITEMS||state.items.some(old=>old.path.toLowerCase()===item.path.toLowerCase()),'В сборке слишком много файлов.',413)
+  const samePath=(old:Item)=>old.path.toLowerCase()===item.path.toLowerCase()
+  const previous=state.items.find(samePath)
+  check(state.items.length<MAX_ITEMS||previous,'В сборке слишком много файлов.',413)
   check(!isMediaChatJar(item.path),'MediaChat.jar управляется сервером и не заменяется через черновик.',403)
-  const total=state.items.filter(old=>old.path.toLowerCase()!==item.path.toLowerCase()).reduce((size,old)=>size+old.size,0)+item.size
+  const kept=state.items.filter(old=>!samePath(old))
+  const total=kept.reduce((size,old)=>size+old.size,0)+item.size
   check(total<=MAX_TOTAL_PACK,'Общий размер сборки не должен превышать 4 ГиБ.',413)
-  state.items=state.items.filter(old=>old.path.toLowerCase()!==item.path.toLowerCase())
-  state.items.push(item);state.revision++
+  if(previous&&state.optionalGroups?.some(group=>group.modIds.includes(previous.id)))item.id=previous.id
+  state.items=[...kept,item];state.revision++
+}
+function parseOptionalGroups(input:unknown,items:Item[]):OptionalGroup[]{
+  check(Array.isArray(input)&&input.length<=MAX_ITEMS,'Некорректный список необязательных групп.')
+  const liveMods=new Set(items.filter(item=>item.kind==='mod'&&!isMediaChatJar(item.path)).map(item=>item.id))
+  const ids=new Set<string>(),names=new Set<string>(),assigned=new Set<string>()
+  return input.map((group:unknown)=>{
+    check(group&&typeof group==='object'&&!Array.isArray(group),'Некорректная необязательная группа.')
+    const {id:rawId,name:rawName,modIds}=group as Record<string,unknown>
+    check(isUuid(rawId)&&validGroupName(rawName)&&Array.isArray(modIds)&&modIds.length<=liveMods.size,'Укажите UUID группы, название до 80 символов и список модов.')
+    const id=rawId.toLowerCase(),name=rawName.trim(),nameKey=name.toLowerCase()
+    check(!ids.has(id),'UUID необязательной группы должен быть уникальным.')
+    check(!names.has(nameKey),'Название необязательной группы должно быть уникальным.')
+    ids.add(id);names.add(nameKey)
+    const members=modIds.map((modId:unknown)=>{
+      check(typeof modId==='string'&&liveMods.has(modId),'В группе «'+name+'» указан недоступный мод черновика.')
+      check(!assigned.has(modId),'Мод может быть указан только один раз в необязательных группах.')
+      assigned.add(modId)
+      return modId
+    })
+    return {id,name,modIds:members}
+  })
 }
 function modrinthUrl(value:string):URL{
   let url:URL
@@ -369,7 +403,7 @@ async function fetchProjectVersions(projectId:string):Promise<ModrinthVersion[]|
     return null
   }
 }
-const stripUpdate=({updateAvailable:_u,...item}:Item):Item=>item
+const stripUpdate=<T extends Item>({updateAvailable:_u,...item}:T)=>item
 const isChannel=(value:unknown):value is ReleaseChannel=>value==='stable'||value==='test'
 type SqlParam=string|number|bigint|boolean|null|Uint8Array
 function dbOne<T>(s:Store,sql:string,...params:SqlParam[]):T|null{
@@ -404,11 +438,38 @@ const parseNote=(value:unknown)=>{
   return value.trim()
 }
 const initializedStores=new WeakSet<Store>()
-function parseReleaseManifest(raw:string):Item[]{
+function validateOptionalManifest(items:PublishedItem[]){
+  if(!items.some(item=>item.optionalGroup!==undefined||item.requires!==undefined))return
+  const invalid='Повреждены необязательные группы манифеста релиза.'
+  const ids=new Set<string>(),groups=new Map<string,string>(),groupNames=new Set<string>(),optionalIds=new Set<string>()
+  for(const item of items){
+    check(typeof item.id==='string'&&item.id&&!ids.has(item.id),invalid,503)
+    ids.add(item.id)
+    if(item.optionalGroup===undefined)continue
+    const group=item.optionalGroup
+    check(item.kind==='mod'&&!isMediaChatJar(item.path)&&group&&isUuid(group.id)&&group.id===group.id.toLowerCase()&&validGroupName(group.name),invalid,503)
+    const name=groups.get(group.id)
+    if(name!==undefined){
+      check(name===group.name,invalid,503)
+    }else{
+      const key=group.name.trim().toLowerCase()
+      check(!groupNames.has(key),invalid,503)
+      groups.set(group.id,group.name);groupNames.add(key)
+    }
+    optionalIds.add(item.id)
+  }
+  for(const item of items){
+    if(item.requires===undefined)continue
+    check(optionalIds.has(item.id)&&Array.isArray(item.requires)&&new Set(item.requires).size===item.requires.length
+      &&item.requires.every(id=>id!==item.id&&optionalIds.has(id)),invalid,503)
+  }
+}
+function parseReleaseManifest(raw:string):PublishedItem[]{
   try{
     const parsed=JSON.parse(raw)
     check(Array.isArray(parsed),'Поврежденный манифест релиза.',503)
-    return parsed as Item[]
+    validateOptionalManifest(parsed)
+    return parsed as PublishedItem[]
   }catch(error){
     if(error instanceof Problem)throw error
     throw new Problem(503,'Поврежденный манифест релиза.')
@@ -492,13 +553,15 @@ export function userPackChannel(s:Store,userId?:string):ReleaseChannel{
   const row=dbOne<{channel:string}>(s,'SELECT channel FROM pack_channel_access WHERE userId=?',userId)
   return row?.channel==='test'?'test':'stable'
 }
-function resolveActiveRelease(s:Store,userId?:string):{assigned:ReleaseChannel,effective:ReleaseChannel,release:ReleaseRow|null}{
+function resolveActiveRelease<T>(s:Store,userId:string|undefined,findRelease:(s:Store,channel:ReleaseChannel)=>T|null):{
+  assigned:ReleaseChannel,effective:ReleaseChannel,release:T|null
+}{
   const assigned=userPackChannel(s,userId)
   if(assigned==='test'){
-    const testRelease=activeReleaseFor(s,'test')
+    const testRelease=findRelease(s,'test')
     if(testRelease)return {assigned,effective:'test',release:testRelease}
   }
-  const stableRelease=activeReleaseFor(s,'stable')
+  const stableRelease=findRelease(s,'stable')
   return {assigned,effective:'stable',release:stableRelease}
 }
 function userNames(s:Store,ids:Array<string|null|undefined>){
@@ -580,6 +643,7 @@ const snapshot=(s:Store,state:State)=>({
   version:state.publishedVersion??'',revision:state.revision,
   status:state.publishedVersion&&state.revision===state.publishedRevision?'published':'draft',
   items:state.items,issues:[],bundled:!state.items.some(i=>isMediaChatJar(i.path)),
+  optionalGroups:state.optionalGroups??[],
   ...buildChannelsState(s,state),
 })
 async function mapLimit<T,R>(values:T[],limit:number,run:(value:T)=>Promise<R>):Promise<R[]>{
@@ -599,25 +663,54 @@ function findServerMediaChatJar(s:Store){
   return existsSync(bundled)?bundled:null
 }
 function published(s:Store,userId?:string){
-  const {release}=resolveActiveRelease(s,userId)
+  const {release}=resolveActiveRelease(s,userId,activeReleaseFor)
   if(release)return parseReleaseManifest(release.manifest)
   return []
 }
 export function publishedPack(s:Store,userId?:string){
-  const {assigned,effective,release}=resolveActiveRelease(s,userId)
+  const {assigned,effective,release}=resolveActiveRelease(s,userId,activeReleaseFor)
   if(!release)return null
   return {version:release.version,channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
 }
-export function registerPackAdmin(s:Store,route:Routes){
+export function effectivePackRelease(s:Store,userId:string){
+  return resolveActiveRelease(s,userId,(store,channel)=>dbOne<{id:string,version:string}>(
+    store,
+    'SELECT r.id,r.version FROM pack_channels c JOIN pack_releases r ON r.id=c.activeReleaseId WHERE c.channel=?',
+    channel
+  )).release
+}
+export function publishedBlob(s:Store,item:Pick<Item,'sha256'|'size'>){
+  if(!isSha256(item.sha256))return null
+  const path=join(filesDir(s),item.sha256)
+  const stat=statSync(path,{throwIfNoEntry:false})
+  return stat?.isFile()&&stat.size>0&&stat.size===item.size?path:null
+}
+export function modrinthProjectId(item:Pick<Item,'source'|'projectId'|'modrinthUrl'>){
+  const path=tryModrinthUrl(item.modrinthUrl)?.pathname
+  const fromDownload=path?.match(/^\/data\/([a-z0-9]{1,32})\/versions\//i)?.[1]
+  return fromDownload??(item.source==='modrinth'&&typeof item.projectId==='string'&&/^[a-z0-9]{1,32}$/i.test(item.projectId)
+    ?item.projectId:undefined)
+}
+export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?:string)=>void){
   ensureChannelTables(s)
   const requireAdmin=(req:Request)=>{
     const user=actor(s,req)
-    check(user.roleIds.includes('owner'),'Только владелец сервера может управлять сборкой.',403)
+    check(user.isOwner,'Только владелец сервера может управлять сборкой.',403)
     return user
   }
   const draft=(state:State)=>snapshot(s,state)
   route('GET','/api/pack/admin',req=>{
     requireAdmin(req);const state=readState(s)
+    return draft(state)
+  })
+  route('POST','/api/pack/admin/optional-groups',async req=>{
+    const user=requireAdmin(req),body=await json(req,2*1024**2),state=readState(s)
+    check(typeof body.revision==='number'&&Number.isSafeInteger(body.revision)&&body.revision>=0,'Укажите ревизию черновика.')
+    check(body.revision===state.revision,'Черновик изменился. Обновите список модов.',409)
+    state.optionalGroups=parseOptionalGroups(body.groups,state.items)
+    state.revision++
+    saveState(s,state)
+    s.audit(user.id,'pack.optional-groups',String(state.optionalGroups.length))
     return draft(state)
   })
   route('POST','/api/pack/admin/item',async req=>{
@@ -653,6 +746,7 @@ export function registerPackAdmin(s:Store,route:Routes){
     const user=requireAdmin(req),state=readState(s),before=state.items.length
     state.items=state.items.filter(item=>item.id!==id)
     check(state.items.length!==before,'Файл черновика не найден.',404)
+    for(const group of state.optionalGroups??[])group.modIds=group.modIds.filter(modId=>modId!==id)
     state.revision++;saveState(s,state);s.audit(user.id,'pack.item.delete',id);return draft(state)
   })
   route('POST','/api/pack/admin/import',async req=>{
@@ -761,7 +855,10 @@ export function registerPackAdmin(s:Store,route:Routes){
     check(entries.length<=MAX_ITEMS,'В сборке слишком много файлов.',413)
 
     const state=readState(s)
-    if(mode==='replace')state.items=[]
+    if(mode==='replace'){
+      state.items=[]
+      for(const group of state.optionalGroups??[])group.modIds=[]
+    }
     for(const item of entries)put(state,item)
     saveState(s,state)
     s.audit(user.id,'pack.import',String(entries.length))
@@ -783,8 +880,28 @@ export function registerPackAdmin(s:Store,route:Routes){
       }
     }
     check(media,'Сначала добавьте MediaChat.jar в сборку.',503)
-    const publishedItems=[media,...state.items.filter(item=>item.id!==media.id&&!isMediaChatJar(item.path))].map(stripUpdate)
+    const publishedItems:PublishedItem[]=[media,...state.items.filter(item=>item.id!==media.id&&!isMediaChatJar(item.path))].map(stripUpdate)
     verifyReleaseBlobs(s,publishedItems)
+    const groupByMod=new Map<string,GroupLabel>()
+    for(const {id,name,modIds} of state.optionalGroups??[]){
+      for(const modId of modIds)groupByMod.set(modId,{id,name})
+    }
+    for(const item of publishedItems){
+      const group=groupByMod.get(item.id)
+      if(group&&item.kind==='mod'&&!isMediaChatJar(item.path))item.optionalGroup=group
+    }
+    if(publishedItems.some(item=>item.optionalGroup)){
+      const requirements=await validatePackDependencies(
+        publishedItems.filter(item=>item.kind==='mod'),
+        item=>Bun.file(join(filesDir(s),item.sha256)),
+      )
+      for(const item of publishedItems){
+        const requires=requirements.get(item.id)
+        if(requires?.length)item.requires=requires
+      }
+      validateOptionalManifest(publishedItems)
+      check(readState(s).revision===publishedRevision,'Черновик изменился во время проверки зависимостей. Повторите публикацию.',409)
+    }
     const totalSize=publishedItems.reduce((sum,item)=>sum+item.size,0)
     const releaseId=crypto.randomUUID()
     const timestamp=now()
@@ -802,6 +919,7 @@ export function registerPackAdmin(s:Store,route:Routes){
       dbRun(s,'DELETE FROM pack_channels WHERE channel=?',channel)
       dbRun(s,'INSERT INTO pack_channels(channel,activeReleaseId,updatedAt,updatedBy) VALUES(?,?,?,?)',channel,releaseId,timestamp,user.id)
     })
+    onReleaseChanged()
     let latestState=readState(s)
     if(channel==='stable'){
       latestState.published=publishedItems
@@ -830,6 +948,7 @@ export function registerPackAdmin(s:Store,route:Routes){
       dbRun(s,'DELETE FROM pack_channels WHERE channel=?',channel)
       dbRun(s,'INSERT INTO pack_channels(channel,activeReleaseId,updatedAt,updatedBy) VALUES(?,?,?,?)',channel,target.id,timestamp,user.id)
     })
+    onReleaseChanged()
     const latestState=readState(s)
     if(channel==='stable'){
       latestState.published=items
@@ -881,6 +1000,7 @@ export function registerPackAdmin(s:Store,route:Routes){
         dbRun(s,'INSERT INTO pack_channel_access(userId,channel,updatedAt,updatedBy) VALUES(?,?,?,?)',targetId,'test',timestamp,user.id)
       }
     })
+    onReleaseChanged(targetId)
     s.audit(user.id,channel==='test'?'pack.access.grant':'pack.access.revoke',targetId+':'+channel)
     return draft(readState(s))
   })
@@ -888,6 +1008,7 @@ export function registerPackAdmin(s:Store,route:Routes){
     const user=requireAdmin(req)
     ensureChannelTables(s)
     dbRun(s,'DELETE FROM pack_channel_access WHERE userId=?',userId)
+    onReleaseChanged(userId)
     s.audit(user.id,'pack.access.revoke',userId+':stable')
     return draft(readState(s))
   })
@@ -1116,8 +1237,6 @@ export async function publishedFile(s:Store,digestValue:string,userId?:string){
   if(!isSha256(digestValue))return null
   const item=published(s,userId).find(entry=>entry.sha256===digestValue)
   if(!item)return null
-  const path=join(filesDir(s),digestValue)
-  const stat=statSync(path,{throwIfNoEntry:false})
-  if(!stat?.isFile()||stat.size<=0||stat.size!==item.size)return null
-  return {path,name:item.name,kind:item.kind}
+  const path=publishedBlob(s,item)
+  return path?{path,name:item.name,kind:item.kind}:null
 }

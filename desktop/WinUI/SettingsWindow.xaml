@@ -1,0 +1,388 @@
+<Window
+    x:Class="MediaChat.SettingsWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:MediaChat"
+    Title="Настройки MediaChat">
+    <Grid x:Name="Shell" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <Grid.Resources>
+            <ResourceDictionary>
+                <ResourceDictionary.ThemeDictionaries>
+                    <ResourceDictionary x:Key="Light">
+                        <SolidColorBrush x:Key="BrandBrush" Color="#00665C" />
+                        <SolidColorBrush x:Key="BrandTextBrush" Color="White" />
+                    </ResourceDictionary>
+                    <ResourceDictionary x:Key="Dark">
+                        <SolidColorBrush x:Key="BrandBrush" Color="#97DECF" />
+                        <SolidColorBrush x:Key="BrandTextBrush" Color="#122824" />
+                    </ResourceDictionary>
+                    <ResourceDictionary x:Key="HighContrast">
+                        <SolidColorBrush x:Key="BrandBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                        <SolidColorBrush x:Key="BrandTextBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    </ResourceDictionary>
+                </ResourceDictionary.ThemeDictionaries>
+                <Style x:Key="Heading" TargetType="TextBlock" BasedOn="{StaticResource SubtitleTextBlockStyle}">
+                    <Setter Property="AutomationProperties.HeadingLevel" Value="Level1" />
+                    <Setter Property="TextWrapping" Value="Wrap" />
+                </Style>
+                <Style x:Key="SectionHeading" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+                    <Setter Property="AutomationProperties.HeadingLevel" Value="Level2" />
+                    <Setter Property="TextWrapping" Value="Wrap" />
+                </Style>
+                <Style x:Key="SecondaryText" TargetType="TextBlock">
+                    <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Setter Property="TextWrapping" Value="Wrap" />
+                </Style>
+                <Style x:Key="CardSurface" TargetType="Border">
+                    <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                    <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                    <Setter Property="BorderThickness" Value="1" />
+                    <Setter Property="CornerRadius" Value="8" />
+                    <Setter Property="Padding" Value="16" />
+                </Style>
+            </ResourceDictionary>
+        </Grid.Resources>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid x:Name="TitleArea" Height="48" Visibility="Collapsed">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="LeftCaptionInset" Width="0" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="RightCaptionInset" Width="0" />
+            </Grid.ColumnDefinitions>
+            <Grid x:Name="DragArea" Grid.Column="1" Background="Transparent">
+                <StackPanel Margin="16,0,0,0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Border Background="{ThemeResource BrandBrush}" CornerRadius="6" Width="25" Height="25">
+                        <FontIcon Glyph="&#xE8BD;" FontSize="13" Foreground="{ThemeResource BrandTextBrush}" />
+                    </Border>
+                    <TextBlock Text="Настройки MediaChat" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+        </Grid>
+
+        <NavigationView x:Name="Navigation" Grid.Row="1" PaneDisplayMode="Left" OpenPaneLength="184"
+                        IsPaneOpen="True" IsPaneToggleButtonVisible="False"
+                        IsBackButtonVisible="Collapsed" IsSettingsVisible="False" AlwaysShowHeader="False"
+                        SelectionChanged="Navigate">
+            <NavigationView.MenuItems>
+                <NavigationViewItem x:Name="ConnectionNav" Content="Подключение" Tag="connection">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE968;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="AccountNav" Content="Аккаунт" Tag="account">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE77B;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="BuildNav" Content="Сборка" Tag="build">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE7FC;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="LauncherNav" Content="Лаунчер" Tag="launcher">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Обновления" Tag="updates">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE895;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <ScrollViewer x:Name="SectionScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <Grid Margin="24" MaxWidth="720" HorizontalAlignment="Stretch">
+                        <StackPanel x:Name="ConnectionPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Подключение" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="Address" Header="Сервер MediaChat" MaxLength="2048"
+                                                 PlaceholderText="Домен или IP[:порт]" TextWrapping="NoWrap"
+                                                 AutomationProperties.Name="Адрес сервера MediaChat"
+                                                 TextChanged="AddressChanged" KeyDown="AddressKeyDown" />
+                                        <Button x:Name="ApplyServer" Grid.Column="1" Content="Применить"
+                                                IsEnabled="False" VerticalAlignment="Bottom" Click="ApplyAddress" />
+                                    </Grid>
+                                    <TextBlock x:Name="ConnectionText" Style="{StaticResource SecondaryText}"
+                                               AutomationProperties.LiveSetting="Polite" />
+                                    <local:LocationLink x:Name="ServerLink" Visibility="Collapsed"
+                                                        AutomationProperties.Name="Открыть сервер MediaChat в браузере" />
+                                    <TextBlock x:Name="AddressError" TextWrapping="Wrap" Visibility="Collapsed"
+                                               Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                               AutomationProperties.LiveSetting="Assertive" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="AccountPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Аккаунт" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <PersonPicture Width="40" Height="40" VerticalAlignment="Center"
+                                                   ProfilePicture="{x:Bind Controller.Avatar, Mode=OneWay}"
+                                                   Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}"
+                                                   AutomationProperties.Name="Аватар" />
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                        <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontWeight="SemiBold"
+                                                   AutomationProperties.HelpText="Текущий ник" IsTextSelectionEnabled="True"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="AccountHandleText" Text="{x:Bind Controller.AccountHandle, Mode=OneWay}"
+                                                   Style="{StaticResource SecondaryText}" AutomationProperties.HelpText="Постоянный @handle"
+                                                   IsTextSelectionEnabled="True" Visibility="Collapsed" />
+                                    </StackPanel>
+                                    <Button x:Name="AccountAction" Grid.Column="2" VerticalAlignment="Center"
+                                            Content="{x:Bind Controller.LoginLabel, Mode=OneWay}" Click="Authenticate" />
+                                </Grid>
+                            </Border>
+                            <Border x:Name="AccountIdPanel" Style="{StaticResource CardSurface}" Visibility="Collapsed">
+                                <StackPanel Spacing="5">
+                                    <TextBlock Text="UUID аккаунта" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.AccountId, Mode=OneWay}"
+                                               Style="{StaticResource SecondaryText}" IsTextSelectionEnabled="True" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="BuildPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Сборка Minecraft" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="10">
+                                    <TextBlock Text="{x:Bind Controller.BuildStatus, Mode=OneWay}" Style="{StaticResource SectionHeading}"
+                                               AutomationProperties.LiveSetting="Polite" />
+                                    <HyperlinkButton x:Name="BuildSignInHint" Content="Перейти к аккаунту" Click="OpenAccountSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="BuildLauncherHint" Content="Выбрать лаунчер" Click="OpenLauncherSection" Visibility="Collapsed" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="1.25*" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="BuildLauncherChoice" Header="Лаунчер" PlaceholderText="Выберите лаунчер"
+                                                  AutomationProperties.Name="Лаунчер Minecraft" HorizontalAlignment="Stretch"
+                                                  HorizontalContentAlignment="Stretch" MaxDropDownHeight="248"
+                                                  ItemsSource="{x:Bind Controller.Launchers}"
+                                                  SelectedItem="{x:Bind Controller.SelectedLauncher, Mode=OneWay}"
+                                                  IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}"
+                                                  SelectionChanged="SelectLauncher">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="local:LauncherOption">
+                                                    <Grid ColumnSpacing="8">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <local:LauncherPictogram ExecutablePath="{x:Bind ExecutablePath}" />
+                                                        <TextBlock Grid.Column="1" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis"
+                                                                   VerticalAlignment="Center" ToolTipService.ToolTip="{x:Bind ExecutablePath}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <ComboBox x:Name="ProfileSelector" Grid.Column="1" Header="Инстанс" PlaceholderText="Выберите инстанс"
+                                                  AutomationProperties.Name="Инстанс Minecraft" HorizontalAlignment="Stretch"
+                                                  HorizontalContentAlignment="Stretch" MaxDropDownHeight="260"
+                                                  ItemsSource="{x:Bind Controller.Profiles}"
+                                                  SelectedItem="{x:Bind Controller.SelectedProfile, Mode=OneWay}"
+                                                  SelectionChanged="SelectInstance">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="local:Profile">
+                                                    <Grid ColumnSpacing="8">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <local:InstancePictogram IconPath="{x:Bind IconPath}" />
+                                                        <TextBlock Grid.Column="1" Text="{x:Bind Title}" TextTrimming="CharacterEllipsis"
+                                                                   VerticalAlignment="Center"
+                                                                   AutomationProperties.HelpText="{x:Bind Folder}"
+                                                                   ToolTipService.ToolTip="{x:Bind Folder}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                    </Grid>
+                                    <local:LocationLink x:Name="ProfilePath"
+                                                        Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
+                                                        AutomationProperties.Name="Папка сборки" Visibility="Collapsed" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Style="{StaticResource AccentButtonStyle}" MinWidth="100" MinHeight="36"
+                                                AutomationProperties.Name="Играть"
+                                                IsEnabled="{x:Bind Controller.CanPlay, Mode=OneWay}" Click="Play">
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <FontIcon Glyph="&#xE768;" FontSize="14" />
+                                                <TextBlock Text="Играть" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="DiscoverButton" Content="Обновить инстансы" MinHeight="36" Click="Discover" />
+                                        <Button x:Name="BrowseButton" Content="Выбрать папку" MinHeight="36" Click="Browse" />
+                                    </StackPanel>
+                                    <StackPanel x:Name="PrismImport" Spacing="6" Visibility="Collapsed">
+                                        <Button Content="Создать в Prism" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
+                                                Click="ImportPrism" />
+                                        <TextBlock Text="Prism откроет окно импорта инстанса Minecraft 1.21.1 с NeoForge."
+                                                   Style="{StaticResource SecondaryText}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Моды и файлы" Style="{StaticResource SectionHeading}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="{x:Bind Controller.PackActionLabel, Mode=OneWay}"
+                                                IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="Install" />
+                                        <Button Content="Необязательные моды" Style="{StaticResource SubtleButtonStyle}"
+                                                IsEnabled="{x:Bind Controller.CanConfigureOptional, Mode=OneWay}" Click="ConfigureOptional" />
+                                    </StackPanel>
+                                    <CheckBox x:Name="AutomaticMods" Content="{x:Bind Controller.AutomaticLabel, Mode=OneWay}"
+                                              IsChecked="{x:Bind Controller.Automatic, Mode=OneWay}"
+                                              IsEnabled="{x:Bind Controller.CanToggleAutomatic, Mode=OneWay}" Click="SetAutomaticMods" />
+                                    <CheckBox x:Name="LivePacks"
+                                              IsChecked="{x:Bind Controller.AllowLivePacks, Mode=OneWay}"
+                                              IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="SetLivePacks">
+                                        <TextBlock Text="Обновлять ресурспаки и шейдерпаки во время игры" TextWrapping="Wrap" />
+                                    </CheckBox>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="LauncherPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Лаунчер Minecraft" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="10">
+                                    <ComboBox x:Name="LauncherChoice" Header="Лаунчер" PlaceholderText="Выберите лаунчер"
+                                              AutomationProperties.Name="Лаунчер Minecraft" HorizontalAlignment="Stretch"
+                                              ItemsSource="{x:Bind Controller.Launchers}" SelectedItem="{x:Bind Controller.SelectedLauncher, Mode=OneWay}"
+                                              MaxDropDownHeight="248" SelectionChanged="SelectLauncher"
+                                              IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="local:LauncherOption">
+                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                    <local:LauncherPictogram ExecutablePath="{x:Bind ExecutablePath}" />
+                                                    <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Исполняемый файл" />
+                                        <local:LocationLink x:Name="LauncherPathLink"
+                                                            Location="{x:Bind Controller.SelectedLauncher.ExecutablePath, Mode=OneWay}"
+                                                            AutomationProperties.Name="Путь к лаунчеру" Visibility="Collapsed" />
+                                        <TextBlock x:Name="LauncherPathEmpty" Text="Лаунчер не выбран"
+                                                   Style="{StaticResource SecondaryText}" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="Найти лаунчеры" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="DiscoverLaunchers" />
+                                        <Button Content="Выбрать EXE…" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="ChooseLauncher" />
+                                        <Button Content="Сбросить" Style="{StaticResource SubtleButtonStyle}"
+                                                IsEnabled="{x:Bind Controller.CanClearLauncher, Mode=OneWay}" Click="ClearLauncher" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="10">
+                                    <TextBlock Text="Java" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock x:Name="JavaCatalogMessage" Style="{StaticResource SecondaryText}"
+                                               Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.45*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="1.1*" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="JavaVendor" Header="Вендор" PlaceholderText="Вендор"
+                                                  AutomationProperties.Name="Вендор" HorizontalAlignment="Stretch"
+                                                  MaxDropDownHeight="272" SelectionChanged="SelectJavaVendor" />
+                                        <ComboBox x:Name="JavaMajor" Grid.Column="1" Header="Версия Java" PlaceholderText="Версия"
+                                                  AutomationProperties.Name="Версия Java" HorizontalAlignment="Stretch"
+                                                  MaxDropDownHeight="272" SelectionChanged="SelectJavaMajor" />
+                                        <ComboBox x:Name="JavaExact" Grid.Column="2" Header="Точная версия" PlaceholderText="Версия"
+                                                  AutomationProperties.Name="Точная версия" HorizontalAlignment="Stretch"
+                                                  MaxDropDownHeight="272" SelectionChanged="SelectJavaExact">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="local:JavaRelease">
+                                                    <TextBlock Text="{x:Bind Version}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                    </Grid>
+                                    <Button Content="Установить" IsEnabled="{x:Bind Controller.CanInstallJava, Mode=OneWay}"
+                                            AutomationProperties.Name="Установить выбранную Java" Click="InstallJava" />
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="10">
+                                    <TextBlock Text="Установленные Java" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock x:Name="InstalledJavaMessage" Style="{StaticResource SecondaryText}"
+                                               Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                                    <ItemsControl ItemsSource="{x:Bind Controller.InstalledJavaRuntimes}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="local:InstalledJava">
+                                                <Border BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                                        BorderThickness="0,1,0,0" Padding="0,8">
+                                                    <StackPanel Spacing="4">
+                                                        <Grid ColumnSpacing="10">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Text="{x:Bind Vendor}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                                            <TextBlock Grid.Column="1" Text="{x:Bind Version}" />
+                                                            <TextBlock Grid.Column="2" Text="{x:Bind Architecture}"
+                                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                        </Grid>
+                                                        <local:LocationLink Location="{x:Bind ExecutablePath}"
+                                                                            AutomationProperties.Name="Путь к Java" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="UpdatesPane" Spacing="16" Visibility="Collapsed">
+                            <TextBlock Text="Обновления MediaChat" Style="{StaticResource Heading}" />
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{x:Bind Controller.AppVersion, Mode=OneWay}" Style="{StaticResource SecondaryText}" />
+                                    <CheckBox x:Name="AutomaticApp" IsChecked="{x:Bind Controller.AutomaticAppUpdates, Mode=OneWay}"
+                                              IsEnabled="{x:Bind Controller.CanToggleAutomaticApp, Mode=OneWay}" Click="SetAutomaticApp">
+                                        <TextBlock Text="Устанавливать обновления MediaChat автоматически" TextWrapping="Wrap" />
+                                    </CheckBox>
+                                    <Button Content="Проверить обновления" IsEnabled="{x:Bind Controller.CanUpdateApp, Mode=OneWay}" Click="CheckAppUpdate" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                    </Grid>
+                </ScrollViewer>
+                <Border Grid.Row="1" x:Name="StatusBar" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="0,1,0,0" Padding="16,8" Visibility="Collapsed">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ProgressRing x:Name="Activity" Height="16" Width="16" VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusText" Grid.Column="1" Style="{StaticResource SecondaryText}"
+                                   VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                        <Button x:Name="CancelOperation" Grid.Column="2" Content="Отменить" Click="Cancel" />
+                    </Grid>
+                </Border>
+            </Grid>
+        </NavigationView>
+    </Grid>
+</Window>

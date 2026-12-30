@@ -68,8 +68,17 @@ def chatEmojiTest = tasks.register('chatEmojiTest', JavaExec) {
 }
 tasks.named('check') { dependsOn chatEmojiTest }
 
+def vanillaCommandPermissionsTest = tasks.register('vanillaCommandPermissionsTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.mediachat.game.VanillaCommandPermissionsTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') { dependsOn vanillaCommandPermissionsTest }
+
 neoForge {
     version = '21.1.268'
+    addModdingDependenciesTo(sourceSets.test)
     mods { mediachat { sourceSet sourceSets.main } }
     runs {
         client {

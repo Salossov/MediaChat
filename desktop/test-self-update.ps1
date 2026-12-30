@@ -1,5 +1,26 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([string]$Bundle)
+$ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if ($Bundle) {
+    $Bundle = (Resolve-Path -LiteralPath $Bundle).Path
+    $sources = 'Api','Profiles','Broker','SelfUpdate' | ForEach-Object { "$PSScriptRoot/$_.cs" }
+    Add-Type -Path ($sources + "$root/ops/ReleaseBundle.cs") -CompilerOptions '/define:NET'
+    $version = [version](Get-Content -Raw -LiteralPath "$PSScriptRoot/version.txt").Trim()
+    $bytes = [IO.File]::ReadAllBytes($Bundle)
+    $pin = [IO.File]::ReadAllBytes("$PSScriptRoot/updater-public.json")
+    $null = [MediaChat.ReleaseBundle]::Inspect($bytes, $version, $pin)
+    function Assert-RejectedBundle([byte[]]$Artifact, [version]$ExpectedVersion, [byte[]]$ExpectedPin) {
+        try { $null = [MediaChat.ReleaseBundle]::Inspect($Artifact, $ExpectedVersion, $ExpectedPin) }
+        catch [IO.InvalidDataException] { return }
+        throw 'Invalid release bundle was accepted.'
+    }
+    Assert-RejectedBundle $bytes ([version]'0.0.0.0') $pin
+    Assert-RejectedBundle $bytes $version ([byte[]]::new($pin.Length))
+    [Array]::Resize([ref]$bytes, [int]($bytes.Length / 2))
+    Assert-RejectedBundle $bytes $version $pin
+    $bytes = $null
+    Write-Output 'PASS: release bundle inspection, wrong version, unexpected pin and truncated file'
+}
 $temp = Join-Path $root 'build\desktop-selfupdate-test'
 if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
 [IO.Directory]::CreateDirectory($temp) | Out-Null
@@ -361,13 +382,42 @@ internal static class SelfUpdateTestMain
             "malformed probe name handled safely");
     }
 
-    public static async Task<int> Main()
+    private static async Task CheckPublishedBundle(string root, string exe)
+    {
+        using var trusted = new KeyFixture();
+        var now = DateTimeOffset.UtcNow;
+        var bytes = File.ReadAllBytes(exe);
+        var meta = Metadata(bytes, now, FileVersionInfo.GetVersionInfo(exe).FileVersion, minVersion: "");
+        var server = new FakeUpdaterServer
+        {
+            ManifestBytes = Json.Encode(trusted.Sign(meta)),
+            ArtifactPath = meta.url,
+            ArtifactBytes = bytes
+        };
+        var target = Path.Combine(root, "MediaChat.exe");
+        File.WriteAllText(target, "previous build");
+        var keys = new[] { trusted.PublicKey };
+        using var manager = new SelfUpdateManager(Origin, Path.Combine(root, "bundle-state"),
+            new Version(0, 0, 0, 0), "stable", keys, server, () => now);
+        var staged = await manager.CheckAndStageAsync(target, CancellationToken.None);
+        var plan = Json.Decode<SelfUpdatePlan>(File.ReadAllBytes(staged.PlanPath));
+        plan.parentPid = 0;
+        plan.relaunch = false;
+        File.WriteAllBytes(staged.PlanPath, Json.Encode(plan));
+        Assert(SelfUpdateApplier.TryHandleCommandLine(new[] { SelfUpdateApplier.ApplyArg, staged.PlanPath },
+            keys, () => now), "accepted signed single-file update plan");
+        Assert(manager.LoadState()?.lastStatus == "applied" && SelfUpdateCodec.FileSha256Hex(target) == meta.sha256,
+            "standalone WinUI bundle initialized and acknowledged startup after replacement");
+    }
+
+    public static async Task<int> Main(string[] args)
     {
         var basePath = AppDomain.CurrentDomain.BaseDirectory;
         var root = Directory.CreateDirectory(Path.Combine(basePath, "fixture-" + Guid.NewGuid().ToString("N"))).FullName;
         try
         {
             await RunAll(root);
+            if (args.Length == 1) await CheckPublishedBundle(root, args[0]);
             Console.WriteLine($"PASS: {checks} self-update fixture checks (fail-closed, ECDSA P-256, tampering, replay, staging, rollback, exit wait)");
             return 0;
         }
@@ -387,6 +437,8 @@ internal static class SelfUpdateTestMain
 
     $sources = @(
         (Join-Path $PSScriptRoot 'Api.cs'),
+        (Join-Path $PSScriptRoot 'Installer.cs'),
+        (Join-Path $PSScriptRoot 'OptionalMods.cs'),
         (Join-Path $PSScriptRoot 'Profiles.cs'),
         (Join-Path $PSScriptRoot 'Storage.cs')
     )
@@ -397,7 +449,8 @@ internal static class SelfUpdateTestMain
     $exe = Join-Path $temp 'SelfUpdateTests.exe'
     & dotnet $compiler @flags /target:exe /main:MediaChat.SelfUpdateTestMain "/out:$exe" @sources
     if ($LASTEXITCODE) { throw 'Self-update fixture build failed.' }
-    & $exe
+    if ($Bundle) { & $exe $Bundle }
+    else { & $exe }
     if ($LASTEXITCODE) { throw 'Self-update fixture tests failed.' }
 } finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }

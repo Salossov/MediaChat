@@ -86,7 +86,7 @@ beforeEach(()=>{
     store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',id,name,email,'test')
     store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(token),id,kind,Date.now()+60_000)
   }
-  store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','owner-user','owner')
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
   handlers=new Map()
   pack(store,((method,path,handler)=>handlers.set(method+' '+path,handler)) as Routes)
 })
@@ -239,7 +239,7 @@ describe('pack release channels',()=>{
     const legacyStore=new Store({dir:legacyDbDir,origin:'http://localhost',serverKey:'test',mods:legacyMods,exe:join(legacyDir,'unused.exe')})
     try{
       legacyStore.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)','u-owner','Owner','o@e.t','x')
-      legacyStore.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','u-owner','owner')
+      legacyStore.run('INSERT INTO instance_owners(userId) VALUES(?)','u-owner')
       legacyStore.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash('ow'),'u-owner','web',Date.now()+60_000)
       legacyStore.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash('dt'),'u-owner','desktop',Date.now()+60_000)
       const legacyHandlers=new Map<string,Handler>()

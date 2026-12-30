@@ -176,5 +176,5 @@ export async function microsoftProfile(redirectUri: string, code: string, verifi
   if (typeof id !== "string" || !uuid.test(id) || typeof name !== "string" || !name.trim()) {
     throw new Error("Minecraft Services вернул некорректный профиль Java Edition.");
   }
-  return { id: id.replaceAll("-", "").toLowerCase(), name };
+  return { id: id.replaceAll("-", "").toLowerCase(), name: name.trim() };
 }

@@ -7,7 +7,7 @@ import {createService} from './service'
 import {totp} from './security'
 import {closeEvents} from './events'
 import {PostgresStoreDb,postgresSql} from './postgres'
-import {releaseVersion} from './core'
+import {releaseVersion,Store} from './core'
 
 const testUrl=process.env.MEDIA_CHAT_TEST_DATABASE_URL
 
@@ -166,10 +166,11 @@ if(testUrl){
       expect(rAlice.status).toBe(200)
       aliceCookie=extractCookie(rAlice,'mc_session')||''
       expect(aliceCookie).toContain('mc_session=')
-      const alice=await rAlice.json() as {id:string,name:string,roleIds:string[],permissions:string[],quota:number,used:number}
+      const alice=await rAlice.json() as {id:string,name:string,isOwner:boolean,roleIds:string[],permissions:string[],quota:number,used:number}
       aliceId=alice.id
       expect(alice.name).toBe('Alice')
-      expect(alice.roleIds).toEqual(expect.arrayContaining(['owner','everyone']))
+      expect(alice.roleIds).toEqual(['everyone'])
+      expect(alice.isOwner).toBe(true)
       expect(alice.quota).toBe(1073741824)
       expect(alice.used).toBe(0)
 
@@ -201,6 +202,8 @@ if(testUrl){
       const profOk=await req(service,'/api/profile',{cookie:bobLoginCookie,body:{name:'BobRenamed'}})
       expect(profOk.status).toBe(200)
       expect((await profOk.json() as {name:string}).name).toBe('BobRenamed')
+      expect((await req(service,'/api/profile',{cookie:bobLoginCookie,body:{name:'Bob'}})).status).toBe(429)
+      service.db.run('UPDATE users SET displayNameChangedAt=NULL WHERE id=?',bobId)
       const profRestore=await req(service,'/api/profile',{cookie:bobLoginCookie,body:{name:'Bob'}})
       expect(profRestore.status).toBe(200)
 
@@ -314,7 +317,7 @@ if(testUrl){
       const adminRes=await req(service,'/api/admin',{cookie:aliceCookie})
       expect(adminRes.status).toBe(200)
       const adminData=await adminRes.json() as {roles:Array<{id:string}>,users:Array<{id:string}>}
-      expect(adminData.roles.length).toBe(2)
+      expect(adminData.roles.map(role=>role.id)).toEqual(['everyone'])
       expect(adminData.users.length).toBe(2)
 
       const roleCreate=await req(service,'/api/admin/roles',{cookie:aliceCookie,body:{name:'Helper',color:'#33aa77',position:10,allow:['reports.view'],deny:[]}})
@@ -477,6 +480,29 @@ if(testUrl){
       expect((await bobDrive.json() as {files:Array<{id:string}>}).files.some(f=>f.id===file.id)).toBe(true)
       const aliceDrive=await req(service,'/api/drive',{cookie:aliceCookie})
       expect(aliceDrive.status).toBe(200)
+      const drivePath='/api/admin/users/'+aliceId+'/drive'
+      expect((await req(service,drivePath,{cookie:bobCookie})).status).toBe(403)
+      const staff=(await (await req(service,'/api/admin/roles',{cookie:aliceCookie,body:{name:'File Staff',color:'#abcdef',position:10,allow:['files.manage'],deny:[]}})).json()) as {id:string}
+      const bobRoles=service.db.user(bobId).roleIds
+      expect((await req(service,'/api/admin/users/'+bobId,{cookie:aliceCookie,body:{roleIds:[...bobRoles,staff.id]}})).status).toBe(200)
+      try{
+        const players=await req(service,'/api/admin/drive/users',{cookie:bobCookie})
+        expect(players.status).toBe(200)
+        const alice={id:aliceId,name:service.db.user(aliceId).name}
+        expect((await players.json() as {users:Array<{id:string,name:string}>}).users).toContainEqual(alice)
+        const browse=await req(service,drivePath,{cookie:bobCookie})
+        expect(browse.status).toBe(200)
+        const snapshot=await browse.json() as {user:typeof alice,files:Array<{id:string,parentId:string|null,url:string}>,folders:Array<{id:string}>}
+        expect(snapshot.user).toEqual(alice)
+        expect(snapshot.folders).toContainEqual(expect.objectContaining({id:childFolder.id,parentId:rootFolder.id}))
+        expect(snapshot.files).toContainEqual(expect.objectContaining({id:file.id,parentId:childFolder.id,url:file.url}))
+        expect(snapshot.files.find(row=>row.id===file.id)).not.toHaveProperty('shareUrl')
+        expect(snapshot.folders.find(row=>row.id===rootFolder.id)).not.toHaveProperty('grants')
+        expect(service.db.one("SELECT actor,target FROM audit WHERE operation='drive.read' AND actor=?",bobId)).toEqual({actor:bobId,target:aliceId})
+      }finally{
+        expect((await req(service,'/api/admin/users/'+bobId,{cookie:aliceCookie,body:{roleIds:bobRoles}})).status).toBe(200)
+        expect((await req(service,'/api/admin/roles/'+staff.id+'/delete',{cookie:aliceCookie,method:'POST'})).status).toBe(200)
+      }
       const trash=await req(service,'/api/drive/action',{cookie:aliceCookie,body:{action:'trash',ids:[rootFolder.id]}})
       expect(trash.status).toBe(200)
       const restore=await req(service,'/api/drive/action',{cookie:aliceCookie,body:{action:'restore',ids:[rootFolder.id]}})
@@ -976,6 +1002,29 @@ if(testUrl){
       expect(commAfterBlock.friends.length).toBe(0)
       expect(commAfterBlock.blocks.map(b=>b.id)).toEqual([bobId])
       expect((await req(service,'/api/community/unblock',{cookie:aliceCookie,body:{userId:bobId}})).status).toBe(200)
+    })
+
+    test('migrates PostgreSQL legacy owners and respects database revocation across restart',()=>{
+      const aliceRoles=service.db.user(aliceId).roleIds
+      const bobRoles=service.db.user(bobId).roleIds
+      service.db.atomic(()=>{
+        service.db.run('DELETE FROM instance_owner_bootstrap WHERE id=1')
+        service.db.run('DELETE FROM instance_owners WHERE userId=?',aliceId)
+        service.db.run("INSERT INTO roles VALUES('owner','Old owner','#abcdef',1000000,'[]','[]',1)")
+        service.db.run("INSERT INTO membership VALUES(?,'owner'),(?,'owner')",aliceId,bobId)
+      })
+      const migrated=new Store(service.db.config)
+      try{
+        expect(migrated.user(aliceId)).toMatchObject({isOwner:true,roleIds:aliceRoles})
+        expect(migrated.user(bobId)).toMatchObject({isOwner:true,roleIds:bobRoles})
+        expect(migrated.one("SELECT id FROM roles WHERE id='owner'")).toBeNull()
+        migrated.run('DELETE FROM instance_owners WHERE userId=?',bobId)
+      }finally{migrated.db.close()}
+      const restarted=new Store(service.db.config)
+      try{
+        expect(restarted.user(aliceId).isOwner).toBe(true)
+        expect(restarted.user(bobId)).toMatchObject({isOwner:false,roleIds:bobRoles})
+      }finally{restarted.db.close()}
     })
 
     test('findTopLevelKeyword ignores parenthesized keywords when rewriting INSERT OR IGNORE',()=>{

@@ -42,6 +42,8 @@ const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v
 
 const end = computed(() => round2(clamp(props.start + props.seconds, props.start, props.duration)))
 const maxStart = computed(() => Math.max(0, Math.floor((props.duration - MIN_CLIP) * 100) / 100))
+const minAnimatedStart = computed(() => Math.max(0, round2(end.value - MAX_CLIP)))
+const maxAnimatedStart = computed(() => Math.min(maxStart.value, Math.max(0, round2(end.value - MIN_CLIP))))
 const minEnd = computed(() => round2(Math.min(props.duration, props.start + MIN_CLIP)))
 const maxEnd = computed(() => round2(Math.min(props.duration, props.start + MAX_CLIP)))
 const stepSize = computed(() => {
@@ -186,7 +188,7 @@ function applyDrag(clientX: number, final: boolean) {
 }
 
 function beginDrag(mode: DragMode, e: PointerEvent) {
-  if (props.disabled || props.duration <= 0 || e.button !== 0) return
+  if (props.disabled || props.duration <= 0 || e.button !== 0 || activePointerId !== null) return
   e.preventDefault()
   e.stopPropagation()
   dragMode = mode
@@ -219,8 +221,8 @@ function onStartKey(e: KeyboardEvent) {
   let next = props.start
   if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = props.start - step
   else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = props.start + step
-  else if (e.key === 'Home') next = props.animated ? Math.max(0, end.value - MAX_CLIP) : 0
-  else if (e.key === 'End') next = props.animated ? Math.min(maxStart.value, Math.max(0, end.value - MIN_CLIP)) : maxStart.value
+  else if (e.key === 'Home') next = props.animated ? minAnimatedStart.value : 0
+  else if (e.key === 'End') next = props.animated ? maxAnimatedStart.value : maxStart.value
   else return
   e.preventDefault()
   if (!props.animated) {
@@ -229,7 +231,7 @@ function onStartKey(e: KeyboardEvent) {
     return
   }
   const fixed = end.value
-  const s = round2(clamp(next, Math.max(0, fixed - MAX_CLIP), Math.min(maxStart.value, Math.max(0, fixed - MIN_CLIP))))
+  const s = round2(clamp(next, minAnimatedStart.value, maxAnimatedStart.value))
   const len = round2(clamp(fixed - s, MIN_CLIP, Math.min(MAX_CLIP, props.duration - s)))
   emit('trimChange', s, len, s, true)
 }
@@ -383,12 +385,12 @@ onBeforeUnmount(() => {
 
           <div
             role="slider"
-            tabindex="0"
+            :tabindex="disabled ? -1 : 0"
             class="tl-handle tl-handle-start"
             :style="{ left: startPct + '%', zIndex: 5 }"
             aria-label="Начало фрагмента"
-            :aria-valuemin="0"
-            :aria-valuemax="maxStart"
+            :aria-valuemin="minAnimatedStart"
+            :aria-valuemax="maxAnimatedStart"
             :aria-valuenow="start"
             :aria-valuetext="start.toFixed(2) + ' с'"
             :aria-disabled="disabled"
@@ -401,7 +403,7 @@ onBeforeUnmount(() => {
 
           <div
             role="slider"
-            tabindex="0"
+            :tabindex="disabled ? -1 : 0"
             class="tl-handle tl-handle-end"
             :style="{ left: endPct + '%', zIndex: 5 }"
             aria-label="Конец фрагмента"
@@ -420,7 +422,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <div
             role="slider"
-            tabindex="0"
+            :tabindex="disabled ? -1 : 0"
             class="tl-frame-pin"
             :style="{ left: startPct + '%', zIndex: 5 }"
             aria-label="Начало фрагмента"
@@ -439,7 +441,7 @@ onBeforeUnmount(() => {
 
         <div
           role="slider"
-          tabindex="0"
+          :tabindex="disabled ? -1 : 0"
           class="tl-playhead"
           :style="{ left: headPct + '%' }"
           aria-label="Курсор воспроизведения"

@@ -1,0 +1,313 @@
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.Graphics;
+using Windows.System;
+using Windows.UI.ViewManagement;
+
+namespace MediaChat;
+
+public sealed partial class MainWindow : Window
+{
+    private const int CompactWidth = 428;
+    private const int AccountHeight = 144;
+    private const int ConnectHeight = 196;
+    private const int SignInHeight = 244;
+    private const int PendingLoginHeight = 300;
+
+    private SettingsWindow settings;
+    private bool loginStartedHere;
+    private bool loginPendingHere;
+    private int fittedHeight;
+
+    internal DesktopController Controller { get; }
+    internal FrameworkElement InteractionRoot => ReadySettings?.Root ?? Shell;
+    internal WindowId InteractionWindowId => ReadySettings?.AppWindow.Id ?? AppWindow.Id;
+
+    private SettingsWindow ReadySettings => settings?.Root.XamlRoot != null ? settings : null;
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+
+    internal static double GetScale(Window window) => window.Content?.XamlRoot?.RasterizationScale ??
+        Math.Max(1, GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window)) / 96.0);
+
+    internal static int Scale(int value, double scale) => (int)Math.Ceiling(value * scale);
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Controller = new DesktopController(this);
+        Controller.PropertyChanged += ControllerChanged;
+        Address.Text = Controller.HasConfiguredOrigin ? Controller.Origin : string.Empty;
+        UpdateAddressTooltip();
+        UpdateAddressError();
+        ConfigureWindow();
+        RefreshVisibleState();
+        Closed += (_, _) =>
+        {
+            Controller.PropertyChanged -= ControllerChanged;
+            settings?.CloseFromMain();
+        };
+    }
+
+    private void ConfigureWindow()
+    {
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.IsResizable = false;
+            presenter.IsMaximizable = false;
+        }
+        if (ConfigureTitleBar(this, Shell, TitleArea, DragArea, LeftCaptionInset, RightCaptionInset))
+        {
+            FallbackSettings.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            AccountCard.Margin = new Thickness(0, 4, 36, 0);
+        }
+
+        FitStage(center: true);
+        Shell.Loaded += (_, _) =>
+        {
+            var root = Shell.XamlRoot;
+            var scale = root.RasterizationScale;
+            root.Changed += (_, _) =>
+            {
+                if (Math.Abs(scale - root.RasterizationScale) > 0.001)
+                {
+                    scale = root.RasterizationScale;
+                    FitStage(force: true);
+                }
+            };
+            if (!Controller.HasConfiguredOrigin) Address.Focus(FocusState.Programmatic);
+        };
+    }
+
+    internal static bool ConfigureTitleBar(Window window, FrameworkElement shell, FrameworkElement title,
+        FrameworkElement dragArea, ColumnDefinition leftInset, ColumnDefinition rightInset)
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported()) return false;
+        var titleBar = window.AppWindow.TitleBar;
+        window.ExtendsContentIntoTitleBar = true;
+        titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        title.Visibility = Visibility.Visible;
+        window.SetTitleBar(dragArea);
+        shell.ActualThemeChanged += (_, _) => UpdateColors();
+        shell.Loaded += (_, _) =>
+        {
+            shell.XamlRoot.Changed += (_, _) => UpdateInsets();
+            UpdateInsets();
+            UpdateColors();
+        };
+        window.AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidSizeChange || args.DidPresenterChange) UpdateInsets();
+        };
+        return true;
+
+        void UpdateInsets()
+        {
+            if (shell.XamlRoot is not { } root) return;
+            leftInset.Width = new GridLength(titleBar.LeftInset / root.RasterizationScale);
+            rightInset.Width = new GridLength(titleBar.RightInset / root.RasterizationScale);
+            if (titleBar.Height > 0) title.Height = titleBar.Height / root.RasterizationScale;
+        }
+
+        void UpdateColors()
+        {
+            var highContrast = new AccessibilitySettings().HighContrast;
+            titleBar.ButtonBackgroundColor = titleBar.ButtonInactiveBackgroundColor = highContrast ? null : Colors.Transparent;
+            titleBar.ButtonForegroundColor = highContrast ? null :
+                shell.ActualTheme == ElementTheme.Dark ? Colors.White : Colors.Black;
+            titleBar.ButtonInactiveForegroundColor = highContrast ? null : Colors.Gray;
+        }
+    }
+
+    private bool MatchesVerifiedAddress => Controller.ServerReady &&
+        !string.IsNullOrEmpty(Controller.Origin) &&
+        string.Equals(Address.Text, Controller.Origin, StringComparison.Ordinal);
+
+    private void UpdateAddressTooltip() =>
+        ToolTipService.SetToolTip(Address, string.IsNullOrWhiteSpace(Address.Text) ? null : Address.Text);
+
+    private int DesiredHeight() =>
+        Controller.IsAuthenticated ? AccountHeight :
+        loginStartedHere ? PendingLoginHeight :
+        MatchesVerifiedAddress ? SignInHeight : ConnectHeight;
+
+    private void FitStage(bool center = false, bool force = false)
+    {
+        var height = DesiredHeight();
+        if (height == fittedHeight && !force && !center) return;
+        fittedHeight = height;
+        var scale = GetScale(this);
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var size = new SizeInt32(Math.Min(Scale(CompactWidth, scale), area.Width), Math.Min(Scale(height, scale), area.Height));
+        AppWindow.Resize(size);
+        var position = AppWindow.Position;
+        var x = center ? area.X + (area.Width - size.Width) / 2 : Math.Clamp(position.X, area.X, area.X + area.Width - size.Width);
+        var y = center ? area.Y + (area.Height - size.Height) / 2 : Math.Clamp(position.Y, area.Y, area.Y + area.Height - size.Height);
+        if (position.X != x || position.Y != y) AppWindow.Move(new PointInt32(x, y));
+    }
+
+    private void ControllerChanged(object sender, PropertyChangedEventArgs args)
+    {
+        switch (args.PropertyName)
+        {
+            case nameof(DesktopController.Origin):
+                loginStartedHere = false;
+                Address.Text = Controller.Origin ?? string.Empty;
+                UpdateAddressError();
+                RefreshVisibleState();
+                break;
+            case nameof(DesktopController.ServerError):
+                UpdateAddressError();
+                if (AddressError.Visibility == Visibility.Visible && ReadySettings == null)
+                {
+                    Address.Focus(FocusState.Programmatic);
+                    Announce(AddressError);
+                }
+                break;
+            case nameof(DesktopController.Status):
+                if (loginPendingHere)
+                {
+                    StatusText.Text = Controller.Status;
+                    Announce(StatusText);
+                }
+                break;
+            case nameof(DesktopController.IsBusy):
+            case nameof(DesktopController.ServerReady):
+            case nameof(DesktopController.IsAuthenticated):
+            case nameof(DesktopController.CanApplyOrigin):
+                RefreshVisibleState();
+                break;
+            case nameof(DesktopController.ConnectionStatus):
+                RefreshConnectionState();
+                Announce(ConnectionState);
+                break;
+            case nameof(DesktopController.IsGameRunning):
+                RefreshGameRunning();
+                Announce(GameRunningIndicator);
+                break;
+        }
+    }
+
+    internal static void Announce(TextBlock status)
+    {
+        if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            FrameworkElementAutomationPeer.CreatePeerForElement(status)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    private void RefreshVisibleState()
+    {
+        var signedIn = Controller.IsAuthenticated;
+        if (signedIn) loginStartedHere = false;
+        Onboarding.Visibility = signedIn ? Visibility.Collapsed : Visibility.Visible;
+        AccountCard.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        SignIn.Visibility = MatchesVerifiedAddress ? Visibility.Visible : Visibility.Collapsed;
+        SignInFeedback.Visibility = loginStartedHere ? Visibility.Visible : Visibility.Collapsed;
+        var busy = loginPendingHere && Controller.IsBusy;
+        LoginActivity.IsActive = busy;
+        LoginActivity.Visibility = CancelOperation.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        RefreshConnectionState();
+        RefreshGameRunning();
+        UpdateApply();
+        FitStage();
+    }
+
+    private void RefreshGameRunning() =>
+        GameRunningIndicator.Visibility = Controller.IsGameRunning ? Visibility.Visible : Visibility.Collapsed;
+
+    private void RefreshConnectionState()
+    {
+        var verified = MatchesVerifiedAddress && Controller.CanApplyOrigin;
+        VerifiedMark.Visibility = verified ? Visibility.Visible : Visibility.Collapsed;
+        ConnectionState.Text = verified ? "Сервер проверен" :
+            Controller.CanApplyOrigin || string.IsNullOrEmpty(Controller.ConnectionStatus) ?
+                "Сервер не подключен" : Controller.ConnectionStatus;
+        var showServerLink = verified && AddressError.Visibility != Visibility.Visible;
+        ConnectionStateColumn.Width = showServerLink ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        ServerLinkColumn.Width = showServerLink ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        ServerLink.Location = showServerLink ? Controller.Origin : string.Empty;
+        ServerLink.Visibility = showServerLink ? Visibility.Visible : Visibility.Collapsed;
+        ConnectionFeedback.Visibility = AddressError.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateAddressError()
+    {
+        AddressError.Text = Controller.ServerError;
+        AddressError.Visibility = string.IsNullOrEmpty(Controller.ServerError) ? Visibility.Collapsed : Visibility.Visible;
+        RefreshConnectionState();
+    }
+
+    private void UpdateApply() =>
+        ApplyServer.IsEnabled = Controller.CanApplyOrigin && !string.IsNullOrWhiteSpace(Address.Text) && !MatchesVerifiedAddress;
+
+    private void AddressChanged(object sender, TextChangedEventArgs args)
+    {
+        if (Controller == null) return;
+        if (!loginPendingHere) loginStartedHere = false;
+        AddressError.Visibility = Visibility.Collapsed;
+        UpdateAddressTooltip();
+        RefreshVisibleState();
+    }
+
+    private async void AddressKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != VirtualKey.Enter) return;
+        args.Handled = true;
+        if (ApplyServer.IsEnabled) await Controller.ApplyOriginAsync(Address.Text);
+    }
+
+    private async void ApplyAddress(object sender, RoutedEventArgs args) => await Controller.ApplyOriginAsync(Address.Text);
+
+    private async void Authenticate(object sender, RoutedEventArgs args)
+    {
+        if (!MatchesVerifiedAddress || !Controller.IsReady) return;
+        loginStartedHere = loginPendingHere = true;
+        RefreshVisibleState();
+        try { await Controller.AuthenticateAsync(); }
+        finally
+        {
+            loginPendingHere = false;
+            RefreshVisibleState();
+        }
+    }
+
+    private void Cancel(object sender, RoutedEventArgs args) => Controller.Cancel();
+    private void OpenSettings(object sender, RoutedEventArgs args) => ShowSettings();
+
+    internal void ShowSettings()
+    {
+        if (settings != null)
+        {
+            settings.Restore();
+            return;
+        }
+        if (!Controller.IsReady) return;
+
+        var current = new SettingsWindow(this);
+        settings = current;
+        current.Closed += (_, _) =>
+        {
+            if (settings != current) return;
+            settings = null;
+            Controller.SettingsOpen = false;
+        };
+        current.Root.Loaded += (_, _) => MarkSettingsOpen();
+        current.Activate();
+        MarkSettingsOpen();
+
+        void MarkSettingsOpen()
+        {
+            if (ReadySettings == current && !Controller.SettingsOpen) Controller.SettingsOpen = true;
+        }
+    }
+}

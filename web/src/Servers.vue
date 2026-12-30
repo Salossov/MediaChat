@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Activity, Plus, RefreshCw, Server, Settings2, Trash2, Users, X } from 'lucide-vue-next'
+import { Plus, RefreshCw, Settings2, Trash2, X } from 'lucide-vue-next'
 import { errorText, get, post } from './api'
 
 type ServerSettings = {
@@ -55,6 +55,7 @@ type ServerDraft = {
 
 const list = ref<AdminServer[]>([])
 const loading = ref(true)
+const refreshing = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -109,16 +110,19 @@ function startCreate() {
   draft.value = blankDraft()
 }
 
-async function load(quiet = false) {
-  if (!quiet) loading.value = true
-  error.value = ''
+async function load(quiet = false, fromPoll = false) {
+  if (quiet) refreshing.value = true
+  else loading.value = true
+  if (!fromPoll) error.value = ''
   try {
     const res = await get<{ servers: AdminServer[] }>('/api/admin/servers')
     list.value = res.servers
+    if (fromPoll) error.value = ''
   } catch (cause) {
-    error.value = errorText(cause)
+    if (!fromPoll) error.value = errorText(cause)
   } finally {
     loading.value = false
+    refreshing.value = false
   }
 }
 
@@ -161,6 +165,7 @@ async function toggleEnabled(item: AdminServer) {
   if (busy.value) return
   busy.value = true
   error.value = ''
+  notice.value = ''
   try {
     await post('/api/admin/servers', { id: item.id, enabled: !item.enabled })
     notice.value = !item.enabled ? `Сервер ${item.name} включен` : `Сервер ${item.name} отключен`
@@ -176,6 +181,7 @@ async function removeServer(item: AdminServer) {
   if (busy.value) return
   busy.value = true
   error.value = ''
+  notice.value = ''
   try {
     await post(`/api/admin/servers/${encodeURIComponent(item.id)}/delete`)
     confirmDeleteId.value = ''
@@ -202,9 +208,9 @@ function statusClass(item: AdminServer) {
 }
 
 function formatHeartbeat(ts: number) {
-  if (!ts) return 'Сигнала еще не было'
+  if (!ts) return 'Сигнала не было'
   const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000))
-  if (diffSec < 60) return `${diffSec} сек назад`
+  if (diffSec < 60) return `${diffSec} с назад`
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} мин назад`
   return new Date(ts).toLocaleString('ru', { dateStyle: 'short', timeStyle: 'short' })
 }
@@ -212,7 +218,7 @@ function formatHeartbeat(ts: number) {
 onMounted(() => {
   void load()
   pollTimer = window.setInterval(() => {
-    if (!draft.value && !busy.value) void load(true)
+    if (!draft.value && !busy.value) void load(true, true)
   }, 15_000)
 })
 
@@ -222,19 +228,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="srv-admin" aria-label="Реестр игровых серверов">
-    <div class="srv-head">
+  <section class="admin-panel srv-admin" aria-label="Игровые серверы">
+    <div class="admin-heading">
       <div>
-        <h2>Игровые серверы</h2>
-        <p>Реестр серверов Minecraft, контроль сигналов, статусы и параметры сбора статистики.</p>
+        <h2>Серверы</h2>
+        <p>Контроль сигналов и параметров статистики Minecraft</p>
       </div>
       <div class="srv-head-actions">
-        <button class="srv-btn quiet" type="button" :disabled="loading || busy" @click="load()">
-          <RefreshCw :size="16" />
+        <button class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="loading || refreshing || busy" @click="load(true)">
+          <RefreshCw :size="14" :class="{ 'adm-spin': refreshing }" aria-hidden="true" />
           Обновить
         </button>
-        <button class="srv-btn" type="button" :disabled="busy" @click="startCreate">
-          <Plus :size="16" />
+        <button class="admin-button admin-button-small" type="button" :disabled="busy" @click="startCreate">
+          <Plus :size="14" aria-hidden="true" />
           Добавить сервер
         </button>
       </div>
@@ -242,87 +248,93 @@ onBeforeUnmount(() => {
 
     <div class="srv-summary">
       <article class="srv-kpi">
-        <Server :size="18" aria-hidden="true" />
-        <div><strong>{{ list.length }}</strong><span>В реестре</span></div>
+        <span>В реестре</span>
+        <strong>{{ list.length }}</strong>
       </article>
       <article class="srv-kpi">
-        <Activity :size="18" aria-hidden="true" />
-        <div><strong>{{ onlineServers }}</strong><span>Онлайн сейчас</span></div>
+        <span>Онлайн сейчас</span>
+        <strong>{{ onlineServers }}</strong>
       </article>
       <article class="srv-kpi">
-        <Users :size="18" aria-hidden="true" />
-        <div><strong>{{ totalPlayers }}</strong><span>Игроков в сети</span></div>
+        <span>Игроков в сети</span>
+        <strong>{{ totalPlayers }}</strong>
       </article>
     </div>
 
-    <div v-if="error" class="srv-alert" role="alert">
+    <div v-if="error" class="admin-alert" role="alert">
       <span>{{ error }}</span>
-      <button type="button" class="srv-icon-btn" aria-label="Скрыть ошибку" @click="error = ''"><X :size="15" /></button>
+      <button type="button" class="admin-icon-button" aria-label="Скрыть ошибку" @click="error = ''">
+        <X :size="14" />
+      </button>
     </div>
-    <div v-if="notice" class="srv-notice" role="status">
+    <div v-if="notice" class="admin-notice" role="status">
       <span>{{ notice }}</span>
-      <button type="button" class="srv-icon-btn" aria-label="Скрыть уведомление" @click="notice = ''"><X :size="15" /></button>
+      <button type="button" class="admin-icon-button" aria-label="Скрыть уведомление" @click="notice = ''">
+        <X :size="14" />
+      </button>
     </div>
 
     <form v-if="draft" class="srv-editor" @submit.prevent="save">
-      <div class="srv-editor-head">
-        <h3>{{ draft.isNew ? 'Новый сервер' : `Настройки сервера ${draft.id}` }}</h3>
-        <button type="button" class="srv-icon-btn" aria-label="Закрыть форму" @click="draft = null"><X :size="17" /></button>
+      <div class="admin-editor-head">
+        <h3>{{ draft.isNew ? 'Новый сервер' : `Сервер ${draft.id}` }}</h3>
+        <button type="button" class="admin-icon-button" aria-label="Закрыть форму" @click="draft = null">
+          <X :size="16" />
+        </button>
       </div>
 
       <div class="srv-form-grid">
-        <label class="srv-field">
-          <span>Идентификатор (MEDIA_CHAT_SERVER_ID)</span>
+        <label class="admin-field">
+          Идентификатор (MEDIA_CHAT_SERVER_ID)
           <input v-model.trim="draft.id" :readonly="!draft.isNew" required maxlength="48" pattern="[a-z0-9][a-z0-9_-]{0,47}" placeholder="main">
         </label>
-        <label class="srv-field">
-          <span>Название</span>
+        <label class="admin-field">
+          Название
           <input v-model.trim="draft.name" required maxlength="64" placeholder="Основной сервер">
         </label>
-        <label class="srv-field">
-          <span>Адрес (host:port)</span>
+        <label class="admin-field">
+          Адрес (host:port)
           <input v-model.trim="draft.address" required maxlength="255" placeholder="play.example.org:25565">
         </label>
-        <label class="srv-field">
-          <span>Порядок сортировки</span>
+        <label class="admin-field">
+          Порядок сортировки
           <input v-model.number="draft.sortOrder" type="number" min="-1000" max="10000" step="1">
         </label>
-        <label class="srv-field srv-span-2">
-          <span>Описание</span>
-          <input v-model.trim="draft.description" maxlength="240" placeholder="Выживание 1.21.1 для друзей">
+        <label class="admin-field srv-span-2">
+          Описание
+          <input v-model.trim="draft.description" maxlength="240" placeholder="Выживание 1.21.1">
         </label>
-        <label class="srv-field srv-span-2">
-          <span>Сообщение сервера (MOTD)</span>
+        <label class="admin-field srv-span-2">
+          Сообщение сервера (MOTD)
           <input v-model.trim="draft.motd" maxlength="160" placeholder="Добро пожаловать в MediaChat">
         </label>
-        <label class="srv-field">
-          <span>Лимит игроков</span>
+        <label class="admin-field">
+          Лимит игроков
           <input v-model.number="draft.maxPlayers" type="number" min="1" max="1000" step="1" required>
         </label>
-        <label class="srv-field">
-          <span>Интервал сигнала (сек)</span>
+        <label class="admin-field">
+          Интервал сигнала, с
           <input v-model.number="draft.heartbeatIntervalSec" type="number" min="5" max="120" step="1" required>
         </label>
       </div>
 
       <div class="srv-checks">
-        <label><input v-model="draft.enabled" type="checkbox">Сервер включен</label>
-        <label><input v-model="draft.publicVisible" type="checkbox">Показывать игрокам</label>
-        <label><input v-model="draft.maintenance" type="checkbox">Режим обслуживания</label>
-        <label><input v-model="draft.trackStats" type="checkbox">Собирать статистику</label>
-        <label><input v-model="draft.trackAchievements" type="checkbox">Собирать достижения</label>
+        <label class="admin-check"><input v-model="draft.enabled" type="checkbox">Сервер включен</label>
+        <label class="admin-check"><input v-model="draft.publicVisible" type="checkbox">Показывать игрокам</label>
+        <label class="admin-check"><input v-model="draft.maintenance" type="checkbox">Режим обслуживания</label>
+        <label class="admin-check"><input v-model="draft.trackStats" type="checkbox">Собирать статистику</label>
+        <label class="admin-check"><input v-model="draft.trackAchievements" type="checkbox">Собирать достижения</label>
       </div>
 
-      <div class="srv-editor-actions">
-        <button class="srv-btn quiet" type="button" @click="draft = null">Отмена</button>
-        <button class="srv-btn" type="submit" :disabled="busy">Сохранить</button>
+      <div class="admin-editor-actions">
+        <button class="admin-button admin-button-quiet admin-button-small" type="button" @click="draft = null">Отмена</button>
+        <button class="admin-button admin-button-small" type="submit" :disabled="busy">Сохранить</button>
       </div>
     </form>
 
-    <div v-if="loading" class="srv-empty" role="status">Загружаем серверы...</div>
-    <div v-else-if="!list.length" class="srv-empty">
-      <p>Серверы еще не добавлены.</p>
-      <p class="srv-muted">Добавьте сервер с тем же идентификатором, что указан в переменной <code>MEDIA_CHAT_SERVER_ID</code> на сервере Minecraft.</p>
+    <div v-if="loading" class="admin-state" role="status">Загрузка серверов…</div>
+    <div v-else-if="!list.length" class="admin-empty">
+      <span>Серверы еще не добавлены</span>
+      <span class="admin-hint">Идентификатор должен совпадать с <code>MEDIA_CHAT_SERVER_ID</code> на сервере Minecraft</span>
     </div>
     <div v-else class="srv-list">
       <article v-for="item in list" :key="item.id" class="srv-card">
@@ -331,10 +343,12 @@ onBeforeUnmount(() => {
             <span class="srv-status-dot" :class="statusClass(item)" aria-hidden="true"></span>
             <h3>{{ item.name }}</h3>
             <code class="srv-id">{{ item.id }}</code>
-            <span class="srv-chip" :class="statusClass(item)">{{ statusLabel(item) }}</span>
+            <span class="adm-chip" :class="item.maintenance ? 'warn' : item.online && item.enabled ? 'accent' : item.enabled ? 'danger' : ''">
+              {{ statusLabel(item) }}
+            </span>
           </div>
           <div class="srv-card-meta">
-            <span>{{ item.address }}</span>
+            <span class="adm-mono">{{ item.address }}</span>
             <span v-if="item.version">Minecraft {{ item.version }}</span>
           </div>
         </div>
@@ -357,7 +371,7 @@ onBeforeUnmount(() => {
           </div>
           <div>
             <small>MSPT</small>
-            <strong>{{ item.online ? item.mspt.toFixed(1) + ' мс' : '0.0 мс' }}</strong>
+            <strong>{{ item.online ? `${item.mspt.toFixed(1)} мс` : '0.0 мс' }}</strong>
           </div>
           <div>
             <small>Последний сигнал</small>
@@ -366,82 +380,59 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="srv-flags">
-          <span class="srv-flag" :class="{ on: item.settings.publicVisible }">Публичный</span>
-          <span class="srv-flag" :class="{ on: item.settings.trackStats }">Статистика</span>
-          <span class="srv-flag" :class="{ on: item.settings.trackAchievements }">Достижения</span>
-          <span class="srv-flag">Сигнал раз в {{ item.settings.heartbeatIntervalSec }} с</span>
+          <span class="adm-chip" :class="{ accent: item.settings.publicVisible }">Публичный</span>
+          <span class="adm-chip" :class="{ accent: item.settings.trackStats }">Статистика</span>
+          <span class="adm-chip" :class="{ accent: item.settings.trackAchievements }">Достижения</span>
+          <span class="adm-chip">Сигнал каждые {{ item.settings.heartbeatIntervalSec }} с</span>
         </div>
 
         <div class="srv-actions">
-          <button class="srv-btn quiet small" type="button" :disabled="busy" @click="editServer(item)">
-            <Settings2 :size="15" />
+          <button class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="busy" @click="editServer(item)">
+            <Settings2 :size="14" aria-hidden="true" />
             Настроить
           </button>
-          <button class="srv-btn quiet small" type="button" :disabled="busy" @click="toggleEnabled(item)">
+          <button class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="busy" @click="toggleEnabled(item)">
             {{ item.enabled ? 'Отключить' : 'Включить' }}
           </button>
           <template v-if="confirmDeleteId === item.id">
-            <button class="srv-btn danger small" type="button" :disabled="busy" @click="removeServer(item)">Подтвердить удаление</button>
-            <button class="srv-btn quiet small" type="button" :disabled="busy" @click="confirmDeleteId = ''">Отмена</button>
+            <button class="admin-button admin-button-danger admin-button-small" type="button" :disabled="busy" @click="removeServer(item)">
+              Подтвердить
+            </button>
+            <button class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="busy" @click="confirmDeleteId = ''">
+              Отмена
+            </button>
           </template>
-          <button v-else class="srv-btn danger-outline small" type="button" :disabled="busy" @click="confirmDeleteId = item.id">
-            <Trash2 :size="15" />
+          <button v-else class="admin-button admin-button-danger admin-button-small" type="button" :disabled="busy" @click="confirmDeleteId = item.id">
+            <Trash2 :size="14" aria-hidden="true" />
             Удалить
           </button>
         </div>
       </article>
     </div>
 
-    <p class="srv-hint">
-      Игровой сервер использует переменные окружения <code>MEDIA_CHAT_URL</code>, <code>MEDIA_CHAT_SERVER_KEY</code> и <code>MEDIA_CHAT_SERVER_ID</code>.
+    <p class="admin-hint srv-env-hint">
+      Переменные игрового сервера: <code>MEDIA_CHAT_URL</code>, <code>MEDIA_CHAT_SERVER_KEY</code>, <code>MEDIA_CHAT_SERVER_ID</code>
     </p>
   </section>
 </template>
 
 <style scoped>
 .srv-admin {
-  display: grid;
-  gap: 18px;
-  min-width: 0;
-  color: var(--text);
+  gap: 16px;
 }
 
-.srv-head,
 .srv-head-actions,
-.srv-editor-head,
-.srv-editor-actions,
 .srv-card-top,
 .srv-card-title,
-.srv-actions,
-.srv-alert,
-.srv-notice {
+.srv-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 
-.srv-head,
-.srv-editor-head,
-.srv-card-top,
-.srv-alert,
-.srv-notice {
+.srv-card-top {
   justify-content: space-between;
-}
-
-.srv-head {
-  align-items: flex-end;
   flex-wrap: wrap;
-}
-
-.srv-head h2 {
-  margin: 0 0 6px;
-  font-size: 22px;
-}
-
-.srv-head p {
-  margin: 0;
-  color: var(--dim);
-  font-size: 14px;
 }
 
 .srv-summary {
@@ -451,51 +442,40 @@ onBeforeUnmount(() => {
 }
 
 .srv-kpi {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 16px;
-  background: var(--well);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  color: var(--accent);
-}
-
-.srv-kpi div {
   display: grid;
-  gap: 2px;
-}
-
-.srv-kpi strong {
-  color: var(--text);
-  font-size: 22px;
-  line-height: 1.1;
+  gap: 4px;
+  padding: 16px 20px;
+  background: var(--adm-bg-sunken);
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-md);
 }
 
 .srv-kpi span {
-  color: var(--dim);
+  color: var(--adm-text-3);
   font-size: 12px;
+}
+
+.srv-kpi strong {
+  color: var(--adm-text);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
 }
 
 .srv-editor,
 .srv-card {
   display: grid;
   gap: 14px;
-  padding: 18px;
-  background: var(--well);
-  border: 1px solid var(--line);
-  border-radius: 15px;
+  padding: 20px;
+  background: var(--adm-surface-raised);
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-md);
 }
 
-.srv-editor-head {
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-
-.srv-editor-head h3,
 .srv-card-title h3 {
-  margin: 0;
-  font-size: 17px;
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .srv-form-grid {
@@ -508,52 +488,10 @@ onBeforeUnmount(() => {
   grid-column: 1 / -1;
 }
 
-.srv-field {
-  display: grid;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--dim);
-}
-
-.srv-field input {
-  min-height: 40px;
-  padding: 8px 11px;
-  color: var(--text);
-  background: var(--night);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  font: inherit;
-}
-
-.srv-field input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
 .srv-checks {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px 18px;
-}
-
-.srv-checks label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.srv-checks input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--key);
-}
-
-.srv-editor-actions {
-  justify-content: flex-end;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
+  gap: 8px;
 }
 
 .srv-list {
@@ -563,243 +501,103 @@ onBeforeUnmount(() => {
 
 .srv-card-title {
   flex-wrap: wrap;
-  gap: 8px;
 }
 
 .srv-card-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  color: var(--dim);
-  font-size: 13px;
+  color: var(--adm-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .srv-status-dot {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
+  flex: none;
   border-radius: 50%;
-  background: #6b767a;
+  background: var(--adm-text-3);
 }
 
 .srv-status-dot.online {
-  background: var(--accent);
+  background: var(--adm-ok);
 }
 
 .srv-status-dot.maintenance {
-  background: #f3c46b;
+  background: var(--adm-warn);
 }
 
 .srv-status-dot.offline {
-  background: #df7784;
+  background: var(--adm-danger);
 }
 
 .srv-id {
-  padding: 2px 7px;
-  color: var(--dim);
-  background: var(--night);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  font-size: 12px;
-}
-
-.srv-chip {
-  padding: 3px 9px;
-  border-radius: 99px;
+  padding: 2px 6px;
+  color: var(--adm-text-2);
+  background: var(--adm-bg-sunken);
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-xs);
   font-size: 11px;
-  font-weight: 600;
-  background: #2b3539;
-  color: var(--dim);
-}
-
-.srv-chip.online {
-  background: var(--active);
-  color: var(--accent);
-}
-
-.srv-chip.maintenance {
-  background: #46371c;
-  color: #f6cf7c;
-}
-
-.srv-chip.offline {
-  background: #42252d;
-  color: #f4a4b0;
 }
 
 .srv-desc,
 .srv-motd {
-  margin: 0;
+  color: var(--adm-text-2);
   font-size: 13px;
-  color: var(--dim);
 }
 
 .srv-motd {
-  padding: 8px 11px;
-  border-left: 2px solid var(--accent);
-  background: var(--night);
-  border-radius: 0 8px 8px 0;
-  color: var(--text);
+  padding: 8px 12px;
+  background: var(--adm-bg-sunken);
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-sm);
+  color: var(--adm-text);
 }
 
 .srv-metrics {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
   padding: 12px 0;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
+  border-top: 1px solid var(--adm-line);
+  border-bottom: 1px solid var(--adm-line);
 }
 
 .srv-metrics div {
   display: grid;
-  gap: 3px;
+  gap: 2px;
 }
 
 .srv-metrics small {
-  color: var(--dim);
+  color: var(--adm-text-3);
   font-size: 11px;
 }
 
 .srv-metrics strong {
-  font-size: 14px;
-  color: var(--text);
+  color: var(--adm-text);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
-.srv-flags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.srv-flag {
-  padding: 3px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  color: var(--dim);
-  font-size: 12px;
-}
-
-.srv-flag.on {
-  border-color: #2f5b4d;
-  background: #1a352e;
-  color: var(--accent);
-}
-
+.srv-flags,
 .srv-actions {
   flex-wrap: wrap;
 }
 
-.srv-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-height: 40px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 9px;
-  color: var(--ink);
-  background: var(--accent);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
+.srv-flags {
+  display: flex;
+  gap: 6px;
 }
 
-.srv-btn:hover:enabled {
-  background: #acf1d7;
-}
-
-.srv-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.srv-btn.small {
-  min-height: 34px;
-  padding: 0 11px;
-  font-size: 12px;
-}
-
-.srv-btn.quiet {
-  color: var(--text);
-  background: var(--night);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-
-.srv-btn.quiet:hover:enabled {
-  background: #273035;
-}
-
-.srv-btn.danger {
-  color: #ffe3e7;
-  background: #6c2a3a;
-}
-
-.srv-btn.danger-outline {
-  color: #f4a4b0;
-  background: transparent;
-  box-shadow: inset 0 0 0 1px #6c3643;
-}
-
-.srv-btn.danger-outline:hover:enabled {
-  background: #42252d;
-}
-
-.srv-icon-btn {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 0;
-  border-radius: 7px;
-  color: inherit;
-  background: transparent;
-  cursor: pointer;
-}
-
-.srv-alert,
-.srv-notice {
-  padding: 10px 14px;
-  border-radius: 10px;
-  font-size: 13px;
-}
-
-.srv-alert {
-  color: #ffd7dd;
-  background: #552532;
-  border: 1px solid #8a4152;
-}
-
-.srv-notice {
-  color: #d5f9e9;
-  background: #173a32;
-  border: 1px solid #2e6353;
-}
-
-.srv-empty {
-  padding: 28px;
-  text-align: center;
-  color: var(--dim);
-  background: var(--well);
-  border: 1px dashed var(--line);
-  border-radius: 14px;
-}
-
-.srv-muted,
-.srv-hint {
-  margin: 0;
-  color: var(--dim);
-  font-size: 12px;
-}
-
-.srv-hint code,
-.srv-muted code {
+.srv-env-hint code {
   padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--night);
-  border: 1px solid var(--line);
-  color: var(--text);
+  border-radius: 4px;
+  background: var(--adm-bg-sunken);
+  border: 1px solid var(--adm-line);
+  color: var(--adm-text-2);
+  font-size: 11px;
 }
 
 @media (max-width: 820px) {
@@ -808,11 +606,17 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 620px) {
+@media (max-width: 640px) {
   .srv-summary,
   .srv-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .srv-editor,
+  .srv-card {
+    padding: 16px;
+  }
+
   .srv-card-top {
     flex-direction: column;
     align-items: flex-start;

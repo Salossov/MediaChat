@@ -2,7 +2,8 @@ import {actor,check,json,now,session,Store,uuid,type Routes} from './core'
 import {notify} from './community'
 
 const metricKeys=['fps','frameMs','pingMs','cpuPercent','jvmUsedMb','jvmMaxMb','startupMs','joinMs'] as const
-type MetricKey=typeof metricKeys[number]
+const desktopMetricKeys=['cpuPercent','desktopWorkingSetMb','logicalCpuCount','physicalRamMb','osMajor','osBuild'] as const
+type MetricKey=(typeof metricKeys|typeof desktopMetricKeys)[number]
 type Sample={version:string,session:string,at?:string,values:Partial<Record<MetricKey,number>>,errors?:string[]}
 type PolicyRow={
   enabled:number
@@ -22,11 +23,15 @@ type AlertRow={
   createdAt:string
 }
 const categories=['mixin','memory','class_missing','network','other'] as const
+const desktopVersionPrefix='MediaChat Windows '
 const maxPerUserBurst=10
 const userBurstWindowMs=60_000
 
 function maxMetricValue(key:MetricKey){
   if(key==='cpuPercent')return 100
+  if(key==='desktopWorkingSetMb'||key==='physicalRamMb')return 268_435_456
+  if(key==='logicalCpuCount')return 4096
+  if(key==='osMajor')return 255
   return 1_000_000
 }
 
@@ -94,12 +99,12 @@ export function metrics(s:Store,route:Routes){
 
   route('GET','/api/metrics/policy',req=>{
     const me=actor(s,req)
-    check(me.roleIds.includes('owner'),'Только владелец может просматривать настройки диагностики.',403)
+    check(me.isOwner,'Только владелец может просматривать настройки диагностики.',403)
     return readPolicy(s)
   })
   route('POST','/api/metrics/policy',async req=>{
     const body=await json(req,4096),me=actor(s,req)
-    check(me.roleIds.includes('owner'),'Только владелец может изменять настройки диагностики.',403)
+    check(me.isOwner,'Только владелец может изменять настройки диагностики.',403)
     const current=readPolicy(s)
     const alertThresholdSessions=body.alertThresholdSessions===undefined?current.alertThresholdSessions:body.alertThresholdSessions
     const alertWindowMinutes=body.alertWindowMinutes===undefined?current.alertWindowMinutes:body.alertWindowMinutes
@@ -134,19 +139,34 @@ export function metrics(s:Store,route:Routes){
       updatedAt
     }
   })
-  route('POST','/api/metrics/sample',async req=>{
-    const me=actor(s,req,undefined,'game')
+  function identify(req:Request){
+    const sess=session(s,req)
+    check(sess.kind==='game'||sess.kind==='desktop','Этот сеанс не подходит для операции.',403)
+    const desktop=sess.kind==='desktop'
+    const me=desktop?s.user(sess.userId):s.gameUser(sess.userId)
+    return {userId:me.id,desktop}
+  }
+
+  function storeSample({userId,desktop}:ReturnType<typeof identify>,input:unknown){
     const policy=readPolicy(s)
     check(policy.enabled,'Диагностика отключена.',403)
-    const body=await json(req,8192) as unknown as Sample
+    check(input&&typeof input==='object'&&!Array.isArray(input),'Некорректный набор показателей.')
+    const body=input as Sample
     check(typeof body.version==='string'&&/^[\w.+-]{1,48}$/.test(body.version),'Некорректная версия сборки.')
     check(typeof body.session==='string'&&/^[a-f0-9-]{36}$/i.test(body.session),'Некорректный сеанс.')
     check(body.values&&typeof body.values==='object'&&!Array.isArray(body.values),'Некорректные показатели.')
+    const keys=desktop?desktopMetricKeys:metricKeys
+    if(desktop){
+      check(Object.keys(body.values).every(key=>(desktopMetricKeys as readonly string[]).includes(key))&&
+        (body.errors===undefined||Array.isArray(body.errors)&&body.errors.length===0),
+        'Клиент Windows передает только параметры устройства и своего процесса.')
+    }
     const values:Partial<Record<MetricKey,number>>={}
-    for(const key of metricKeys){
+    for(const key of keys){
       const value=body.values[key]
       if(value===undefined)continue
       check(typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=maxMetricValue(key),'Некорректный показатель.')
+      if(desktop&&key!=='cpuPercent')check(Number.isSafeInteger(value)&&value>0,'Некорректный параметр устройства.')
       values[key]=Math.round(value*100)/100
     }
     check(Object.keys(values).length>0,'Нет показателей для сохранения.')
@@ -157,17 +177,17 @@ export function metrics(s:Store,route:Routes){
     const createdAt=new Date(nowMs).toISOString()
     const previous=s.one<{createdAt:string}>(
       'SELECT createdAt FROM metrics_samples WHERE userId=? AND session=? ORDER BY createdAt DESC LIMIT 1',
-      me.id,body.session
+      userId,body.session
     )
     check(!previous||nowMs-Date.parse(previous.createdAt)>=policy.intervalSeconds*1000,'Слишком частая отправка показателей.',429)
     const burstCutoff=new Date(nowMs-userBurstWindowMs).toISOString()
     const burst=s.one<{cnt:number}>(
       'SELECT count(*) AS cnt FROM metrics_samples WHERE userId=? AND createdAt>=?',
-      me.id,burstCutoff
+      userId,burstCutoff
     )
     check(!burst||Number(burst.cnt)<maxPerUserBurst,'Превышен лимит отправки показателей.',429)
     s.run('INSERT INTO metrics_samples(id,userId,version,session,createdAt,valuesJson,errorsJson) VALUES(?,?,?,?,?,?,?)',
-      uuid(),me.id,body.version,body.session,createdAt,JSON.stringify(values),JSON.stringify(errors))
+      uuid(),userId,desktop?desktopVersionPrefix+body.version:body.version,body.session,createdAt,JSON.stringify(values),JSON.stringify(errors))
     pruneExpired(s,policy.retentionDays,nowMs)
 
     if(errors.length>0){
@@ -199,12 +219,18 @@ export function metrics(s:Store,route:Routes){
           'INSERT INTO metrics_alerts(id,version,category,affectedSessions,windowMinutes,createdAt) VALUES(?,?,?,?,?,?)',
           uuid(),body.version,category,affectedCount,policy.alertWindowMinutes,createdAt
         )
-        if(!owners)owners=s.all<{userId:string}>("SELECT DISTINCT userId FROM membership WHERE roleId='owner'")
+        if(!owners)owners=s.all<{userId:string}>('SELECT userId FROM instance_owners')
         const message=`Диагностика: версия ${body.version}, категория ${category} затронула ${affectedCount} сеансов за ${policy.alertWindowMinutes} мин.`
         for(const owner of owners)notify(s,owner.userId,'metrics.alert',message)
       }
     }
     return {ok:true}
+  }
+
+  route('POST','/api/metrics/sample',async req=>{
+    const sender=identify(req)
+    check(!sender.desktop,'Клиент Windows передает показатели через WebSocket.',403)
+    return storeSample(sender,await json(req,8192))
   })
   route('GET','/api/metrics/config',req=>{
     const sess=session(s,req)
@@ -215,7 +241,7 @@ export function metrics(s:Store,route:Routes){
   })
   route('GET','/api/admin/metrics',req=>{
     const me=actor(s,req)
-    check(me.roleIds.includes('owner'),'Только владелец может просматривать диагностику.',403)
+    check(me.isOwner,'Только владелец может просматривать диагностику.',403)
     const policy=readPolicy(s)
     const nowMs=Date.now()
     const retentionCutoff=new Date(nowMs-policy.retentionDays*86_400_000).toISOString()
@@ -233,6 +259,10 @@ export function metrics(s:Store,route:Routes){
       pingMs:number[]
       cpuPercent:number[]
       memoryMb:number[]
+      desktopWorkingSetMb:number[]
+      logicalCpuCount:number[]
+      physicalRamMb:number[]
+      osVersions:Set<string>
       startupMs:number[]
       joinMs:number[]
       errors:Record<string,number>
@@ -247,6 +277,7 @@ export function metrics(s:Store,route:Routes){
         g={
           version:sample.version,count:0,crashes:0,
           fps:[],frameMs:[],pingMs:[],cpuPercent:[],memoryMb:[],startupMs:[],joinMs:[],
+          desktopWorkingSetMb:[],logicalCpuCount:[],physicalRamMb:[],osVersions:new Set(),
           errors:{},sessions:new Set(),affectedSessions:new Set(),errorsBySessionWindow:new Map(),
           lastSampleAt:sample.createdAt
         }
@@ -259,10 +290,13 @@ export function metrics(s:Store,route:Routes){
       const v=JSON.parse(sample.valuesJson) as Partial<Record<MetricKey,number>>
       for(const [key,target] of [
         ['fps','fps'],['frameMs','frameMs'],['pingMs','pingMs'],['cpuPercent','cpuPercent'],
-        ['jvmUsedMb','memoryMb'],['startupMs','startupMs'],['joinMs','joinMs']
+        ['jvmUsedMb','memoryMb'],['startupMs','startupMs'],['joinMs','joinMs'],
+        ['desktopWorkingSetMb','desktopWorkingSetMb'],['logicalCpuCount','logicalCpuCount'],['physicalRamMb','physicalRamMb']
       ] as const){
         if(typeof v[key]==='number')g[target].push(v[key])
       }
+      if(typeof v.osMajor==='number'&&typeof v.osBuild==='number'&&g.osVersions.size<20)
+        g.osVersions.add(`${v.osMajor}.${v.osBuild}`)
       const inWindow=sample.createdAt>=windowCutoff
       for(const category of parseErrors(sample.errorsJson)){
         g.errors[category]=(g.errors[category]??0)+1
@@ -285,6 +319,7 @@ export function metrics(s:Store,route:Routes){
       }
       return {
         version:g.version,
+        client:g.version.startsWith(desktopVersionPrefix)?'desktop':'game',
         samples:g.count,
         crashes:g.crashes,
         distinctSessions:g.sessions.size,
@@ -294,6 +329,10 @@ export function metrics(s:Store,route:Routes){
         pingMs:avg(g.pingMs),
         cpuPercent:avg(g.cpuPercent),
         memoryMb:avg(g.memoryMb),
+        desktopWorkingSetMb:avg(g.desktopWorkingSetMb),
+        logicalCpuCount:avg(g.logicalCpuCount),
+        physicalRamMb:avg(g.physicalRamMb),
+        osVersions:[...g.osVersions],
         startupMs:avg(g.startupMs),
         joinMs:avg(g.joinMs),
         errors:g.errors,
@@ -318,4 +357,11 @@ export function metrics(s:Store,route:Routes){
       versions:result
     }
   })
+  return {
+    authorizeSocket(req:Request){
+      check(req.headers.has('authorization'),'Войдите в аккаунт.',401)
+      identify(req)
+    },
+    submitSocket(req:Request,input:unknown){return storeSample(identify(req),input)}
+  }
 }

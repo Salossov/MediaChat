@@ -32,7 +32,7 @@ function setup(serverKey='test-server-key'){
     const id=crypto.randomUUID(),token='tok-'+crypto.randomUUID()
     store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',id,name,name.toLowerCase()+'@example.test','unused')
     store.run("INSERT INTO membership VALUES(?,'everyone')",id)
-    if(isOwner)store.run("INSERT INTO membership VALUES(?,'owner')",id)
+    if(isOwner)store.run('INSERT INTO instance_owners(userId) VALUES(?)',id)
     store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(token),id,'web',Date.now()+600_000)
     if(profileId){
       store.run('INSERT INTO identities(userId,profileId,kind,createdAt) VALUES(?,?,?,?)',id,profileId,'licensed',new Date().toISOString())

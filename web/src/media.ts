@@ -31,7 +31,7 @@ export type Reply={
   playError?:string
 }
 export type Options={
-  size:number, format:'webp'|'png'|'avif', quality:number, start:number,
+  size:number, width?:number, height?:number, format:'webp'|'png'|'avif', quality:number, start:number,
   fill:boolean, animated:boolean, fps:number, seconds:number,
   zoom?:number, panX?:number, panY?:number, rotation?:number, flip?:boolean
 }

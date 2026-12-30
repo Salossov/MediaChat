@@ -173,7 +173,7 @@ function setupStore(withServers:boolean){
   events(store,route)
 
   store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',users.admin.id,users.admin.name,'admin@example.test','pw')
-  store.run("INSERT INTO membership(userId,roleId) VALUES(?,'owner')",users.admin.id)
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)',users.admin.id)
   store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(users.admin.web),users.admin.id,'web',Date.now()+60_000)
 
   for(const u of [users.alice,users.bob,users.carol,users.dave,users.eve]){

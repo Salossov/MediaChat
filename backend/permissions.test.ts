@@ -1,9 +1,11 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {Database} from 'bun:sqlite'
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {hash,Store,type Routes} from './core'
 import {administration} from './roles'
+import {minecraftPermissions,publishMinecraftPermissions} from './minecraft-permissions'
 
 const stores:Store[]=[]
 const dirs:string[]=[]
@@ -54,6 +56,51 @@ test('permission decisions follow Discord-style priority and same-level deny win
   const higherPriority=store.user('higher-player')
   expect(higherPriority.permissions).toContain('chat.send')
   expect(higherPriority.permissions).toContain('files.share')
+})
+
+test('allows and denies registered Minecraft nodes by assigned roles without giving the owner game privileges',async()=>{
+  const {store,addRole,addUser,call}=fixture()
+  addRole('manager',50,['roles.view','roles.manage','roles.assign'],[])
+  addRole('allow',10,[],[])
+  addRole('deny',10,[],[])
+  const manager=addUser('manager-user',['everyone','manager'])
+  const owner=addUser('owner-user',[])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  addUser('player',['everyone','allow','deny'])
+  const node='mediachat.command.check'
+  publishMinecraftPermissions(store,[node])
+  const set=(token:string,id:string,value:boolean|null,nodeName=node)=>
+    call('POST','/api/admin/roles/:id/minecraft',token,{node:nodeName,allowed:value},{id})
+  await expect(set(manager,'allow',true)).rejects.toMatchObject({status:403})
+  await expect(set(owner,'allow',true,'unknown.command')).rejects.toMatchObject({status:404})
+  await set(owner,'allow',true)
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:true})
+  await set(owner,'deny',false)
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:false})
+  expect(minecraftPermissions(store,store.gameUser('owner-user'))).toEqual({})
+  await expect(call('POST','/api/admin/users/:id',manager,{roleIds:['allow']},{id:'player'})).rejects.toMatchObject({status:403})
+  await set(owner,'deny',null)
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:true})
+})
+
+test('a gamemode rule overrides its parent in the same role and respects higher-priority roles',async()=>{
+  const {store,addRole,addUser,call}=fixture()
+  addRole('modes',10,[],[])
+  addRole('higher',20,[],[])
+  const owner=addUser('owner-user',[])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  addUser('player',['everyone','modes'])
+  const node='mediachat.command.vanilla.gamemode'
+  const survival=node+'.survival'
+  publishMinecraftPermissions(store,[node,survival])
+  const set=(id:string,name:string,allowed:boolean)=>
+    call('POST','/api/admin/roles/:id/minecraft',owner,{node:name,allowed},{id})
+  await set('modes',node,false)
+  await set('modes',survival,true)
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:false,[survival]:true})
+  await set('higher',node,false)
+  store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','player','higher')
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:false})
 })
 
 test('role and quota changes reject self, equal, and higher targets',async()=>{
@@ -115,4 +162,41 @@ test('role edits and deletion reject a role held by an equal or higher player',a
   await expect(call('POST','/api/admin/roles',manager,change)).rejects.toMatchObject({status:403})
   await expect(call('POST','/api/admin/roles/:id/delete',manager,{}, {id:'equal-held'})).rejects.toMatchObject({status:403})
   expect(manager).toBeTruthy()
+})
+
+test('migrates existing SQLite system owners once without changing their normal roles',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'mc-ownership-'))
+  dirs.push(dir)
+  const config={dir,origin:'http://127.0.0.1:3210',serverKey:'test',mods:join(dir,'mods'),exe:join(dir,'test.exe')}
+  const id='old-owner',coOwner='old-co-owner',player='player'
+  const legacy=new Database(join(dir,'mediachat.sqlite'))
+  try{
+    legacy.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'))
+    legacy.exec('DROP TABLE instance_owners; DROP TABLE instance_owner_bootstrap')
+    legacy.run("INSERT INTO roles VALUES('owner','Old owner','#abcdef',1000000,'[]','[]',1),('normal','Normal','#abcdef',10,'[]','[]',0)")
+    for(const user of [id,coOwner,player])legacy.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',[user,user,user+'@example.test','hash'])
+    legacy.run("INSERT INTO membership VALUES(?,'owner'),(?,'owner'),(?,'normal')",[id,coOwner,id])
+  }finally{legacy.close()}
+
+  const store=new Store(config)
+  try{
+    expect(store.user(id)).toMatchObject({isOwner:true,roleIds:['normal']})
+    expect(store.user(coOwner)).toMatchObject({isOwner:true,roleIds:[]})
+    expect(store.user(player).isOwner).toBe(false)
+    expect(store.user(id).permissions).toContain('roles.manage')
+    expect(store.gameUser(id).permissions).toEqual([])
+    expect(store.one('SELECT createdAt FROM instance_owners WHERE userId=?',id)).toMatchObject({createdAt:expect.any(String)})
+    expect(store.one("SELECT id FROM roles WHERE id='owner'")).toBeNull()
+    store.run('DELETE FROM instance_owners WHERE userId=?',id)
+    store.run("INSERT INTO roles VALUES('owner','Old owner','#abcdef',1000000,'[]','[]',1)")
+    store.run("INSERT INTO membership VALUES(?,'owner')",id)
+  }finally{store.db.close()}
+
+  const restarted=new Store(config)
+  stores.push(restarted)
+  expect(restarted.user(id)).toMatchObject({isOwner:false,roleIds:['normal']})
+  expect(restarted.user(coOwner).isOwner).toBe(true)
+  expect(restarted.roles().map(role=>role.id)).not.toContain('owner')
+  restarted.run('INSERT INTO instance_owners(userId) VALUES(?)',player)
+  expect(restarted.user(player).isOwner).toBe(true)
 })

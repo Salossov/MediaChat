@@ -7,10 +7,17 @@ import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,type R
 import {drive,driveAccess,uploadFolder} from './drive'
 import {publishLookEvent} from './events'
 import {preparePackAnimation} from './chat-media'
+import {
+  PACK_BUDGET_LIMIT,assertMutablePack,assertPackBudget,canEditPack,classifyPackFilePoints,
+  itemPointsSync,listPackItemsWithMeta,lockPacks,normalizePackOrder,packUsedPoints,
+  performPackItemAction,upsertPackItemMeta,validatePackFile,type PackPoints
+} from './pack-items'
 
 type FileRow={id:string,name:string,size:number,mime:string,ownerId:string,ownerName:string,createdAt:string,share:string|null,parentId:string|null,starred:number,trashedAt:string|null}
+type SharedFile=Pick<FileRow,'id'|'name'|'size'|'mime'|'ownerId'|'ownerName'|'createdAt'|'share'>
 type Pack={id:string,ownerId:string,name:string,kind:string,official:number,ownerName:string}
-const filesQuery='SELECT f.*,u.name ownerName FROM files f JOIN users u ON f.ownerId=u.id'
+const filesSource='FROM files f JOIN users u ON f.ownerId=u.id'
+const filesQuery='SELECT f.*,u.name ownerName '+filesSource
 const blob=(s:Store,id:string)=>join(s.config.dir,'blobs',id)
 const oneFile=(s:Store,id:string)=>{
   const row=s.one<FileRow>(filesQuery+' WHERE f.id=?',id)
@@ -19,6 +26,25 @@ const oneFile=(s:Store,id:string)=>{
 }
 function item(s:Store,{share,shareName,...row}:FileRow&{shareName?:string|null}){
   return {...row,url:'/api/content/'+row.id,shareUrl:row.trashedAt?null:share?s.config.origin+'/f/'+share+'/'+encodeURIComponent(shareName??row.name):null}
+}
+const sharedFilesQuery='SELECT f.*,u.name ownerName FROM shared_drive_files f JOIN users u ON f.ownerId=u.id'
+function sharedFile(s:Store,id:string){
+  const row=s.one<SharedFile>(sharedFilesQuery+' WHERE f.id=?',id)
+  check(row,'Файл не найден.',404)
+  return row
+}
+function sharedItem(s:Store,{share,...row}:SharedFile){
+  return {...row,url:'/api/shared-drive/files/'+row.id,
+    shareUrl:share?s.config.origin+'/shared-drive/f/'+share+'/'+encodeURIComponent(row.name):null}
+}
+function sharedCapacity(s:Store){
+  const quota=s.one<{quota:number}>('SELECT quota FROM shared_drive_settings WHERE id=1')?.quota??1024**3
+  const used=Number(s.one<{used:number}>('SELECT coalesce(sum(size),0) used FROM shared_drive_files')!.used)
+  return {quota,used}
+}
+function lockSharedCapacity(s:Store){
+  s.run('INSERT INTO shared_drive_settings(id,quota) VALUES(1,?) ON CONFLICT(id) DO NOTHING',1024**3)
+  s.run('UPDATE shared_drive_settings SET quota=quota WHERE id=1')
 }
 function classify(head:Buffer){
   if(head.subarray(0,8).toString('hex')==='89504e470d0a1a0a')return head.includes('acTL')?'image/apng':'image/png'
@@ -98,12 +124,13 @@ function publicMediaHeaders(){
     'Vary':'Origin'
   }
 }
-async function upload(s:Store,req:Request,resolveUser?:()=>User,rawName=false,onCommit?:(fileId:string,user:User)=>void){
+type UploadOptions={resolveUser?:()=>User,rawName?:boolean,onCommit?:(fileId:string,user:User)=>void,shared?:boolean}
+async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:UploadOptions={}){
   const identity=()=>resolveUser?resolveUser():actor(s,req,'files.upload')
   const user=identity()
   permit(user,'files.upload')
   const rawFolder=req.headers.get('x-folder-id')
-  const parentId=uploadFolder(s,user,rawFolder?str(rawFolder):null)
+  const parentId=shared?null:uploadFolder(s,user,rawFolder?str(rawFolder):null)
   let name:string
   const rawFilename=req.headers.get(rawName?'x-watermedia-filename':'x-file-name')||''
   try{name=rawName?rawFilename:decodeURIComponent(rawFilename)}catch{name=''}
@@ -111,7 +138,8 @@ async function upload(s:Store,req:Request,resolveUser?:()=>User,rawName=false,on
   check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя файла.')
   const size=Number(req.headers.get('content-length'))
   check(Number.isSafeInteger(size)&&size>0&&req.body,'Укажите непустой файл с известным размером.')
-  check(size<=user.quota-user.used,'Недостаточно места в хранилище.',413)
+  const capacity=shared?sharedCapacity(s):user
+  check(size<=capacity.quota-capacity.used,'Недостаточно места в хранилище.',413)
   const id=uuid(),path=blob(s,id),writer=Bun.file(path).writer()
   let received=0,ended=false
   try{
@@ -128,8 +156,16 @@ async function upload(s:Store,req:Request,resolveUser?:()=>User,rawName=false,on
     return s.atomic(()=>{
       const current=identity()
       permit(current,'files.upload')
-      const currentParent=uploadFolder(s,current,parentId)
       check(current.id===user.id,'Аккаунт изменился.',403)
+      if(shared){
+        lockSharedCapacity(s)
+        const {quota,used}=sharedCapacity(s)
+        check(used+size<=quota,'Недостаточно места на общем диске.',413)
+        s.run('INSERT INTO shared_drive_files(id,ownerId,name,size,mime,createdAt) VALUES(?,?,?,?,?,?)',id,user.id,name,size,mime,now())
+        s.audit(current.id,'shared-drive.upload',id)
+        return sharedItem(s,sharedFile(s,id))
+      }
+      const currentParent=uploadFolder(s,current,parentId)
       check(current.used+size<=current.quota,'Недостаточно места в хранилище.',413)
       s.run('INSERT INTO files(id,ownerId,name,size,mime,createdAt,parentId) VALUES(?,?,?,?,?,?,?)',id,user.id,name,size,mime,now(),currentParent)
       onCommit?.(id,current)
@@ -150,7 +186,7 @@ function watermediaIdentity(s:Store,req:Request){
   check(raw.length>=20&&raw.length<=128,'Неверный токен WaterMedia.',401)
   const token=s.one<WaterToken>('SELECT t.userId,t.session FROM watermedia_tokens t JOIN sessions g ON g.hash=t.session WHERE t.hash=? AND t.expires>? AND g.expires>? AND g.kind=\'game\'',hash(raw),Date.now(),Date.now())
   check(token,'Токен WaterMedia истек. Откройте чат и повторите попытку.',401)
-  const user=s.user(token.userId)
+  const user=s.gameUser(token.userId)
   permit(user,'game.join')
   permit(user,'files.upload')
   permit(user,'files.share')
@@ -168,7 +204,7 @@ async function watermediaUpload(s:Store,req:Request){
   check(size<=limit,'Файл превышает лимит загрузки WaterMedia.',413)
   check(req.body,'Отсутствует тело запроса.')
   let id=''
-  await upload(s,req,()=>watermediaIdentity(s,req),true,(fileId,user)=>{
+  await upload(s,req,{resolveUser:()=>watermediaIdentity(s,req),rawName:true,onCommit:(fileId,user)=>{
     check(user.id===initial.id,'Аккаунт изменился.',403)
     for(let attempt=0;attempt<8;attempt++){
       const candidate=waterId(true)
@@ -176,7 +212,7 @@ async function watermediaUpload(s:Store,req:Request){
     }
     check(id,'Не удалось создать ссылку WaterMedia.',503)
     s.run('INSERT INTO watermedia_links(id,fileId,ownerId,createdAt) VALUES(?,?,?,?)',id,fileId,user.id,now())
-  })
+  }})
   return new Response(id,{headers:{'Content-Type':'text/plain; charset=utf-8','Content-Length':String(id.length),
     'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'}})
 }
@@ -185,23 +221,16 @@ function canSee(s:Store,pack:Pack,me:User){
     s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,pack.id))
 }
 function mutable(s:Store,id:string,me:User){
-  const pack=s.one<Pack>('SELECT * FROM packs WHERE id=?',id)
-  check(pack,'Набор не найден.',404)
-  if(pack.ownerId!==me.id||!me.permissions.includes('packs.create'))permit(me,'packs.manage')
-  if(pack.official)permit(me,'packs.official')
-  return pack
+  return assertMutablePack(s,id,me)
 }
-async function validImage(path:string,kind:string){
-  try{
-    const img=sharp(path,{limitInputPixels:16777216,animated:true})
-    const meta=await img.metadata()
-    const max=kind==='emoji'?128:512
-    const frames=meta.pages||1
-    const height=meta.pageHeight??meta.height
-    check(['png','webp','heif'].includes(meta.format)&&meta.width<=max&&height<=max&&frames<=120&&
-      meta.width*height*frames<=16777216)
-    await img.stats()
-  }catch{check(false,'Проверьте изображение и размер. Используйте конвертер для подготовки стикера или эмодзи.')}
+function packSource(s:Store,id:string,ownerId:string){
+  const file=oneFile(s,id)
+  check(file.ownerId===ownerId,'Выберите свой файл.',403)
+  check(!file.trashedAt,'Сначала восстановите файл из корзины.',409)
+  return file
+}
+async function validatePackSource(s:Store,file:FileRow,kind:'emoji'|'sticker'){
+  return validatePackFile(s,file,kind,preparePackAnimation)
 }
 async function texture(raw:unknown,height:number){
   if(raw===null)return null
@@ -222,7 +251,7 @@ export function media(s:Store,route:Routes){
   }}))
   route('POST','/api/game/watermedia/token',req=>{
     const game=session(s,req,'game')
-    const user=s.user(game.userId)
+    const user=s.gameUser(game.userId)
     permit(user,'game.join')
     permit(user,'files.upload')
     permit(user,'files.share')
@@ -283,10 +312,57 @@ export function media(s:Store,route:Routes){
   })
   route('POST','/api/files',req=>upload(s,req))
   drive(s,route)
+  route('GET','/api/shared-drive',req=>{
+    actor(s,req)
+    return {...sharedCapacity(s),files:s.all<SharedFile>(sharedFilesQuery+' ORDER BY f.createdAt DESC').map(row=>sharedItem(s,row))}
+  })
+  route('POST','/api/shared-drive/files',req=>upload(s,req,{shared:true}))
+  route('POST','/api/shared-drive/quota',async req=>{
+    const {quota}=await json(req)
+    const me=actor(s,req,'quota.manage')
+    check(typeof quota==='number'&&Number.isSafeInteger(quota)&&quota>=0,'Укажите допустимую квоту.')
+    return s.atomic(()=>{
+      lockSharedCapacity(s)
+      check(quota>=sharedCapacity(s).used,'Квота меньше занятого места.',409)
+      s.run('UPDATE shared_drive_settings SET quota=? WHERE id=1',quota)
+      s.audit(me.id,'shared-drive.quota',String(quota))
+      return sharedCapacity(s)
+    })
+  })
+  route('POST','/api/shared-drive/files/:id/share',async(req,{id})=>{
+    const {enabled}=await json(req)
+    check(typeof enabled==='boolean')
+    const me=actor(s,req)
+    return s.atomic(()=>{
+      const row=sharedFile(s,id)
+      if(enabled)permit(me,'files.share')
+      else if(row.ownerId!==me.id)permit(me,'files.manage')
+      s.run('UPDATE shared_drive_files SET share=CASE WHEN ?=1 THEN coalesce(share,?) ELSE NULL END WHERE id=?',+enabled,secret(),id)
+      s.audit(me.id,enabled?'shared-drive.share':'shared-drive.revoke',id)
+      return sharedItem(s,sharedFile(s,id))
+    })
+  })
+  route('POST','/api/shared-drive/files/:id/delete',async(req,{id})=>{
+    const me=actor(s,req)
+    s.atomic(()=>{
+      const row=sharedFile(s,id)
+      if(row.ownerId!==me.id)permit(me,'files.manage')
+      s.run('DELETE FROM shared_drive_files WHERE id=?',id)
+      s.audit(me.id,'shared-drive.delete',id)
+    })
+    await unlink(blob(s,id)).catch(()=>console.warn('Остался файл без записи',id))
+    return ok
+  })
   for(const admin of [true,false])route('GET',admin?'/api/admin/files':'/api/files',req=>{
     const me=actor(s,req,admin?'files.manage':undefined)
-    if(admin)s.audit(me.id,'files.list','all')
-    const rows=s.all<FileRow>(filesQuery+(admin?'':' WHERE f.ownerId=? AND f.trashedAt IS NULL')+' ORDER BY createdAt DESC',...(admin?[]:[me.id]))
+    if(admin){
+      s.audit(me.id,'files.list','all')
+      const rows=s.all<FileRow&{linkActive:number}>(`SELECT f.*,u.name ownerName,
+        (f.trashedAt IS NULL AND (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id))) linkActive
+        ${filesSource} ORDER BY createdAt DESC`)
+      return {files:rows.map(({linkActive,...file})=>({...item(s,file),linkActive:!!linkActive})),used:me.used,quota:me.quota}
+    }
+    const rows=s.all<FileRow>(filesQuery+' WHERE f.ownerId=? AND f.trashedAt IS NULL ORDER BY createdAt DESC',me.id)
     return {files:rows.map(f=>item(s,f)),used:me.used,quota:me.quota}
   })
   route('OPTIONS','/f/:key/:name',(req,{key,name})=>{
@@ -295,6 +371,16 @@ export function media(s:Store,route:Routes){
     return new Response(null,{status:204,headers:publicMediaHeaders()})
   })
   for(const method of ['GET','HEAD'] as const){
+    route(method,'/api/shared-drive/files/:id',(req,{id})=>{
+      actor(s,req)
+      const row=sharedFile(s,id)
+      return stream(req,blob(s,id),row.name,row.mime)
+    })
+    route(method,'/shared-drive/f/:key/:name',(req,{key,name})=>{
+      const row=s.one<SharedFile>('SELECT id,name,mime FROM shared_drive_files WHERE share=?',key)
+      check(row&&row.name===name,'Ссылка недоступна.',404)
+      return stream(req,blob(s,row.id),row.name,row.mime)
+    })
     route(method,'/api/content/:id',(req,{id})=>{
       const me=actor(s,req)
       const row=oneFile(s,id)
@@ -340,15 +426,37 @@ export function media(s:Store,route:Routes){
   route('GET','/api/packs',req=>{
     const me=actor(s,req,'packs.view')
     const rows=s.all<Pack>('SELECT p.*,u.name ownerName FROM packs p JOIN users u ON p.ownerId=u.id ORDER BY official DESC,p.name')
-    return {packs:rows.map(p=>({...p,official:!!p.official,
-      added:!!s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,p.id),
-      items:canSee(s,p,me)?s.all("SELECT id,name,'/api/items/'||id url FROM items WHERE packId=?",p.id):[]
-    }))}
+    return {packs:rows.map(p=>{
+      const editable=canEditPack(p,me)
+      const visible=canSee(s,p,me)
+      const allItems=visible?s.all<{id:string,name:string,mime:string,fileName:string,url:string,hidden:number,points:number|null,fileId:string}>(`
+        SELECT i.id,i.name,f.mime,f.name fileName,'/api/items/'||i.id||'?v='||f.id url,
+          coalesce(m.hidden,0) hidden,m.points,i.fileId
+        FROM items i JOIN files f ON f.id=i.fileId
+        LEFT JOIN pack_item_meta m ON m.itemId=i.id
+        WHERE i.packId=?
+        ORDER BY coalesce(m.sortOrder,2147483647),i.name,i.id`,p.id):[]
+      const used=editable?allItems.reduce((sum,row)=>sum+itemPointsSync(s,row),0):undefined
+      const items=allItems
+        .filter(row=>editable||!row.hidden)
+        .map(({id,name,mime,fileName,url,hidden})=>editable?{id,name,mime,fileName,url,hidden:!!hidden}:{id,name,mime,fileName,url})
+      return {...p,official:!!p.official,
+        added:!!s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,p.id),
+        canEdit:editable,
+        ...(editable?{used,limit:PACK_BUDGET_LIMIT}:{}),
+        items
+      }
+    })}
   })
   route('GET','/api/items/:id',(req,{id})=>{
     const me=actor(s,req,'packs.view')
-    const pack=s.one<Pack&{fileId:string}>('SELECT p.*,i.fileId FROM packs p JOIN items i ON p.id=i.packId WHERE i.id=?',id)
-    check(pack&&canSee(s,pack,me),'Элемент недоступен.',404)
+    const pack=s.one<Pack&{fileId:string,hidden:number}>(`
+      SELECT p.*,i.fileId,coalesce(m.hidden,0) hidden
+      FROM packs p JOIN items i ON p.id=i.packId
+      LEFT JOIN pack_item_meta m ON m.itemId=i.id
+      WHERE i.id=?`,id)
+    const editor=!!pack&&canEditPack(pack,me)
+    check(pack&&(editor||(!pack.hidden&&canSee(s,pack,me))),'Элемент недоступен.',404)
     const row=oneFile(s,pack.fileId)
     return stream(req,blob(s,row.id),row.name,row.mime)
   })
@@ -361,26 +469,94 @@ export function media(s:Store,route:Routes){
     s.run('INSERT INTO packs VALUES(?,?,?,?,?)',id,me.id,str(b.name,64),b.kind,+b.official)
     return {ok:true,id}
   })
+  route('POST','/api/packs/:id',async(req,{id})=>{
+    const b=await json(req)
+    const me=actor(s,req)
+    const p=mutable(s,id,me)
+    const hasName=b.name!==undefined
+    const hasOfficial=b.official!==undefined
+    check(hasName||hasOfficial,'Укажите данные для обновления.')
+    const nextName=hasName?str(b.name,64):p.name
+    let nextOfficial=p.official
+    if(hasOfficial){
+      check(typeof b.official==='boolean')
+      if(b.official!==!!p.official)permit(me,'packs.official')
+      nextOfficial=+b.official
+    }
+    s.atomic(()=>{
+      s.run('UPDATE packs SET name=?,official=? WHERE id=?',nextName,nextOfficial,id)
+      s.audit(me.id,'pack.update',id)
+    })
+    return {ok:true,id,name:nextName,official:!!nextOfficial}
+  })
   route('POST','/api/packs/:id/items',async(req,{id})=>{
     const b=await json(req)
     const me=actor(s,req)
     const p=mutable(s,id,me)
-    const f=oneFile(s,str(b.fileId))
-    check(f.ownerId===me.id,'Выберите свой файл.',403)
-    check(!f.trashedAt,'Сначала восстановите файл из корзины.',409)
-    check(f.size<=16777216&&/^image\/(png|apng|webp|avif)$/.test(f.mime),'Поддерживаются PNG, APNG, WebP и AVIF до 16 МиБ.')
-    const header=Buffer.from(await Bun.file(blob(s,f.id)).slice(0,64).arrayBuffer())
-    const avifSequence=f.mime==='image/avif'&&header.includes('avis')
-    if(avifSequence||f.mime==='image/apng'){
-      const atlas=await preparePackAnimation(s,f.id,p.kind==='emoji'?'emoji':'sticker',f.mime)
-      check(statSync(atlas,{throwIfNoEntry:false})?.size, avifSequence
-        ?'Не удалось прочитать AVIF. Проверьте размер, число кадров и наличие FFmpeg и FFprobe на сервере.'
-        :'Не удалось прочитать APNG. Проверьте размер и число кадров.',422)
-    }else await validImage(blob(s,f.id),p.kind)
-    check(!oneFile(s,f.id).trashedAt,'Файл перемещен в корзину.',409)
-    mutable(s,id,actor(s,req))
-    s.run('INSERT INTO items VALUES(?,?,?,?)',uuid(),id,f.id,str(b.name,64))
+    const f=packSource(s,str(b.fileId),me.id)
+    const name=str(b.name,64)
+    const kind=p.kind==='emoji'?'emoji':'sticker'
+    await validatePackSource(s,f,kind)
+    const points=await classifyPackFilePoints(blob(s,f.id),f.mime)
+    s.atomic(()=>{
+      const current=actor(s,req)
+      lockPacks(s,[id])
+      const pack=mutable(s,id,current)
+      packSource(s,f.id,current.id)
+      const rows=normalizePackOrder(s,id)
+      const used=packUsedPoints(s,id,rows)
+      assertPackBudget(used+points,pack,current)
+      const itemId=uuid()
+      s.run('INSERT INTO items(id,packId,fileId,name) VALUES(?,?,?,?)',itemId,id,f.id,name)
+      upsertPackItemMeta(s,itemId,rows.length,0,points)
+    })
     return ok
+  })
+  route('POST','/api/packs/:id/items/:itemId/action',async(req,{id,itemId})=>{
+    const b=await json(req)
+    return performPackItemAction(
+      s,id,itemId,b,
+      ()=>actor(s,req),
+      (file,kind)=>validatePackFile(s,file,kind,preparePackAnimation)
+    )
+  })
+  route('POST','/api/packs/:id/items/:itemId',async(req,{id,itemId})=>{
+    const b=await json(req),me=actor(s,req),pack=mutable(s,id,me)
+    const item=s.one<{name:string,fileId:string}>('SELECT name,fileId FROM items WHERE id=? AND packId=?',itemId,id)
+    check(item,'Элемент набора не найден.',404)
+    check(b.name!==undefined||b.fileId!==undefined,'Укажите название или новый файл.')
+    const name=b.name===undefined?item.name:str(b.name,64)
+    const replacement=b.fileId===undefined?null:packSource(s,str(b.fileId),me.id)
+    let replacementPoints:PackPoints|null=null
+    if(replacement){
+      await validatePackSource(s,replacement,pack.kind==='emoji'?'emoji':'sticker')
+      replacementPoints=await classifyPackFilePoints(blob(s,replacement.id),replacement.mime)
+    }
+    return s.atomic(()=>{
+      const current=actor(s,req)
+      lockPacks(s,[id])
+      const currentPack=mutable(s,id,current)
+      const rows=listPackItemsWithMeta(s,id)
+      const existing=rows.find(r=>r.id===itemId)
+      check(existing,'Элемент набора не найден.',404)
+      if(replacement){
+        packSource(s,replacement.id,current.id)
+        const oldPoints=itemPointsSync(s,existing)
+        const newPoints=replacementPoints!
+        const used=packUsedPoints(s,id,rows)
+        assertPackBudget(used-oldPoints+newPoints,currentPack,current,used)
+      }
+      const updated=s.run('UPDATE items SET name=?,fileId=? WHERE id=? AND packId=? AND name=? AND fileId=?',
+        name,replacement?.id??item.fileId,itemId,id,item.name,item.fileId)
+      check(updated.changes,'Элемент уже изменился. Откройте его заново.',409)
+      if(replacement){
+        const normalized=normalizePackOrder(s,id,rows)
+        const target=normalized.find(r=>r.id===itemId)!
+        upsertPackItemMeta(s,itemId,target.sortOrder??0,target.hidden,replacementPoints!)
+      }
+      s.audit(current.id,'pack.item.update',itemId)
+      return ok
+    })
   })
   route('POST','/api/packs/:id/collect',async(req,{id})=>{
     const {added}=await json(req)

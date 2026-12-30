@@ -1,48 +1,62 @@
 .profile-layout,
 .closet {
-  --night: #101416;
-  --well: #191f23;
-  --accent: #82dfbf;
-  --line: #343e43;
-  --text: #f0f5f4;
-  --dim: #a5b4b1;
   color: var(--text);
-  width: min(100%, 1100px);
-  margin-inline: auto;
+  width: 100%;
+  min-width: 0;
 }
 
-.profile-layout {
+.profile-overview {
   display: grid;
-  grid-template-columns: minmax(0, 1.18fr) minmax(300px, .82fr);
-  gap: clamp(20px, 3vw, 36px);
-  align-items: stretch;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(18px, 2.5vw, 28px);
 }
 
 .profile-layout > .stage,
 .closet > .stage {
-  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  place-items: center;
   min-width: 0;
-  min-height: 480px;
-  overflow: hidden;
+  min-height: 0;
+  padding: clamp(12px, 2vw, 20px);
+  gap: 8px;
   border: 1px solid var(--line);
-  border-radius: 20px;
+  border-radius: 16px;
   background: var(--well);
+}
+
+.profile-overview > .stage {
+  padding: 12px;
+  gap: 6px;
+}
+
+.profile-overview > .stage .switcher {
+  top: 10px;
+  right: 10px;
+  width: 36px;
+  height: 34px;
+}
+
+.profile-layout > .stage::after,
+.closet > .stage::after {
+  content: none;
 }
 
 .profile-layout > .stage canvas,
 .closet > .stage canvas {
   display: block;
-  width: 100%;
-  height: 100%;
-  min-height: inherit;
+  width: min(100%, 440px);
+  height: auto;
+  max-height: min(460px, 68svh);
   object-fit: contain;
-  touch-action: pan-y;
-  cursor: grab;
+  touch-action: none;
+  user-select: none;
 }
 
-.profile-layout > .stage canvas:active,
-.closet > .stage canvas:active {
-  cursor: grabbing;
+.profile-overview > .stage canvas {
+  width: min(100%, 220px);
+  max-height: 245px;
 }
 
 .profile-layout > .stage canvas:focus-visible,
@@ -51,173 +65,247 @@
   outline-offset: -4px;
 }
 
-.profile-layout .spin,
-.closet .spin {
-  position: absolute;
-  inset: auto 16px 16px;
-  display: flex;
-  justify-content: center;
-  gap: 8px;
+.profile-layout > .stage .spin,
+.closet > .stage .spin {
+  width: auto;
+  max-width: 100%;
+  margin: 0;
+  padding: 4px;
+  gap: 2px;
+  border: 1px solid var(--line);
+  background: var(--night);
 }
 
 .profile-layout .spin .icon,
 .closet .spin .icon {
-  display: grid;
-  width: 42px;
-  height: 42px;
-  place-items: center;
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--night);
+  width: 44px;
+  height: 44px;
+  padding: 0;
 }
 
-.profile-layout .spin .icon[aria-pressed="true"] {
+.profile-overview .spin .icon {
+  width: 38px;
+  height: 38px;
+}
+
+.profile-layout .spin .icon[aria-pressed="true"],
+.closet .spin .icon[aria-pressed="true"] {
   color: var(--accent);
-  border-color: var(--accent);
+  background: var(--active);
 }
 
-.profile-layout > .info {
-  display: flex;
+.profile-info {
+  display: grid;
+  align-content: start;
   min-width: 0;
-  flex-direction: column;
-  gap: 22px;
+  gap: 20px;
 }
 
-.profile-identity {
-  padding: clamp(20px, 3vw, 30px);
+.profile-settings { display: grid; gap: 20px; }
+.profile-stats { grid-column: 1 / -1; }
+
+.profile-identity,
+.profile-details {
+  padding: clamp(16px, 3vw, 24px);
   border: 1px solid var(--line);
-  border-radius: 20px;
+  border-radius: 16px;
   background: var(--well);
 }
 
-.profile-name-row h2 {
-  margin: 0;
-  color: var(--text);
-  font-size: clamp(30px, 4vw, 42px);
-  font-weight: 720;
-  letter-spacing: -.045em;
-  line-height: 1.05;
-  overflow-wrap: anywhere;
-}
-
-.profile-name-row p,
-.profile-details p {
-  margin: 8px 0 0;
-  color: var(--dim);
-}
-
-.profile-quick-actions {
+.profile-identity {
   display: grid;
-  gap: 9px;
-  margin-top: 24px;
+  gap: 16px;
 }
 
-.profile-quick-actions button {
-  display: inline-flex;
-  min-height: 44px;
-  align-items: center;
-  justify-content: center;
-  gap: 9px;
-  border-radius: 11px;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-.profile-quick-actions .primary {
-  color: #10211b;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-}
-
-.profile-quick-actions .secondary {
-  color: var(--text);
-  border: 1px solid var(--line);
-  background: transparent;
-}
-
-.profile-details {
-  display: grid;
-  gap: 10px;
-}
-
-.profile-details .profile-detail {
+.profile-identity-head {
   display: flex;
-  min-width: 0;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 14px;
-  margin: 0;
-  padding: 14px 0;
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-}
-
-.profile-details .profile-detail > div {
-  min-width: 0;
-}
-
-.profile-details .profile-detail:nth-child(2) {
-  flex-direction: row;
   align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.profile-avatar-block {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.profile-avatar-frame {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  flex: none;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--night);
+}
+
+.profile-avatar-frame.compact {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+}
+
+.profile-avatar-frame img,
+.profile-avatar-frame canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.profile-avatar-frame canvas {
+  image-rendering: pixelated;
+}
+
+.profile-avatar-controls {
+  display: flex;
   flex-wrap: wrap;
-  overflow-wrap: anywhere;
-}
-.profile-quick-actions {grid-template-columns:repeat(2,minmax(0,1fr))}
-.profile-quick-actions .primary {grid-column:1/-1}
-.profile-layout > .stage canvas {max-height: min(660px,74vh)}
-.profile-layout > .stage .spin,.closet > .stage .spin {margin:0 auto}
-@media(max-width:980px) {
-  .profile-quick-actions {grid-template-columns:minmax(0,1fr)}
-}
-
-.profile-details .profile-detail small {
-  color: var(--dim);
-}
-
-.profile-details .value {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  color: var(--text);
-  font-size: 13px;
-}
-
-.profile-details .secondary {
-  flex: 0 0 auto;
-  color: var(--text);
-  border-color: var(--line);
-  background: transparent;
-}
-
-.profile-layout .group p,
-.profile-layout .group strong {
-  color: var(--text);
-}
-
-.profile-layout .group p {
-  color: var(--dim);
-}
-
-.profile-layout .group small {
-  color: var(--dim);
-}
-
-.profile-layout .badge {
-  color: var(--accent);
-}
-
-.profile-layout .row {
-  display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
-.profile-layout .profile-detail:last-child > div {
-  flex: 1;
+.profile-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.profile-avatar-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+.profile-name-row {
+  min-width: 0;
+}
+
+.profile-field-label {
+  margin: 0 0 4px;
+  color: var(--dim);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.profile-name-row h2 {
+  margin: 0;
+  font-size: clamp(24px, 3vw, 32px);
+  font-weight: 600;
+  letter-spacing: -.025em;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.profile-name-row p,
+.profile-detail p {
+  margin: 4px 0 0;
+  color: var(--dim);
+}
+
+.profile-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.profile-identity-fields {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+
+.profile-identity-fields .profile-detail {
+  padding-block: 12px;
+}
+
+.profile-handle {
+  font-family: ui-monospace, monospace;
+  font-size: 14px;
+  color: var(--text) !important;
+}
+
+.profile-value {
+  color: var(--text) !important;
+}
+
+.profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-details {
+  padding-block: 0;
+}
+
+.profile-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  align-items: center;
+  gap: 8px 12px;
+  padding-block: 16px;
+  overflow-wrap: anywhere;
+}
+
+.profile-detail + .profile-detail {
+  border-top: 1px solid var(--line);
+}
+
+.profile-detail h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.profile-detail-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-detail-label svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.profile-detail .icon {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.profile-uuid {
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+}
+
+.profile-demo-security {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.profile-demo-security h2 {
+  margin: 20px 0 0;
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.profile-session-status {
+  color: var(--accent);
+  font-size: 13px;
 }
 
 .closet {
@@ -228,28 +316,64 @@
 }
 
 .closet > .stage {
+  align-self: start;
   position: sticky;
   top: 20px;
-  min-height: 560px;
 }
 
 .closet > section {
   min-width: 0;
-  padding: clamp(16px, 2.4vw, 26px);
+  padding: clamp(16px, 2.4vw, 24px);
   border: 1px solid var(--line);
-  border-radius: 20px;
+  border-radius: 16px;
   background: var(--well);
 }
 
 .closet .closet-fields {
-  gap: 22px;
+  gap: 20px;
+}
+
+.closet-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.closet-selection h3 { overflow-wrap: anywhere }
+
+.closet .skin-search {
+  display: grid;
+  gap: 8px;
+}
+
+.closet .skin-search label {
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.closet .skin-search input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 36px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--night);
+  color: var(--text);
+  font: inherit;
+}
+
+.closet .skin-search input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .closet .tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
-  padding: 5px;
+  padding: 4px;
   border: 1px solid var(--line);
   border-radius: 13px;
   background: var(--night);
@@ -261,7 +385,7 @@
   min-height: 42px;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   color: var(--dim);
   border: 1px solid transparent;
   border-radius: 9px;
@@ -272,14 +396,13 @@
 
 .closet .tabs button.active {
   color: var(--accent);
-  border-color: #315a4b;
-  background: #204339;
+  background: var(--active);
 }
 
 .closet .gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
-  gap: 9px;
+  gap: 8px;
   max-height: 350px;
   overflow: auto;
   padding: 2px 2px 6px;
@@ -290,8 +413,8 @@
   display: grid;
   min-width: 0;
   justify-items: center;
-  gap: 7px;
-  padding: 9px 7px;
+  gap: 8px;
+  padding: 8px;
   overflow: hidden;
   color: var(--dim);
   border: 1px solid var(--line);
@@ -299,6 +422,10 @@
   background: var(--night);
   cursor: pointer;
 }
+
+.closet .gallery > button:hover { background: var(--surface) }
+
+.closet .gallery > button:focus-visible { outline-offset: -3px }
 
 .closet .gallery > button.picked {
   color: var(--text);
@@ -325,8 +452,8 @@
 }
 
 .closet .options button {
-  min-height: 38px;
-  padding: 0 13px;
+  min-height: 44px;
+  padding: 0 12px;
   color: var(--dim);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -337,8 +464,8 @@
 
 .closet .options button.active {
   color: var(--accent);
-  border-color: #315a4b;
-  background: #204339;
+  border-color: var(--accent);
+  background: var(--active);
 }
 
 .closet .upload {
@@ -383,50 +510,52 @@
   gap: 8px;
 }
 
-.profile-quick-actions button:focus-visible,
-.profile-details button:focus-visible,
-.closet button:focus-visible,
-.closet .upload:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-}
-
 @media (max-width: 760px) {
-  .profile-layout,
+  .profile-overview,
+  .profile-demo-security,
   .closet {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .profile-layout > .stage {
-    min-height: clamp(300px, 92vw, 430px);
+  .profile-overview > .stage canvas {
+    width: min(100%, 190px);
+    max-height: 210px;
   }
 
   .closet > .stage {
     position: relative;
     top: auto;
-    min-height: clamp(320px, 95vw, 480px);
+  }
+}
+
+@media (max-width: 480px) {
+  .profile-identity-head,
+  .profile-avatar-row {
+    flex-wrap: wrap;
+  }
+
+  .profile-detail {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
   }
 }
 
 @media (max-width: 420px) {
-  .profile-layout,
+  .profile-overview,
+  .profile-demo-security,
   .closet {
-    gap: 14px;
-  }
-
-  .profile-layout .profile-identity,
-  .closet > section {
-    padding: 15px;
-  }
-
-  .profile-details .profile-detail {
-    padding: 13px 0;
+    gap: 16px;
   }
 
   .closet .tabs button {
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     font-size: 12px;
+  }
+
+  .profile-demo-security .profile-detail {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
   }
 }
 

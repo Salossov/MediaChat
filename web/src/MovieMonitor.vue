@@ -7,6 +7,7 @@ const emit=defineEmits<{move:[x:number,y:number],begin:[],error:[message:string]
 const canvas=ref<HTMLCanvasElement>()
 const media=new Map<string,HTMLVideoElement|HTMLImageElement>()
 const active=computed(()=>p.items.filter(c=>p.head>=c.at && p.head<c.at+c.duration))
+const movable=computed(()=>!p.playing&&active.value.find(item=>item.id===p.selected&&item.lane!=='audio'))
 let drag:{x:number,y:number,ox:number,oy:number}|undefined
 
 function release(el:HTMLVideoElement|HTMLImageElement){
@@ -62,8 +63,8 @@ function paint(){
   }
 }
 function begin(e:PointerEvent){
-  const c=active.value.find(item=>item.id===p.selected)
-  if(!c||c.lane==='audio'||p.playing||e.button!==0)return
+  const c=movable.value
+  if(!c||e.button!==0)return
   canvas.value?.setPointerCapture(e.pointerId)
   drag={x:e.clientX,y:e.clientY,ox:c.x,oy:c.y}
   emit('begin')
@@ -79,5 +80,5 @@ onBeforeUnmount(()=>{for(const el of media.values())release(el);media.clear()})
 </script>
 <template>
   <canvas ref="canvas" class="cut-monitor" :width="width" :height="height" :style="{aspectRatio:width+'/'+height}"
-    aria-label="Предпросмотр монтажа" @pointerdown="begin" @pointermove="move" @lostpointercapture="drag=undefined"/>
+    role="img" aria-label="Предпросмотр монтажа" :data-movable="!!movable" @pointerdown="begin" @pointermove="move" @lostpointercapture="drag=undefined"/>
 </template>

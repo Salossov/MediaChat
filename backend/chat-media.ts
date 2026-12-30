@@ -4,7 +4,9 @@ import {join,resolve} from 'node:path'
 import sharp from 'sharp'
 import {packFrames} from './pack-frames'
 import {avifFrames} from './avif-frames'
+import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
 import {check,json,now,ok,permit,Problem,Store,str,uuid,type Routes,type User} from './core'
+import {PACK_BUDGET_LIMIT,canEditPack,canExceedPackBudget,packUsedPoints,performPackItemAction,validatePackFile} from './pack-items'
 
 export type ChatChannelRow={
   id:string
@@ -51,6 +53,7 @@ type PackItemFileRow={
   fileMime:string
   fileSize:number
   trashedAt:string|null
+  hidden:number
 }
 export type ChatMediaDeps={
   current:(req:Request)=>User
@@ -58,6 +61,7 @@ export type ChatMediaDeps={
 }
 
 export const MAX_CHAT_IMAGE_BYTES=8*1024*1024
+export const MAX_PACK_SOURCE_BYTES=16*1024*1024
 export const MAX_CHAT_IMAGE_DIM=2048
 export const MAX_CHAT_INPUT_DIM=4096
 export const MAX_CHAT_INPUT_PIXELS=16_777_216
@@ -101,6 +105,74 @@ function detectImageMagic(bytes:Uint8Array):'png'|'jpeg'|'webp'|'gif'|null{
   if(bytes[0]===0x47&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x38
     &&(bytes[4]===0x37||bytes[4]===0x39)&&bytes[5]===0x61)return 'gif'
   return null
+}
+function detectOriginalPackFormat(bytes:Uint8Array):{format:'png'|'jpeg'|'webp'|'gif'|'avif',mime:string,ext:string}|null{
+  const magic=detectImageMagic(bytes)
+  if(magic==='png')return {format:'png',mime:'image/png',ext:'.png'}
+  if(magic==='jpeg')return {format:'jpeg',mime:'image/jpeg',ext:'.jpg'}
+  if(magic==='webp')return {format:'webp',mime:'image/webp',ext:'.webp'}
+  if(magic==='gif')return {format:'gif',mime:'image/gif',ext:'.gif'}
+  if(bytes.length>=12&&bytes[4]===0x66&&bytes[5]===0x74&&bytes[6]===0x79&&bytes[7]===0x70){
+    const boxSize=(bytes[0]<<24|bytes[1]<<16|bytes[2]<<8|bytes[3])>>>0
+    const limit=boxSize>=16?Math.min(bytes.length,boxSize,128):Math.min(bytes.length,32)
+    const brand=(offset:number)=>offset+4<=bytes.length
+      ?String.fromCharCode(bytes[offset],bytes[offset+1],bytes[offset+2],bytes[offset+3]).toLowerCase()
+      :''
+    const major=brand(8)
+    if(major==='avif'||major==='avis')return {format:'avif',mime:'image/avif',ext:'.avif'}
+    for(let offset=16;offset+4<=limit;offset+=4){
+      const compat=brand(offset)
+      if(compat==='avif'||compat==='avis')return {format:'avif',mime:'image/avif',ext:'.avif'}
+    }
+  }
+  return null
+}
+async function readBoundedStream(stream:ReadableStream<Uint8Array>,limit:number,kill:()=>void){
+  const reader=stream.getReader(),parts:Uint8Array[]=[]
+  let total=0
+  try{
+    while(true){
+      const {done,value}=await reader.read()
+      if(done)break
+      if(total+value.byteLength>limit){kill();return null}
+      parts.push(value);total+=value.byteLength
+    }
+  }finally{reader.releaseLock()}
+  const merged=new Uint8Array(total)
+  let offset=0
+  for(const part of parts){merged.set(part,offset);offset+=part.byteLength}
+  return merged
+}
+async function validateAvifSequence(bytes:Uint8Array){
+  const ffprobe=Bun.which('ffprobe')
+  check(ffprobe,'Не удалось проверить изображение AVIF.',422)
+  const child=Bun.spawn([
+    ffprobe,'-v','error','-protocol_whitelist','pipe','-f','mov','-select_streams','v',
+    '-show_entries','stream=codec_name,width,height,nb_frames','-of','json','pipe:0',
+  ],{stdin:'pipe',stdout:'pipe',stderr:'pipe'})
+  const timeout=setTimeout(()=>child.kill(),8_000)
+  try{
+    const stdout=readBoundedStream(child.stdout,1024*1024,()=>child.kill())
+    const stderr=readBoundedStream(child.stderr,64*1024,()=>child.kill())
+    try{child.stdin.write(bytes);child.stdin.end()}catch{child.kill()}
+    const code=await child.exited
+    const [out]=await Promise.all([stdout,stderr])
+    check(code===0&&out!==null,'Не удалось проверить изображение AVIF.',422)
+    const parsed=JSON.parse(new TextDecoder().decode(out)) as {
+      streams?:Array<{codec_name?:string,width?:number,height?:number,nb_frames?:string}>
+    }
+    const streams=parsed.streams?.filter(st=>st.codec_name==='av1')??[]
+    check(streams.length>0,'Неподдерживаемый формат изображения набора.',415)
+    for(const st of streams){
+      const width=Number(st.width??0)
+      const height=Number(st.height??0)
+      const frames=Number(st.nb_frames??1)
+      check(Number.isInteger(width)&&Number.isInteger(height)&&width>0&&height>0
+        &&width<=MAX_CHAT_INPUT_DIM&&height<=MAX_CHAT_INPUT_DIM,'Размер изображения не должен превышать 4096×4096.',422)
+      check(Number.isInteger(frames)&&frames>=1&&frames<=MAX_CHAT_INPUT_FRAMES
+        &&width*height*frames<=MAX_CHAT_INPUT_PIXELS,'Слишком тяжелое изображение.',422)
+    }
+  }finally{clearTimeout(timeout)}
 }
 function privateImageHeaders(mime:string,name:string,size:number){
   return new Headers({
@@ -242,11 +314,18 @@ function serializeMedia(row:ChatMediaRow){
 
 const converting=new Map<string,Promise<void>>()
 const jobs=new Set<Promise<void>>()
+const convertingVideo=new Map<string,Promise<AvifVideoResult>>()
+const videoJobs=new Set<Promise<AvifVideoResult>>()
+const VIDEO_REFUSAL_MESSAGES:Record<'unsupported'|'static'|'alpha',string>={
+  unsupported:'Видео-вариант доступен только для анимированных AVIF/AVIS.',
+  static:'Видео-вариант доступен только для анимированных AVIF/AVIS.',
+  alpha:'Видео-вариант отключен для AVIF с прозрачностью; используйте MCAN.',
+}
 async function prepareFrames(source:string,target:string,kind:'sticker'|'emoji',avif:boolean){
   while(jobs.size>=2)await Promise.race(jobs).catch(()=>{})
   const job=(async()=>{
     const file=Bun.file(source)
-    check(file.size<=16*1024*1024,'Файл элемента слишком большой.',413)
+    check(file.size<=MAX_PACK_SOURCE_BYTES,'Файл элемента слишком большой.',413)
     const bytes=new Uint8Array(await file.arrayBuffer())
     const frames=avif?await avifFrames(bytes,kind):await packFrames(bytes,kind)
     if(avif&&frames){
@@ -275,6 +354,33 @@ export async function preparePackAnimation(s:Store,fileId:string,kind:'sticker'|
     await conversion
   }
   return atlas
+}
+
+async function prepareVideoJob(source:string,target:string,kind:'sticker'|'emoji'):Promise<AvifVideoResult>{
+  while(videoJobs.size>=2)await Promise.race(videoJobs).catch(()=>{})
+  if(existsSync(target))return {status:'ok'}
+  const job=transcodeAvifToWebmVideo(source,target,kind)
+  videoJobs.add(job)
+  try{return await job}finally{videoJobs.delete(job)}
+}
+
+export async function preparePackVideo(s:Store,fileId:string,kind:'sticker'|'emoji'):Promise<{path:string;result:AvifVideoResult}>{
+  const base=resolve(packCacheDir(s))
+  const maxDim=kind==='emoji'?128:256
+  const target=resolve(base,`${fileId}-${maxDim}.${AVIF_VIDEO_VARIANT_VERSION}.webm`)
+  check(resolve(target,'..')===base,'Некорректный путь кэша видео.')
+  const existing=statSync(target,{throwIfNoEntry:false})
+  if(existing&&existing.isFile()&&existing.size>0&&existing.size<=MAX_AVIF_VIDEO_OUTPUT_BYTES){
+    return {path:target,result:{status:'ok'}}
+  }
+  let conversion=convertingVideo.get(target)
+  if(!conversion){
+    check(convertingVideo.size<64,'Очередь обработки занята.',503)
+    conversion=prepareVideoJob(fileBlobPath(s,fileId),target,kind)
+      .finally(()=>convertingVideo.delete(target))
+    convertingVideo.set(target,conversion)
+  }
+  return {path:target,result:await conversion}
 }
 
 export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
@@ -313,11 +419,12 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     const row=s.one<PackItemFileRow>(`
       SELECT i.id AS itemId,i.name AS itemName,p.id AS packId,p.name AS packName,p.kind AS packKind,
         p.ownerId,u.name AS ownerName,p.official,f.id AS fileId,f.name AS fileName,
-        f.mime AS fileMime,f.size AS fileSize,f.trashedAt
+        f.mime AS fileMime,f.size AS fileSize,f.trashedAt,coalesce(m.hidden,0) AS hidden
       FROM items i
       JOIN packs p ON p.id=i.packId
       JOIN users u ON u.id=p.ownerId
       JOIN files f ON f.id=i.fileId
+      LEFT JOIN pack_item_meta m ON m.itemId=i.id
       WHERE i.id=?`,itemId)
     check(row,'Элемент набора не найден.',404)
     check(!row.trashedAt,'Файл элемента удален или находится в корзине.',404)
@@ -433,11 +540,23 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
       ORDER BY p.official DESC,p.name`)
     const packs=rows.map(pack=>{
       const visible=canSeePack(s,pack,me)
+      const editable=canEditPack(pack,me)
       const added=!!s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,pack.id)
-      const count=s.one<{count:number}>('SELECT count(*) count FROM items i JOIN files f ON f.id=i.fileId WHERE i.packId=? AND f.trashedAt IS NULL',pack.id)?.count??0
-      const items=visible?s.all<{id:string,name:string}>(
-        'SELECT i.id,i.name FROM items i JOIN files f ON f.id=i.fileId WHERE i.packId=? AND f.trashedAt IS NULL ORDER BY i.name',
-        pack.id).map(item=>({id:item.id,name:item.name,packId:pack.id,url:'/api/chat/pack-items/'+item.id})):[]
+      const count=s.one<{count:number}>(
+        'SELECT count(*) count FROM items i JOIN files f ON f.id=i.fileId LEFT JOIN pack_item_meta m ON m.itemId=i.id WHERE i.packId=? AND f.trashedAt IS NULL AND coalesce(m.hidden,0)=0',
+        pack.id)?.count??0
+      const rawItems=visible?s.all<{id:string,name:string,revision:string,hidden:number}>(
+        `SELECT i.id,i.name,i.fileId revision,coalesce(m.hidden,0) hidden
+         FROM items i JOIN files f ON f.id=i.fileId LEFT JOIN pack_item_meta m ON m.itemId=i.id
+         WHERE i.packId=? AND f.trashedAt IS NULL
+         ORDER BY coalesce(m.sortOrder,2147483647),i.name,i.id`,
+        pack.id):[]
+      const items=rawItems
+        .filter(item=>editable||!item.hidden)
+        .map(({id,name,revision,hidden})=>editable
+          ?{id,name,revision,packId:pack.id,url:'/api/chat/pack-items/'+id,hidden:!!hidden}
+          :{id,name,revision,packId:pack.id,url:'/api/chat/pack-items/'+id})
+      const used=editable?packUsedPoints(s,pack.id):undefined
       return {
         id:pack.id,
         name:pack.name,
@@ -448,6 +567,8 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
         added,
         visible,
         trusted:!!pack.official||pack.ownerId===me.id||added,
+        canEdit:editable,
+        ...(editable?{used,limit:PACK_BUDGET_LIMIT,canExceed:canExceedPackBudget(pack,me)}:{}),
         itemCount:count,
         items,
       }
@@ -456,6 +577,19 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
   }
   route('GET','/api/chat/packs',req=>listPacks(req))
   route('POST','/api/chat/packs',req=>listPacks(req))
+
+  route('POST','/api/chat/packs/:id/items/:itemId/action',async(req,{id,itemId})=>{
+    const b=await json(req)
+    return performPackItemAction(
+      s,id,itemId,b,
+      ()=>{
+        const user=deps.current(req)
+        permit(user,'game.join')
+        return user
+      },
+      (file,kind)=>validatePackFile(s,file,kind,preparePackAnimation)
+    )
+  })
 
   route('POST','/api/chat/packs/:id/collect',async(req,{id})=>{
     const me=deps.current(req)
@@ -474,7 +608,8 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     permit(me,'game.join')
     permit(me,'packs.view')
     const row=loadPackItem(id)
-    let allowed=canSeePack(s,{id:row.packId,ownerId:row.ownerId,official:row.official},me)
+    const isEditor=canEditPack({ownerId:row.ownerId,official:row.official},me)
+    let allowed=isEditor||(!row.hidden&&canSeePack(s,{id:row.packId,ownerId:row.ownerId,official:row.official},me))
     if(!allowed){
       const url=new URL(req.url)
       const chId=url.searchParams.get('channelId')
@@ -488,21 +623,78 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     check(allowed,'Нет доступа к этому элементу набора.',403)
     const source=fileBlobPath(s,row.fileId)
     check(existsSync(source),'Файл элемента недоступен.',404)
+    const framesMode=req.headers.get('x-mediachat-frames')?.trim().toLowerCase()??''
+    const withVary=(headers:Headers)=>{
+      headers.set('Vary','X-MediaChat-Frames')
+      return headers
+    }
+    if(framesMode==='video'){
+      const {path:videoFile,result}=await preparePackVideo(s,row.fileId,row.packKind)
+      if(result.status==='refused'){
+        const headers=withVary(new Headers({
+          'Content-Type':'application/json; charset=utf-8',
+          'X-MediaChat-Video-Unavailable':result.reason,
+          'X-Content-Type-Options':'nosniff',
+          'Content-Security-Policy':"default-src 'none'; sandbox",
+          'Cache-Control':'private, no-store',
+          'Referrer-Policy':'no-referrer',
+          'X-Frame-Options':'DENY',
+        }))
+        return new Response(JSON.stringify({error:VIDEO_REFUSAL_MESSAGES[result.reason],reason:result.reason}),{status:415,headers})
+      }
+      if(result.status==='error'){
+        throw new Problem(result.code,result.message)
+      }
+      const stat=statSync(videoFile,{throwIfNoEntry:false})
+      check(stat&&stat.isFile()&&stat.size>0&&stat.size<=MAX_AVIF_VIDEO_OUTPUT_BYTES,'Видео элемента недоступно.',404)
+      const baseName=row.itemName.replace(/\.[a-z0-9]{1,8}$/i,'')||'item'
+      const headers=withVary(privateImageHeaders('video/webm',baseName.slice(0,115)+'.webm',stat.size))
+      return new Response(Bun.file(videoFile),{status:200,headers})
+    }
+    if(framesMode==='original'){
+      const sourceStat=statSync(source,{throwIfNoEntry:false})
+      check(sourceStat&&sourceStat.isFile()&&sourceStat.size>0,'Файл элемента недоступен.',404)
+      check(sourceStat.size<=MAX_PACK_SOURCE_BYTES,'Файл элемента слишком большой.',413)
+      const bytes=new Uint8Array(await Bun.file(source).arrayBuffer())
+      check(bytes.byteLength>0&&bytes.byteLength<=MAX_PACK_SOURCE_BYTES,'Файл элемента слишком большой.',413)
+      const detected=detectOriginalPackFormat(bytes)
+      check(detected!==null,'Неподдерживаемый формат изображения набора.',415)
+      try{
+        const meta=await sharp(bytes,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:true}).metadata()
+        const format=meta.format??''
+        const expectedSharp=detected.format==='avif'?'heif':detected.format
+        check(format===expectedSharp,'Неподдерживаемый формат изображения набора.',415)
+        const width=meta.width??0
+        const height=meta.pageHeight??meta.height??0
+        const frames=meta.pages??1
+        check(width>0&&height>0&&width<=MAX_CHAT_INPUT_DIM&&height<=MAX_CHAT_INPUT_DIM,'Размер изображения не должен превышать 4096×4096.',422)
+        check(frames>=1&&frames<=MAX_CHAT_INPUT_FRAMES&&width*height*frames<=MAX_CHAT_INPUT_PIXELS,'Слишком тяжелое изображение.',422)
+      }catch(error){
+        if(error instanceof Problem)throw error
+        if(detected.format==='avif'){
+          await validateAvifSequence(bytes)
+        }else{
+          throw new Problem(422,'Не удалось проверить изображение набора.')
+        }
+      }
+      const baseName=row.itemName.replace(/\.[a-z0-9]{1,8}$/i,'')||'item'
+      const headers=withVary(privateImageHeaders(detected.mime,baseName.slice(0,115)+detected.ext,bytes.byteLength))
+      return new Response(bytes,{status:200,headers})
+    }
     const maxDim=row.packKind==='emoji'?128:256
     const cacheFile=join(packCacheDir(s),row.fileId+'-'+maxDim+'.png')
-    if(req.headers.get('x-mediachat-frames')==='1'){
+    if(framesMode==='1'){
       const atlas=await preparePackAnimation(s,row.fileId,row.packKind,row.fileMime)
       const size=statSync(atlas,{throwIfNoEntry:false})?.size
       if(size){
-        const headers=privateImageHeaders('application/octet-stream','animation.mcan',size)
-        headers.set('Vary','X-MediaChat-Frames')
+        const headers=withVary(privateImageHeaders('application/octet-stream','animation.mcan',size))
         return new Response(Bun.file(atlas),{headers})
       }
     }
     if(!existsSync(cacheFile)){
       try{
         const input=Bun.file(source)
-        check(input.size<=16*1024*1024,'Файл элемента слишком большой.',413)
+        check(input.size<=MAX_PACK_SOURCE_BYTES,'Файл элемента слишком большой.',413)
         const out=await sharp(await input.arrayBuffer(),{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:false})
           .resize({width:maxDim,height:maxDim,fit:'inside',withoutEnlargement:true})
           .png({compressionLevel:6})
@@ -517,7 +709,7 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     check(stat&&stat.isFile()&&stat.size>0,'Файл элемента недоступен.',404)
     return new Response(Bun.file(cacheFile),{
       status:200,
-      headers:privateImageHeaders('image/png',row.itemName+'.png',stat.size),
+      headers:withVary(privateImageHeaders('image/png',row.itemName+'.png',stat.size)),
     })
   })
 
@@ -542,6 +734,7 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
       let row=items.get(id)
       if(!row){
         row=loadPackItem(id)
+        check(!row.hidden,'Этот элемент скрыт и недоступен для отправки.',409)
         check(row.packKind==='emoji','Нужен элемент набора эмодзи.')
         check(canSeePack(s,{id:row.packId,ownerId:row.ownerId,official:row.official},me),'Нет доступа к этому набору.',403)
         items.set(id,row)
@@ -600,6 +793,7 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
       const packId=str(b.packId,80)
       const itemId=str(b.itemId,80)
       const row=loadPackItem(itemId)
+      check(!row.hidden,'Этот элемент скрыт и недоступен для отправки.',409)
       check(row.packId===packId,'Элемент не принадлежит указанному набору.',400)
       const expectedKind=b.kind==='pack_sticker'?'sticker':'emoji'
       check(row.packKind===expectedKind,'Тип элемента не соответствует вложению.',400)

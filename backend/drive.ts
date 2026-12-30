@@ -82,7 +82,43 @@ function underTrash(s:Store,type:'file'|'folder',row:DriveFile|DriveFolder){
   return ancestors(s,row.parentId).some(folder=>!!folder.trashedAt)
 }
 
+type DrivePlayer={id:string,name:string}
+type DrivePickerPlayer=DrivePlayer&{skin:number|boolean,revision:number}
+const trashedFolders=`WITH RECURSIVE trashed(id) AS (
+  SELECT id FROM folders WHERE trashedAt IS NOT NULL
+  UNION SELECT f.id FROM folders f JOIN trashed t ON f.parentId=t.id
+)`
+
 export function drive(s:Store,route:Routes){
+  route('GET','/api/admin/drive/users',req=>{
+    actor(s,req,'files.manage')
+    const users=s.all<DrivePickerPlayer>('SELECT id,name,skin IS NOT NULL skin,revision FROM users ORDER BY name COLLATE NOCASE')
+      .map(({id,name,skin,revision})=>({id,name,avatarUrl:skin?'/api/looks/'+encodeURIComponent(id)+'/skin?v='+revision:null}))
+    return {users}
+  })
+  route('GET','/api/admin/users/:id/drive',(req,{id})=>{
+    const me=actor(s,req,'files.manage')
+    return s.atomic(()=>{
+      const user=s.one<DrivePlayer>('SELECT id,name FROM users WHERE id=?',id)
+      check(user,'Игрок не найден.',404)
+      const folders=s.all<Pick<DriveFolder,'id'|'name'|'ownerId'|'parentId'|'createdAt'>>(`${trashedFolders}
+        SELECT f.id,f.name,f.ownerId,f.parentId,f.createdAt FROM folders f
+        WHERE f.ownerId=? AND NOT EXISTS(SELECT 1 FROM trashed t WHERE t.id=f.id)
+        ORDER BY f.name COLLATE NOCASE`,id)
+      const files=s.all<Pick<DriveFile,'id'|'name'|'ownerId'|'parentId'|'createdAt'|'size'|'mime'>&{linkActive:number}>(`${trashedFolders}
+        SELECT f.id,f.name,f.ownerId,f.parentId,f.createdAt,f.size,f.mime,
+          (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id)) linkActive
+        FROM files f
+        WHERE f.ownerId=? AND f.trashedAt IS NULL AND NOT EXISTS(SELECT 1 FROM trashed t WHERE t.id=f.parentId)
+        ORDER BY f.name COLLATE NOCASE`,id)
+      const folderIds=new Set(folders.map(folder=>folder.id))
+      const includeParent=<T extends {parentId:string|null}>(row:T)=>({
+        ...row,ownerName:user.name,parentId:row.parentId&&folderIds.has(row.parentId)?row.parentId:null
+      })
+      s.audit(me.id,'drive.read',id)
+      return {user,folders:folders.map(includeParent),files:files.map(({linkActive,...file})=>({...includeParent(file),url:'/api/content/'+file.id,linkActive:!!linkActive}))}
+    })
+  })
   route('GET','/api/drive',req=>{
     const me=actor(s,req)
     const allFiles=s.all<DriveFile>('SELECT f.*,u.name ownerName FROM files f JOIN users u ON u.id=f.ownerId')

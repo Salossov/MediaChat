@@ -1,9 +1,12 @@
 package dev.mediachat.client;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.NativeImage;
+import dev.mediachat.game.GameApi;
+import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.renderer.texture.DynamicTexture;
@@ -15,74 +18,163 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.tinyfd.TinyFileDialogs;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
-import java.util.UUID;
+import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static dev.mediachat.client.InventoryStyle.*;
 
 final class AccountPreview extends Screen {
-    private enum Page { LOGIN, MICROSOFT, SITE, WARDROBE, RENAME, WEB_EDIT }
+    private enum Page { LOGIN, WARDROBE }
+
     private enum Tab {
         PROFILE("Профиль", new ItemStack(Items.PLAYER_HEAD)),
         SKIN("Скин", new ItemStack(Items.LEATHER_CHESTPLATE)),
         CAPE("Плащ", new ItemStack(Items.CYAN_BANNER)),
         WINGS("Элитры", new ItemStack(Items.ELYTRA));
+
         final String label;
         final ItemStack icon;
-        Tab(String label, ItemStack icon) { this.label = label; this.icon = icon; }
-    }
 
-    static final class Profile {
-        String id = "не указан";
-        boolean signedIn, linked, thin;
-        String name = "Raphtalia";
-        final int[] choice = {0, 0, 1, 2};
-        final ResourceLocation[] files = new ResourceLocation[4];
-        final String[] filenames = new String[4];
-
-        void copyFrom(Profile other) {
-            id = other.id;
-            name = other.name;
-            signedIn = other.signedIn;
-            linked = other.linked;
-            thin = other.thin;
-            System.arraycopy(other.choice, 0, choice, 0, choice.length);
-            System.arraycopy(other.files, 0, files, 0, files.length);
-            System.arraycopy(other.filenames, 0, filenames, 0, filenames.length);
+        Tab(String label, ItemStack icon) {
+            this.label = label;
+            this.icon = icon;
         }
     }
 
-    private static final String[] SKIN_NAMES = {"Кай", "Алекс", "Ари", "Нур"};
-    private static final String[] FABRICS = {"Снять", "Прилив", "Аметист", "Янтарь"};
-    private static final int PANEL = 306, SIDE = 129, RIGHT = 169;
+    static final class Profile {
+        String id = "";
+        String name = "";
+        boolean signedIn;
+        boolean linked;
+        boolean thin;
+        final String[] lookPaths = new String[4];
+
+        void applyUser(JsonObject user) {
+            String nextId = GameApi.string(user.get("id"));
+            String nextName = GameApi.string(user.get("name"));
+            if (nextName.isBlank()) {
+                throw new IllegalArgumentException("Empty user name");
+            }
+            boolean nextLinked = user.has("linked") && user.get("linked").isJsonPrimitive()
+                    && user.get("linked").getAsJsonPrimitive().isBoolean()
+                    && user.get("linked").getAsBoolean();
+            boolean nextThin = false;
+            String[] nextPaths = new String[4];
+            JsonElement lookEl = user.get("look");
+            if (lookEl != null && lookEl.isJsonObject()) {
+                JsonObject look = lookEl.getAsJsonObject();
+                nextThin = look.has("thin") && look.get("thin").isJsonPrimitive()
+                        && look.get("thin").getAsJsonPrimitive().isBoolean()
+                        && look.get("thin").getAsBoolean();
+                nextPaths[Tab.SKIN.ordinal()] = parseLookPath(look.get("skin"), "skin");
+                nextPaths[Tab.CAPE.ordinal()] = parseLookPath(look.get("cape"), "cape");
+                nextPaths[Tab.WINGS.ordinal()] = parseLookPath(look.get("wings"), "wings");
+            }
+            id = nextId;
+            name = nextName;
+            linked = nextLinked;
+            thin = nextThin;
+            signedIn = true;
+            System.arraycopy(nextPaths, 0, lookPaths, 0, lookPaths.length);
+        }
+
+        void clear() {
+            id = "";
+            name = "";
+            signedIn = false;
+            linked = false;
+            thin = false;
+            for (int i = 0; i < lookPaths.length; i++) lookPaths[i] = null;
+        }
+    }
+
+    private static final int PANEL = 306;
+    private static final int SIDE = 129;
+    private static final int RIGHT = 169;
+    private static final int LOGIN_WIDTH = 232;
+    private static final int LOGIN_HEIGHT = 120;
+    private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
+    private static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
+    private static final int IHDR_LENGTH = 13;
+    private static final int IHDR_TYPE = 0x49484452;
+    private static final Pattern TEXTURE_PATH =
+            Pattern.compile("^/api/looks/[A-Za-z0-9_-]{1,64}/(skin|cape|wings)\\?v=\\d{1,12}$");
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
+    private static final int[] GLOBE = {
+            0x0f0, 0x30c, 0x492, 0x492, 0x909, 0xfff,
+            0x909, 0x909, 0x492, 0x492, 0x30c, 0x0f0
+    };
+
     private final Screen parent;
     private final Profile profile;
-    private final Profile draft = new Profile();
+    private final ResourceLocation[] remoteTextures = new ResourceLocation[4];
+    private final String[] loadedRemotePaths = new String[4];
+    private final ResourceLocation[] localFiles = new ResourceLocation[4];
+    private final String[] localNames = new String[4];
+    private final boolean[] remoteFailed = new boolean[4];
     private Page page;
     private Tab tab = Tab.PROFILE;
     private WardrobeModel model;
-    private EditBox nickname;
-    private int x, y;
+    private int x;
+    private int y;
     private float yaw = 24;
     private boolean rotating;
     private String error = "";
+    private String status = "";
     private boolean loginPending;
+    private boolean accountLoading;
+    private boolean initialSyncDone;
+    private Boolean thinOverride;
+    private long sessionEpoch;
+    private boolean screenClosed;
 
     AccountPreview(Screen parent, Profile profile) {
         super(Component.literal("MediaChat"));
         this.parent = parent;
         this.profile = profile;
-        draft.copyFrom(profile);
-        page = draft.signedIn ? Page.WARDROBE : Page.LOGIN;
+        this.page = profile.signedIn && GameSession.hasGameSession() ? Page.WARDROBE : Page.LOGIN;
+    }
+
+    private static String parseLookPath(JsonElement element, String expectedPart) {
+        if (element == null || element.isJsonNull() || !element.isJsonPrimitive()
+                || !element.getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        String value = element.getAsString();
+        Matcher matcher = TEXTURE_PATH.matcher(value);
+        return matcher.matches() && expectedPart.equals(matcher.group(1)) ? value : null;
+    }
+
+    private static boolean validPngDimensions(byte[] data, int expectedHeight) {
+        if (data.length < 24 || data.length > MAX_TEXTURE_BYTES) return false;
+        ByteBuffer header = ByteBuffer.wrap(data);
+        return header.getLong() == PNG_SIGNATURE
+                && header.getInt() == IHDR_LENGTH
+                && header.getInt() == IHDR_TYPE
+                && header.getInt() == 64
+                && header.getInt() == expectedHeight;
     }
 
     private void show(Page next) {
         rotating = false;
         error = "";
+        status = "";
         page = next;
         rebuildWidgets();
     }
@@ -96,31 +188,20 @@ final class AccountPreview extends Screen {
     @Override
     protected void init() {
         if (model == null) model = new WardrobeModel(minecraft);
+        if (!initialSyncDone) {
+            initialSyncDone = true;
+            if (GameSession.hasGameSession()) {
+                refreshAccount(false);
+            }
+        }
         boolean wardrobe = page == Page.WARDROBE;
-        x = (width - (wardrobe ? PANEL : 232)) / 2;
-        y = (height - (wardrobe ? 210 : page == Page.LOGIN ? 104 : 160)) / 2;
+        x = (width - (wardrobe ? PANEL : LOGIN_WIDTH)) / 2;
+        y = (height - (wardrobe ? 210 : LOGIN_HEIGHT)) / 2;
         if (wardrobe) {
             buildWardrobe();
-        } else if (page == Page.LOGIN) {
-            action(205, 7, 20, "×", this::onClose).setTooltip(Tooltip.create(Component.literal("Закрыть")));
-            addLoginButton(45, "Войти через Microsoft", Page.MICROSOFT);
-            addLoginButton(70, "Войти через сайт", Page.SITE);
         } else {
-            if (page == Page.RENAME) {
-                nickname = addRenderableWidget(new EditBox(font, x + 15, y + 55, 202, 20, Component.literal("Ник")));
-                nickname.setMaxLength(16);
-                nickname.setValue(draft.name);
-                nickname.setHint(Component.literal("Игровой ник"));
-                nickname.setResponder(value -> error = "");
-                setInitialFocus(nickname);
-            }
-            action(12, 128, 83, "Назад", this::onClose);
-            action(99, 128, 121, switch (page) {
-                case RENAME -> "Сменить ник";
-                case WEB_EDIT -> "Примерить";
-                case MICROSOFT -> draft.signedIn ? "Привязать" : "Войти";
-                default -> "Войти";
-            }, this::confirm);
+            action(205, 7, 20, "×", this::onClose).setTooltip(Tooltip.create(Component.literal("Закрыть")));
+            addLoginButton(85, loginPending ? "Ожидание браузера…" : "Войти через браузер");
         }
     }
 
@@ -129,74 +210,240 @@ final class AccountPreview extends Screen {
                 .bounds(x + left, y + top, w, 20).build());
     }
 
-    private static final int[] GLOBE = {
-            0x0f0, 0x30c, 0x492, 0x492, 0x909, 0xfff,
-            0x909, 0x909, 0x492, 0x492, 0x30c, 0x0f0
-    };
-
-    private void addLoginButton(int top, String label, Page target) {
-        addRenderableWidget(new Button(x + 14, y + top, 204, 21, Component.literal(label),
-                b -> show(target), text -> text.get()) {
+    private void addLoginButton(int top, String label) {
+        Button button = new Button(x + 14, y + top, 204, 21, Component.literal(label),
+                b -> startLogin(), text -> text.get()) {
             @Override
             protected void renderWidget(GuiGraphics g, int mx, int my, float tick) {
                 super.renderWidget(g, mx, my, tick);
-                int l = getX() + 8, t = getY() + 4;
-                if (target == Page.MICROSOFT) {
-                    g.fill(l, t, l + 6, t + 6, 0xfff25022);
-                    g.fill(l + 7, t, l + 13, t + 6, 0xff7fba00);
-                    g.fill(l, t + 7, l + 6, t + 13, 0xff00a4ef);
-                    g.fill(l + 7, t + 7, l + 13, t + 13, 0xffffb900);
-                } else {
-                    for (int row = 0; row < GLOBE.length; row++) {
-                        for (int col = 0; col < 12; col++) {
-                            if ((GLOBE[row] & (1 << col)) == 0) continue;
-                            int px = l + col, py = t + row;
-                            g.fill(px + 1, py + 1, px + 2, py + 2, 0xff254666);
-                            g.fill(px, py, px + 1, py + 1, 0xffb1efff);
-                        }
+                int l = getX() + 8;
+                int t = getY() + 4;
+                for (int row = 0; row < GLOBE.length; row++) {
+                    for (int col = 0; col < 12; col++) {
+                        if ((GLOBE[row] & (1 << col)) == 0) continue;
+                        int px = l + col;
+                        int py = t + row;
+                        g.fill(px + 1, py + 1, px + 2, py + 2, 0xff254666);
+                        g.fill(px, py, px + 1, py + 1, 0xffb1efff);
                     }
                 }
             }
-        });
+        };
+        button.active = !loginPending;
+        addRenderableWidget(button);
     }
 
-    private void confirm() {
-        if (page == Page.RENAME) {
-            String name = nickname.getValue().strip();
-            if (!name.matches("[a-zA-Z0-9_]{3,16}")) {
-                error = "Нужно 3–16 символов A–Z, 0–9 или _";
-                return;
-            }
-            draft.name = name;
-        }
-        if (page == Page.WEB_EDIT) {
-            int index = tab.ordinal();
-            draft.choice[index] = tab == Tab.SKIN ? (draft.choice[index] + 1) % 4
-                    : Math.max(0, draft.choice[index]) % 3 + 1;
-            show(Page.WARDROBE);
-            return;
-        }
-        if (page == Page.MICROSOFT || page == Page.SITE) {
-            if (loginPending) return;
-            loginPending = true;
-            error = "Ожидание подтверждения в браузере";
-            GameSession.login(uri -> net.minecraft.Util.getPlatform().openUri(uri)).whenComplete((user, failure) ->
-                    minecraft.execute(() -> {
-                        loginPending = false;
-                        if (failure != null) {
+    private void startLogin() {
+        if (loginPending) return;
+        long requestEpoch = ++sessionEpoch;
+        loginPending = true;
+        error = "";
+        status = "Подтвердите вход в браузере.";
+        rebuildWidgets();
+        GameSession.login(uri -> Util.getPlatform().openUri(uri)).whenComplete((user, failure) ->
+                minecraft.execute(() -> {
+                    if (requestEpoch != sessionEpoch) return;
+                    loginPending = false;
+                    if (failure != null) {
+                        if (!screenClosed) {
+                            status = "";
                             error = "Не удалось выполнить вход";
+                            rebuildWidgets();
+                        }
+                        return;
+                    }
+                    try {
+                        profile.applyUser(user);
+                    } catch (RuntimeException e) {
+                        if (!screenClosed) {
+                            status = "";
+                            error = "Некорректный ответ сервера";
+                            rebuildWidgets();
+                        }
+                        return;
+                    }
+                    if (!screenClosed) {
+                        thinOverride = null;
+                        releaseRemoteTextures();
+                        fetchRemoteLooks(requestEpoch);
+                        if (minecraft.screen == this) {
+                            select(Tab.PROFILE);
+                        }
+                    }
+                }));
+    }
+
+    private void refreshAccount(boolean showFeedback) {
+        String token = GameSession.accessToken();
+        if (token == null || token.isBlank() || accountLoading) return;
+        long requestEpoch = ++sessionEpoch;
+        accountLoading = true;
+        if (showFeedback) {
+            error = "";
+            status = "Обновление…";
+            rebuildWidgets();
+        }
+        GameApi.get("/api/me", token).whenComplete((user, failure) ->
+                minecraft.execute(() -> {
+                    if (requestEpoch != sessionEpoch || !Objects.equals(token, GameSession.accessToken())) return;
+                    accountLoading = false;
+                    if (failure != null) {
+                        if (showFeedback && !screenClosed) {
+                            status = "";
+                            error = String.valueOf(failure.getMessage()).contains("HTTP 401")
+                                    ? "Сеанс истек"
+                                    : "Не удалось обновить данные";
+                            rebuildWidgets();
+                        }
+                        return;
+                    }
+                    try {
+                        profile.applyUser(user);
+                    } catch (RuntimeException e) {
+                        if (showFeedback && !screenClosed) {
+                            status = "";
+                            error = "Некорректный ответ сервера";
+                            rebuildWidgets();
+                        }
+                        return;
+                    }
+                    if (!screenClosed) {
+                        if (localFiles[Tab.SKIN.ordinal()] == null) {
+                            thinOverride = null;
+                        }
+                        if (showFeedback) {
+                            status = "";
+                            error = "";
+                        }
+                        fetchRemoteLooks(requestEpoch);
+                        if (minecraft.screen == this) {
+                            if (page == Page.LOGIN) {
+                                select(Tab.PROFILE);
+                            } else {
+                                rebuildWidgets();
+                            }
+                        }
+                    }
+                }));
+    }
+
+    private void fetchRemoteLooks(long requestEpoch) {
+        if (screenClosed) return;
+        String token = GameSession.accessToken();
+        if (token == null || token.isBlank()) return;
+        for (int i = Tab.SKIN.ordinal(); i <= Tab.WINGS.ordinal(); i++) {
+            final int index = i;
+            final String path = profile.lookPaths[index];
+            if (path == null) {
+                releaseRemoteTexture(index);
+                remoteFailed[index] = false;
+                continue;
+            }
+            if (path.equals(loadedRemotePaths[index]) && remoteTextures[index] != null) {
+                continue;
+            }
+            final int expectedHeight = index == Tab.SKIN.ordinal() ? 64 : 32;
+            URI uri;
+            try {
+                URI origin = GameApi.origin();
+                uri = origin.resolve(path);
+                if (!Objects.equals(origin.getScheme(), uri.getScheme())
+                        || !Objects.equals(origin.getAuthority(), uri.getAuthority())) {
+                    remoteFailed[index] = true;
+                    continue;
+                }
+            } catch (IllegalArgumentException e) {
+                remoteFailed[index] = true;
+                continue;
+            }
+            HttpRequest request = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(8))
+                    .header("Authorization", "Bearer " + token)
+                    .GET()
+                    .build();
+            HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
+                    .thenApply(AccountPreview::readTextureBytes)
+                    .whenComplete((data, failure) -> minecraft.execute(() -> {
+                        if (screenClosed
+                                || requestEpoch != sessionEpoch
+                                || !Objects.equals(token, GameSession.accessToken())
+                                || !Objects.equals(path, profile.lookPaths[index])) {
                             return;
                         }
-                        draft.name = user.get("name").getAsString();
-                        draft.linked = user.get("linked").getAsBoolean();
-                        draft.id = user.get("id").getAsString();
-                        draft.signedIn = true;
-                        profile.copyFrom(draft);
-                        select(Tab.PROFILE);
+                        if (failure != null || data == null || !validPngDimensions(data, expectedHeight)) {
+                            releaseRemoteTexture(index);
+                            remoteFailed[index] = true;
+                            if (minecraft.screen == this) rebuildWidgets();
+                            return;
+                        }
+                        try {
+                            NativeImage image = NativeImage.read(data);
+                            releaseRemoteTexture(index);
+                            remoteTextures[index] = minecraft.getTextureManager()
+                                    .register("mediachat/account_look", new DynamicTexture(image));
+                            loadedRemotePaths[index] = path;
+                            remoteFailed[index] = false;
+                        } catch (IOException | RuntimeException e) {
+                            releaseRemoteTexture(index);
+                            remoteFailed[index] = true;
+                        }
+                        if (minecraft.screen == this) rebuildWidgets();
                     }));
-            return;
         }
-        select(Tab.PROFILE);
+    }
+
+    private static byte[] readTextureBytes(HttpResponse<InputStream> response) {
+        if (response.statusCode() != 200) {
+            closeQuietly(response.body());
+            throw new IllegalStateException("HTTP " + response.statusCode());
+        }
+        try (InputStream body = response.body(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = body.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_TEXTURE_BYTES) {
+                    throw new IllegalStateException("Texture too large");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read texture", e);
+        }
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream == null) return;
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void openSite() {
+        try {
+            Util.getPlatform().openUri(GameApi.origin());
+            error = "";
+            status = "Открыто в браузере";
+        } catch (RuntimeException failure) {
+            status = "";
+            error = "Не удалось открыть сайт";
+        }
+        rebuildWidgets();
+    }
+
+    private void logout() {
+        sessionEpoch++;
+        loginPending = false;
+        accountLoading = false;
+        thinOverride = null;
+        GameSession.logout();
+        profile.clear();
+        releaseLocalFiles();
+        releaseRemoteTextures();
+        show(Page.LOGIN);
     }
 
     private void buildWardrobe() {
@@ -217,79 +464,43 @@ final class AccountPreview extends Screen {
         action(11, 153, 22, "<", () -> yaw -= 45);
         action(96, 153, 22, ">", () -> yaw += 45);
         if (tab == Tab.PROFILE) {
-            action(SIDE, 51, RIGHT, "Сменить ник в сети", () -> show(Page.RENAME));
-            if (!draft.linked) {
-                action(SIDE, 103, RIGHT, "Привязать Microsoft", () -> net.minecraft.Util.getPlatform().openUri(java.net.URI.create(System.getenv().getOrDefault("MEDIA_CHAT_URL", "http://127.0.0.1:3210") + "/api/microsoft/start?mode=link")));
+            action(SIDE, 44, RIGHT, "Сменить ник на сайте", this::openSite);
+            if (!profile.linked) {
+                action(SIDE, 83, RIGHT, "Привязать на сайте", this::openSite);
             }
-            action(SIDE, 153, RIGHT, "Выйти из аккаунта", () -> {
-                GameSession.logout();
-                profile.signedIn = false;
-                releaseDraft();
-                draft.copyFrom(profile);
-                show(Page.LOGIN);
-            });
+            Button refresh = action(SIDE, 153, RIGHT, accountLoading ? "Обновление…" : "Обновить с сайта",
+                    () -> refreshAccount(true));
+            refresh.active = !accountLoading && GameSession.hasGameSession();
+            action(8, 182, 113, "Закрыть", this::onClose);
+            action(SIDE, 182, RIGHT, "Выйти из аккаунта", this::logout);
         } else {
-            for (int i = 0; i < 4; i++) addSwatch(i);
-            if (tab == Tab.SKIN) {
-                action(SIDE, 87, RIGHT, "Руки: " + (draft.thin ? "тонкие" : "обычные"), () -> {
-                    draft.thin = !draft.thin;
-                    show(Page.WARDROBE);
-                });
-            }
-            action(SIDE, 113, RIGHT, "Выбрать PNG", this::chooseFile);
-            action(SIDE, 137, RIGHT, "Изменить на сайте", () -> show(Page.WEB_EDIT));
             int i = tab.ordinal();
-            if (draft.files[i] != null && draft.choice[i] >= 0 && error.isEmpty()) {
-                action(SIDE, 159, RIGHT, "Вернуть свой PNG", () -> {
-                    draft.choice[i] = -1;
-                    show(Page.WARDROBE);
+            if (tab == Tab.SKIN) {
+                action(SIDE, 71, RIGHT, "Руки: " + (previewThin() ? "тонкие" : "обычные"), () -> {
+                    thinOverride = !previewThin();
+                    rebuildWidgets();
                 });
             }
-        }
-        action(8, 182, 113, "Отмена", this::onClose);
-        action(SIDE, 182, RIGHT, "Готово", () -> {
-            for (int i = 1; i < draft.files.length; i++) {
-                if (profile.files[i] != null && !profile.files[i].equals(draft.files[i])) {
-                    minecraft.getTextureManager().release(profile.files[i]);
-                }
+            action(SIDE, 96, RIGHT, "Выбрать PNG", this::chooseFile);
+            action(SIDE, 120, RIGHT, "Изменить на сайте", this::openSite);
+            if (localFiles[i] != null) {
+                action(SIDE, 144, RIGHT, "Сбросить PNG", () -> {
+                    releaseLocalFile(i);
+                    if (tab == Tab.SKIN) thinOverride = null;
+                    error = "";
+                    status = "";
+                    rebuildWidgets();
+                });
             }
-            profile.copyFrom(draft);
-            minecraft.setScreen(parent);
-        });
+            action(8, 182, 113, "Закрыть", this::onClose);
+            Button refresh = action(SIDE, 182, RIGHT, accountLoading ? "Обновление…" : "Обновить с сайта",
+                    () -> refreshAccount(true));
+            refresh.active = !accountLoading && GameSession.hasGameSession();
+        }
     }
 
-    private void addSwatch(int i) {
-        String label = tab == Tab.SKIN ? SKIN_NAMES[i] : FABRICS[i];
-        var swatch = new Button(x + SIDE + i * 43, y + 46, 40, 35, Component.literal(label),
-                b -> { draft.choice[tab.ordinal()] = i; show(Page.WARDROBE); }, text -> text.get()) {
-            @Override
-            protected void renderWidget(GuiGraphics g, int mx, int my, float tick) {
-                int l = getX(), t = getY();
-                boolean selected = draft.choice[tab.ordinal()] == i;
-                slot(g, l, t, 40, 35, selected ? 0xff224453 : 0xff454545);
-                if (selected || isHoveredOrFocused()) {
-                    g.renderOutline(l + 1, t + 1, 38, 33, selected ? 0xffffdd75 : -1);
-                }
-                if (tab == Tab.SKIN) {
-                    var skin = WardrobeModel.skin(i, draft.thin);
-                    g.blit(skin, l + 8, t + 5, 24, 24, 8, 8, 8, 8, 64, 64);
-                    com.mojang.blaze3d.systems.RenderSystem.enableBlend();
-                    g.blit(skin, l + 8, t + 5, 24, 24, 40, 8, 8, 8, 64, 64);
-                } else if (i == 0) {
-                    g.renderItem(new ItemStack(Items.BARRIER), l + 12, t + 9);
-                } else if (tab == Tab.CAPE) {
-                    g.blit(model.sample(i), l + 12, t + 5, 16, 25, 1, 1, 10, 16, 64, 32);
-                } else {
-                    for (int row = 0; row < 20; row++) {
-                        int gap = row / 4;
-                        g.blit(model.sample(i), l + 9 - gap, t + 7 + row, 10, 1, 24, 2 + row, 10, 1, 64, 32);
-                        g.blit(model.sample(i), l + 21 + gap, t + 7 + row, 10, 1, 34, 2 + row, -10, 1, 64, 32);
-                    }
-                }
-            }
-        };
-        swatch.setTooltip(Tooltip.create(Component.literal(label)));
-        addRenderableWidget(swatch);
+    private boolean previewThin() {
+        return thinOverride != null ? thinOverride : profile.thin;
     }
 
     private void chooseFile() {
@@ -302,61 +513,84 @@ final class AccountPreview extends Screen {
 
     @Override
     public void onFilesDrop(List<Path> files) {
-        if (page == Page.WARDROBE && tab != Tab.PROFILE && files.size() == 1) importFile(files.getFirst());
+        if (page == Page.WARDROBE && tab != Tab.PROFILE && files.size() == 1) {
+            importFile(files.getFirst());
+        }
     }
 
     private void importFile(Path path) {
         int i = tab.ordinal();
         int h = tab == Tab.SKIN ? 64 : 32;
         try (var input = Files.newInputStream(path)) {
-            byte[] data = input.readNBytes(1024 * 1024 + 1);
-            ByteBuffer header = ByteBuffer.wrap(data);
-            if (data.length < 24 || data.length > 1024 * 1024 || header.getLong() != 0x89504e470d0a1a0aL
-                    || header.getInt() != 13 || header.getInt() != 0x49484452
-                    || header.getInt() != 64 || header.getInt() != h) {
+            byte[] data = input.readNBytes(MAX_TEXTURE_BYTES + 1);
+            if (!validPngDimensions(data, h)) {
+                status = "";
                 error = "Нужен PNG 64×" + h + " до 1 МБ";
                 rebuildWidgets();
                 return;
             }
             NativeImage image = NativeImage.read(data);
-            discardFile(i);
-            draft.files[i] = minecraft.getTextureManager().register("mediachat/preview", new DynamicTexture(image));
-            draft.filenames[i] = path.getFileName().toString();
-            draft.choice[i] = -1;
+            releaseLocalFile(i);
+            localFiles[i] = minecraft.getTextureManager().register("mediachat/preview", new DynamicTexture(image));
+            localNames[i] = path.getFileName().toString();
+            status = "";
             error = "";
         } catch (IOException | RuntimeException e) {
+            status = "";
             error = "Не удалось открыть PNG";
         }
         rebuildWidgets();
     }
 
-    private void discardFile(int i) {
-        if (draft.files[i] != null && !draft.files[i].equals(profile.files[i])) {
-            minecraft.getTextureManager().release(draft.files[i]);
+    private void releaseLocalFile(int i) {
+        if (localFiles[i] != null) {
+            minecraft.getTextureManager().release(localFiles[i]);
+            localFiles[i] = null;
+        }
+        localNames[i] = null;
+    }
+
+    private void releaseLocalFiles() {
+        for (int i = 1; i < localFiles.length; i++) {
+            releaseLocalFile(i);
         }
     }
 
-    private void releaseDraft() {
-        for (int i = 1; i < draft.files.length; i++) discardFile(i);
+    private void releaseRemoteTexture(int i) {
+        if (remoteTextures[i] != null) {
+            minecraft.getTextureManager().release(remoteTextures[i]);
+            remoteTextures[i] = null;
+        }
+        loadedRemotePaths[i] = null;
+    }
+
+    private void releaseRemoteTextures() {
+        for (int i = 1; i < remoteTextures.length; i++) {
+            releaseRemoteTexture(i);
+            remoteFailed[i] = false;
+        }
     }
 
     private ResourceLocation texture(Tab part) {
-        int i = part.ordinal(), choice = draft.choice[i];
-        if (choice < 0) return draft.files[i];
-        if (part == Tab.SKIN) return WardrobeModel.skin(choice, draft.thin);
-        return choice == 0 ? null : model.sample(choice);
+        int i = part.ordinal();
+        if (localFiles[i] != null) return localFiles[i];
+        if (remoteTextures[i] != null) return remoteTextures[i];
+        return part == Tab.SKIN ? WardrobeModel.skin(0, previewThin()) : null;
     }
 
     @Override
     public void removed() {
-        releaseDraft();
-        model.release();
+        screenClosed = true;
+        releaseLocalFiles();
+        releaseRemoteTextures();
+        if (model != null) {
+            model.release();
+        }
     }
 
     @Override
     public void onClose() {
-        if (page == Page.LOGIN || page == Page.WARDROBE) minecraft.setScreen(parent);
-        else show(draft.signedIn ? Page.WARDROBE : Page.LOGIN);
+        minecraft.setScreen(parent);
     }
 
     @Override
@@ -366,12 +600,7 @@ final class AccountPreview extends Screen {
             rotating = true;
             return true;
         }
-        Page before = page;
-        boolean handled = super.mouseClicked(mx, my, button);
-        if (before != page && page == Page.RENAME) {
-            setFocused(nickname);
-        }
-        return handled;
+        return super.mouseClicked(mx, my, button);
     }
 
     @Override
@@ -394,46 +623,29 @@ final class AccountPreview extends Screen {
         renderPanorama(g, tick);
         g.fill(0, 0, width, height, 0x63081019);
         if (page == Page.WARDROBE) renderWardrobe(g);
-        else renderDialog(g);
-        g.drawCenteredString(font, "Макет MediaChat   |   Только на этом устройстве", width / 2, height - 13, 0xffe5e5e5);
+        else renderLoginDialog(g);
     }
 
     private void line(GuiGraphics g, String text, int left, int top, int color) {
         g.drawString(font, text, x + left, y + top, color, false);
     }
 
-    private void renderDialog(GuiGraphics g) {
-        frame(g, x, y, 232, page == Page.LOGIN ? 104 : 160);
-        String heading = switch (page) {
-            case LOGIN -> "Вход в MediaChat";
-            case RENAME -> "Смена ника";
-            case MICROSOFT -> "Microsoft";
-            case SITE -> "Вход через сайт";
-            case WEB_EDIT -> "Примерка с сайта";
-            default -> throw new IllegalStateException();
-        };
-        g.renderItem(new ItemStack(switch (page) {
-            case RENAME -> Items.NAME_TAG;
-            case MICROSOFT -> Items.GRASS_BLOCK;
-            case WEB_EDIT -> Items.PAINTING;
-            default -> Items.TRIPWIRE_HOOK;
-        }), x + 13, y + 10);
-        line(g, heading, 34, 15, TEXT);
-        if (page == Page.LOGIN) {
-            line(g, "Один профиль для всей сети", 14, 30, TEXT);
-        } else if (page == Page.RENAME) {
-            line(g, "Ник в сети: " + draft.name, 14, 36, TEXT);
-            line(g, error.isEmpty() ? "Латиница, цифры и _" : error, 14, 82, error.isEmpty() ? TEXT : 0x9c2020);
-            line(g, "UUID и прогресс сохранятся", 14, 104, TEXT);
+    private void renderLoginDialog(GuiGraphics g) {
+        frame(g, x, y, LOGIN_WIDTH, LOGIN_HEIGHT);
+        g.renderItem(new ItemStack(Items.TRIPWIRE_HOOK), x + 13, y + 10);
+        line(g, "Вход в MediaChat", 34, 15, TEXT);
+        if (loginPending) {
+            line(g, "Ожидание подтверждения", 14, 34, TEXT);
+            line(g, "Подтвердите вход в браузере.", 14, 47, TEXT);
         } else {
-            boolean web = page == Page.WEB_EDIT;
-            slot(g, x + 12, y + 34, 208, 43, 0xff303030);
-            g.drawCenteredString(font, web ? "Внешний вид" : draft.name, x + 116, y + 43, -1);
-            g.drawCenteredString(font, web ? "Новый вариант · " + tab.label : page == Page.MICROSOFT
-                    ? "Minecraft Java подтверждена" : "Аккаунт сети", x + 116, y + 60, 0xff96ef99);
-            line(g, web ? "Посмотрите новый вариант в игре." : error.isEmpty() ? "Подтвердите вход в браузере." : error, 13, 87, TEXT);
-            line(g, web ? "Изменения можно отменить." : page == Page.SITE
-                    ? "Войдите на сайте или зарегистрируйтесь." : "Привязка доступна на сайте.", 13, 102, TEXT);
+            line(g, "Один профиль для всей сети", 14, 34, TEXT);
+            line(g, "На сайте доступен вход по почте", 14, 47, TEXT);
+            line(g, "или через Microsoft", 14, 58, TEXT);
+        }
+        if (!error.isEmpty()) {
+            line(g, font.plainSubstrByWidth(error, LOGIN_WIDTH - 28), 14, 71, 0x9c2020);
+        } else if (!status.isEmpty() && !loginPending) {
+            line(g, font.plainSubstrByWidth(status, LOGIN_WIDTH - 28), 14, 71, TEXT);
         }
     }
 
@@ -443,33 +655,47 @@ final class AccountPreview extends Screen {
         g.fillGradient(x + 9, y + 30, x + 120, y + 175, 0xff172335, 0xff476073);
         g.fill(x + 41, y + 143, x + 88, y + 148, 0x50000000);
         g.fill(x + 47, y + 148, x + 82, y + 150, 0x50000000);
-        model.draw(g, x + 64, y + 146, yaw, texture(Tab.SKIN), draft.thin,
+        model.draw(g, x + 64, y + 146, yaw, texture(Tab.SKIN), previewThin(),
                 texture(Tab.CAPE), tab == Tab.WINGS ? texture(Tab.WINGS) : null);
-        String caption = font.width(draft.name) > 59 ? font.plainSubstrByWidth(draft.name, 52) + "..." : draft.name;
+        String name = profile.name.isBlank() ? "Игрок" : profile.name;
+        String caption = font.width(name) > 59 ? font.plainSubstrByWidth(name, 52) + "..." : name;
         g.drawCenteredString(font, caption, x + 64, y + 159, -1);
         if (tab == Tab.PROFILE) {
-            line(g, draft.name, SIDE, 34, TEXT);
-            line(g, "Аккаунт Microsoft", SIDE, 81, TEXT);
-            if (draft.linked) {
-                slot(g, x + SIDE, y + 95, RIGHT, 22, 0xff344339);
-                g.drawCenteredString(font, "Java подтверждена", x + 213, y + 102, 0xffa3f6ac);
+            line(g, font.plainSubstrByWidth(name, RIGHT), SIDE, 31, TEXT);
+            line(g, "Аккаунт Microsoft", SIDE, 71, TEXT);
+            if (profile.linked) {
+                slot(g, x + SIDE, y + 83, RIGHT, 20, 0xff344339);
+                g.drawCenteredString(font, "Java подтверждена", x + SIDE + RIGHT / 2, y + 89, 0xffa3f6ac);
             }
-            line(g, "UUID сети", SIDE, 128, TEXT);
-            String id = draft.id;
-            line(g, font.plainSubstrByWidth(id, RIGHT), SIDE, 140, 0x265969);
+            line(g, "UUID сети", SIDE, 110, TEXT);
+            String id = profile.id.isBlank() ? "не указан" : profile.id;
+            line(g, font.plainSubstrByWidth(id, RIGHT), SIDE, 121, 0x265969);
+            if (!error.isEmpty()) {
+                line(g, font.plainSubstrByWidth(error, RIGHT), SIDE, 136, 0x9c2020);
+            } else if (!status.isEmpty()) {
+                line(g, font.plainSubstrByWidth(status, RIGHT), SIDE, 136, TEXT);
+            }
         } else {
-            int i = tab.ordinal(), choice = draft.choice[i];
-            String label = choice < 0 ? draft.filenames[i] :
-                    tab == Tab.SKIN ? SKIN_NAMES[choice] : choice == 0 ?
-                    (tab == Tab.CAPE ? "Без плаща" : "Без элитр") : FABRICS[choice];
-            line(g, font.plainSubstrByWidth(label, RIGHT), SIDE, 32, TEXT);
+            int i = tab.ordinal();
+            String label;
+            if (localFiles[i] != null) {
+                label = localNames[i];
+            } else if (profile.lookPaths[i] != null) {
+                label = remoteFailed[i] ? "Ошибка загрузки с сайта"
+                        : remoteTextures[i] != null ? "Сохранено на сайте" : "Загрузка с сайта…";
+            } else {
+                label = tab == Tab.SKIN ? "Стандартный скин" : tab == Tab.CAPE ? "Без плаща" : "Без элитр";
+            }
+            line(g, font.plainSubstrByWidth(label, RIGHT), SIDE, 32,
+                    remoteFailed[i] && localFiles[i] == null ? 0x9c2020 : TEXT);
+            line(g, "Только предпросмотр", SIDE, 44, TEXT);
+            line(g, "Не сохраняется на сайте", SIDE, 55, TEXT);
             if (tab != Tab.SKIN) {
-                line(g, tab == Tab.WINGS ? "Вид с надетыми элитрами" : "Плащ виден без элитр", SIDE, 94, TEXT);
+                line(g, tab == Tab.WINGS ? "Вид с надетыми элитрами" : "Плащ виден без элитр", SIDE, 76, TEXT);
             }
             String format = tab == Tab.SKIN ? "64×64" : "64×32";
-            if (draft.files[i] == null || choice < 0 || !error.isEmpty()) {
-                line(g, error.isEmpty() ? "PNG " + format + " до 1 МБ" : error, SIDE, 164, error.isEmpty() ? TEXT : 0x9c2020);
-            }
+            String hint = !error.isEmpty() ? error : !status.isEmpty() ? status : "PNG " + format + " до 1 МБ";
+            line(g, font.plainSubstrByWidth(hint, RIGHT), SIDE, 169, error.isEmpty() ? TEXT : 0x9c2020);
         }
     }
 }

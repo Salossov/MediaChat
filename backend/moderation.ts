@@ -1,4 +1,4 @@
-import {actor,check,json,now,ok,str,uuid,type Store,type User,type Routes} from './core'
+import {actor,check,highestRole,json,now,ok,str,uuid,type Store,type User,type Routes} from './core'
 import {notify} from './community'
 
 const labels={ban:'Блокировка входа',mute:'Ограничение чата',warning:'Предупреждение'}
@@ -11,8 +11,7 @@ export function moderation(s:Store,route:Routes){
   }
   function allowed(me:User,id:string){
     const roles=s.roles()
-    const rank=(user:User)=>Math.max(0,...roles.filter(r=>user.roleIds.includes(r.id)).map(r=>r.position))
-    check(me.id!==id&&rank(me)>rank(s.user(id,roles)),'Нельзя применять меры к себе, равной или старшей роли.',403)
+    check(me.id!==id&&highestRole(roles,me)>highestRole(roles,s.user(id,roles)),'Нельзя применять меры к себе, равной или старшей роли.',403)
   }
   const moderator=(req:Request)=>actor(s,req,'chat.moderate')
   route('POST','/api/complaints',async req=>{
@@ -44,7 +43,7 @@ export function moderation(s:Store,route:Routes){
     const b=await json(req,4096),me=moderator(req),subject=target(b.name),reason=str(b.reason,500,3)
     const kind=str(b.kind,10)
     check(kind==='ban'||kind==='mute'||kind==='warning')
-    check(kind!=='ban'||me.roleIds.includes('owner'),'Только владелец может закрывать доступ к игре.',403)
+    check(kind!=='ban'||me.isOwner,'Только владелец может закрывать доступ к игре.',403)
     const minutes=b.minutes??0
     check(typeof minutes==='number'&&Number.isSafeInteger(minutes)&&minutes>=0&&minutes<=525600)
     const untilAt=minutes&&kind!=='warning'?new Date(Date.now()+minutes*60000).toISOString():null
@@ -64,7 +63,7 @@ export function moderation(s:Store,route:Routes){
       const row=s.one<{subject:string,kind:string,issuedBy:string}>('SELECT subject,kind,issuedBy FROM sanctions WHERE id=?',id)
       check(row,'Запись не найдена.',404)
       allowed(me,row.subject)
-      check(me.roleIds.includes('owner')||row.issuedBy===me.id&&row.kind!=='ban','Нельзя отменить чужое решение.',403)
+      check(me.isOwner||row.issuedBy===me.id&&row.kind!=='ban','Нельзя отменить чужое решение.',403)
       check(s.run('UPDATE sanctions SET revoked=?,revokedBy=? WHERE id=? AND revoked IS NULL AND (untilAt IS NULL OR untilAt>?)',now(),me.id,id,now()).changes,'Мера уже не действует.',409)
       s.audit(me.id,'moderation.revoke',id)
       notify(s,row.subject,'moderation.revoke','Мера отменена. '+labels[row.kind as keyof typeof labels])

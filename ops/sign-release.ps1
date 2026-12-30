@@ -3,18 +3,18 @@ param([string]$Tag, [switch]$Local, [string]$Notes = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $exe = Join-Path $root 'build/MediaChat.exe'
+$file = Get-Item -LiteralPath $exe
+if ($file.Length -gt 256MB) { throw 'Desktop EXE exceeds the signed updater limit.' }
 $bytes = [IO.File]::ReadAllBytes($exe)
-$assembly = [Reflection.Assembly]::Load($bytes)
-$version = $assembly.GetName().Version.ToString()
+$version = $file.VersionInfo.FileVersion
 if ($version -cne (Get-Content -Raw "$root/desktop/version.txt").Trim() -or $Tag -cne "v$version") {
     throw 'Tag, version.txt and EXE version must match exactly.'
 }
-$flags = [Reflection.BindingFlags]'Static,NonPublic'
-$keys = $assembly.GetType('MediaChat.SelfUpdateTrust', $true).GetField('PinnedKeys', $flags).GetValue($null)
-$pin = Get-Content -Raw "$root/desktop/updater-public.json" | ConvertFrom-Json
-if ($keys.Length -ne 1 -or $keys[0].x -cne $pin.x -or $keys[0].y -cne $pin.y) { throw 'Unexpected public key in EXE.' }
-$verifier = $assembly.GetType('MediaChat.SelfUpdateVerifier', $true)
-$meta = $assembly.CreateInstance('MediaChat.SelfUpdateMetadata')
+$sources = 'Api','Profiles','Broker','SelfUpdate' | ForEach-Object { "$root/desktop/$_.cs" }
+Add-Type -Path ($sources + "$PSScriptRoot/ReleaseBundle.cs") -CompilerOptions '/define:NET'
+$pin = [IO.File]::ReadAllBytes("$root/desktop/updater-public.json")
+$publicKey = [MediaChat.ReleaseBundle]::Inspect($bytes, [version]$version, $pin)
+$meta = [MediaChat.SelfUpdateMetadata]::new()
 $meta.channel = 'stable'
 $meta.version = $version
 $meta.minVersion = ''
@@ -26,7 +26,7 @@ $now = [DateTime]::UtcNow
 $meta.publishedAt = $now.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
 $meta.expiresAt = $now.AddDays(90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
 $meta.notes = $Notes
-$payload = $verifier.GetMethod('CanonicalPayload', $flags).Invoke($null, @($meta, $keys[0].id))
+$payload = [MediaChat.ReleaseBundle]::Payload($meta, $publicKey.id)
 $key = [Security.Cryptography.ECDsa]::Create()
 try {
     if ($Local) {
@@ -49,14 +49,13 @@ try {
 }
 $envelope = [ordered]@{
     format = 'mediachat-desktop-update-v1'
-    keyId = $keys[0].id
+    keyId = $publicKey.id
     algorithm = 'ECDSA-P256-SHA256'
     signature = [Convert]::ToBase64String($sig).TrimEnd('=').Replace('+','-').Replace('/','_')
     metadata = $meta
 }
 $json = [Text.Encoding]::UTF8.GetBytes(($envelope | ConvertTo-Json -Depth 4 -Compress))
-$verifyArgs = [object[]]@($json, $keys, 'stable', [version]'0.0.0.0', [DateTimeOffset]::UtcNow, $null, $false, $null)
-$null = $verifier.GetMethod('VerifyEnvelopeJson', $flags).Invoke($null, $verifyArgs)
+[MediaChat.ReleaseBundle]::Verify($json, $publicKey)
 $dest = Join-Path $root "build/releases/$Tag"
 [IO.Directory]::CreateDirectory("$dest/files") | Out-Null
 [IO.File]::WriteAllBytes("$dest/files/$($meta.sha256).exe", $bytes)

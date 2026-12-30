@@ -41,24 +41,38 @@ export async function json(req:Request,max=180000){
   check(body && typeof body==='object' && !Array.isArray(body))
   return body
 }
+export const DISPLAY_NAME_COOLDOWN_MS=15*60*1000
+export const MINECRAFT_NAME_COOLDOWN_MS=7*24*60*60*1000
+export function cooldownNextAt(changedAt:string|null|undefined,cooldownMs:number,atMs=Date.now()):string|null{
+  if(!changedAt)return null
+  const parsed=Date.parse(changedAt)
+  if(!Number.isFinite(parsed))return null
+  const next=parsed+cooldownMs
+  return next>atMs?new Date(next).toISOString():null
+}
+export function avatarUrl(id:string,present:boolean|number,revision:number):string|null{
+  return present?'/api/looks/'+encodeURIComponent(id)+'/avatar?v='+Number(revision):null
+}
 export type Role={id:string,name:string,color:string,position:number,allow:string[],deny:string[],system:boolean}
-export type User={id:string,name:string,email:string,linked:boolean,quota:number,used:number,roleIds:string[],permissions:string[],look:{skin:string|null,cape:string|null,wings:string|null,thin:boolean}}
+export type User={id:string,name:string,handle:string,minecraftName:string,minecraftNameLocked:boolean,minecraftNameNextAt:string|null,displayNameNextAt:string|null,avatarUrl:string|null,email:string,linked:boolean,quota:number,used:number,isOwner:boolean,roleIds:string[],permissions:string[],look:{skin:string|null,cape:string|null,wings:string|null,thin:boolean}}
 export type Session={hash:string,userId:string,kind:string}
 export type Config={
   dir:string,origin:string,serverKey:string,mods:string,exe:string,newWorld?:boolean
 }
 export const permissions=[
  'files.upload','files.share','files.manage','packs.view','packs.create','packs.add','packs.official','packs.manage',
- 'roles.view','roles.manage','roles.assign','quota.manage','reports.view','chat.send','chat.moderate','groups.create','game.join'
+ 'roles.view','roles.manage','roles.assign','quota.manage','reports.view','chat.send','chat.moderate','groups.create','game.join','minecraft.permissions.manage'
 ]
 const defaults=['files.upload','files.share','packs.view','packs.create','packs.add','chat.send','groups.create','game.join']
 export function effective(roles:Role[]){
-  if(roles.some(r=>r.id==='owner'))return [...permissions]
   return permissions.filter(p=>{
     const decisions=roles.filter(r=>r.allow.includes(p)||r.deny.includes(p))
     const highest=Math.max(...decisions.map(r=>r.position))
     return decisions.length>0&&!decisions.some(r=>r.position===highest&&r.deny.includes(p))
   })
+}
+export function highestRole(roles:Role[],user:User){
+  return user.isOwner?Infinity:Math.max(...roles.filter(r=>user.roleIds.includes(r.id)).map(r=>r.position))
 }
 export class Store{
   db:Database|PostgresStoreDb
@@ -73,13 +87,37 @@ export class Store{
     }else this.db=new Database(join(config.dir,'mediachat.sqlite'),{create:true,strict:true})
     this.db.exec(readFileSync(join(import.meta.dir,'schema.sql'),'utf8'))
     if(driver==='postgres')this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_name_nocase ON users(lower(name)); CREATE UNIQUE INDEX IF NOT EXISTS users_email_nocase ON users(lower(email)); CREATE UNIQUE INDEX IF NOT EXISTS roles_name_nocase ON roles(lower(name));')
-    const fileColumns=this.all<{name:string}>(driver==='postgres'?'SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=\'files\'':'PRAGMA table_info(files)').map(column=>column.name)
+    const columnsOf=(table:string)=>this.all<{name:string}>(driver==='postgres'?`SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='${table.toLowerCase()}'`:'PRAGMA table_info('+table+')').map(column=>column.name)
+    const fileColumns=columnsOf('files')
     for(const [name,definition] of [['parentId','TEXT'],['starred','INTEGER NOT NULL DEFAULT 0'],['trashedAt','TEXT'],['shareName','TEXT']] as const)
       if(!fileColumns.includes(name))this.db.exec('ALTER TABLE files ADD COLUMN '+name+' '+definition)
+    const userColumns=columnsOf('users')
+    for(const [name,definition] of [
+      ['minecraftName','TEXT'],
+      ['minecraftNameChangedAt','TEXT'],
+      ['displayNameChangedAt','TEXT'],
+      ['avatar','BLOB'],
+      ['avatarRevision','INTEGER NOT NULL DEFAULT 0']
+    ] as const)
+      if(!userColumns.includes(name))this.db.exec('ALTER TABLE users ADD COLUMN '+name+' '+definition)
+    const regColumns=columnsOf('registrations')
+    if(!regColumns.includes('minecraftName'))this.db.exec('ALTER TABLE registrations ADD COLUMN minecraftName TEXT')
     this.run('UPDATE files SET shareName=name WHERE share IS NOT NULL AND shareName IS NULL')
-    for(const [id,name,color,position,allow] of [
-      ['owner','Владелец','#ffbf6b',1000000,permissions],['everyone','Все игроки','#b7abdb',0,defaults]
-    ] as const)this.run("INSERT OR IGNORE INTO roles VALUES(?,?,?,?,?,'[]',1)",id,name,color,position,JSON.stringify(allow))
+    this.atomic(()=>{
+      for(const row of this.all<{id:string,name:string}>(`SELECT u.id,u.name FROM users u
+        WHERE NOT EXISTS(SELECT 1 FROM account_handles h WHERE h.userId=u.id) ORDER BY u.id`))
+        this.accountHandle(row.id,row.name)
+      // Creating the singleton also marks the legacy migration as run.
+      const {changes}=this.run(`INSERT INTO instance_owner_bootstrap(id,initialized)
+        VALUES(1,CASE WHEN EXISTS(SELECT 1 FROM users) THEN 1 ELSE 0 END) ON CONFLICT(id) DO NOTHING`)
+      if(changes){
+        this.run(`INSERT INTO instance_owners(userId,createdAt)
+          SELECT m.userId,? FROM membership m JOIN roles r ON r.id=m.roleId JOIN users u ON u.id=m.userId
+          WHERE r.id='owner' AND r.system=1 ON CONFLICT(userId) DO NOTHING`,now())
+        this.run("DELETE FROM roles WHERE id='owner' AND system=1")
+      }
+      this.run("INSERT OR IGNORE INTO roles VALUES(?,?,?,?,?,'[]',1)",'everyone','Все игроки','#b7abdb',0,JSON.stringify(defaults))
+    })
     this.prune()
   }
   prune(){
@@ -112,22 +150,53 @@ export class Store{
   }
   roles(){
     type Row=Omit<Role,'allow'|'deny'|'system'>&{allow:string,deny:string,system:number}
-    return this.all<Row>('SELECT * FROM roles ORDER BY position DESC,name').map((r):Role=>({
+    return this.all<Row>("SELECT * FROM roles WHERE id<>'owner' ORDER BY position DESC,name").map((r):Role=>({
       ...r,system:!!r.system,allow:JSON.parse(r.allow),deny:JSON.parse(r.deny)
     }))
   }
-  user(id:string,roles=this.roles()):User{
-    const row=this.one<{name:string,email:string,quota:number,linked:number,used:number,revision:number,thin:number,skin:number,cape:number,wings:number}>(
-      `SELECT name,email,quota,minecraft IS NOT NULL linked,revision,thin,skin IS NOT NULL skin,cape IS NOT NULL cape,wings IS NOT NULL wings,
+  user(id:string,roles=this.roles(),scope:'backend'|'game'='backend'):User{
+    const row=this.one<{
+      name:string,email:string,quota:number,linked:number,used:number,isOwner:boolean|number,
+      revision:number,thin:number,skin:number,cape:number,wings:number,
+      minecraftName:string|null,minecraftNameChangedAt:string|null,displayNameChangedAt:string|null,
+      hasAvatar:number|boolean,avatarRevision:number
+    }>(
+      `SELECT name,email,quota,minecraft IS NOT NULL linked,revision,thin,
+        skin IS NOT NULL skin,cape IS NOT NULL cape,wings IS NOT NULL wings,
+        minecraftName,minecraftNameChangedAt,displayNameChangedAt,
+        avatar IS NOT NULL hasAvatar,avatarRevision,
+        EXISTS(SELECT 1 FROM instance_owners WHERE userId=users.id) isOwner,
         (SELECT coalesce(sum(size),0) FROM files WHERE ownerId=users.id) used FROM users WHERE id=?`,id)
     check(row,'Игрок не найден.',404)
-    const roleIds=this.all<{roleId:string}>('SELECT roleId FROM membership WHERE userId=?',id).map(r=>r.roleId)
+    const isOwner=!!row.isOwner
+    const linked=!!row.linked
+    const handle=this.accountHandle(id,row.name)
+    const roleIds=this.all<{roleId:string}>("SELECT roleId FROM membership WHERE userId=? AND roleId<>'owner'",id).map(r=>r.roleId)
+    const assigned=effective(roles.filter(r=>roleIds.includes(r.id)))
+    const allowed=isOwner&&scope==='backend'?permissions.filter(p=>p!=='game.join'||assigned.includes(p)):assigned
     const part=(key:'skin'|'cape'|'wings')=>row[key]?'/api/looks/'+id+'/'+key+'?v='+row.revision:null
     const restrictions=this.all<{kind:string}>("SELECT kind FROM sanctions WHERE subject=? AND revoked IS NULL AND (untilAt IS NULL OR untilAt>?) AND kind IN ('ban','mute')",id,now())
     const banned=restrictions.some(r=>r.kind==='ban')
-    return {id,name:row.name,email:row.email,quota:row.quota,used:row.used,linked:!!row.linked,roleIds,
-      permissions:effective(roles.filter(r=>roleIds.includes(r.id))).filter(p=>!(p==='game.join'&&banned||p==='chat.send'&&restrictions.length)),
+    const atMs=Date.now()
+    return {id,name:row.name,handle,
+      minecraftName:row.minecraftName??row.name,
+      minecraftNameLocked:linked,
+      minecraftNameNextAt:linked?null:cooldownNextAt(row.minecraftNameChangedAt,MINECRAFT_NAME_COOLDOWN_MS,atMs),
+      displayNameNextAt:cooldownNextAt(row.displayNameChangedAt,DISPLAY_NAME_COOLDOWN_MS,atMs),
+      avatarUrl:avatarUrl(id,row.hasAvatar,row.avatarRevision),
+      email:row.email,quota:row.quota,used:row.used,linked,isOwner,roleIds,
+      permissions:allowed.filter(p=>!(p==='game.join'&&banned||p==='chat.send'&&restrictions.length)),
       look:{skin:part('skin'),cape:part('cape'),wings:part('wings'),thin:!!row.thin}}
+  }
+  gameUser(id:string){return this.user(id,undefined,'game')}
+  accountHandle(id:string,name:string){
+    const stored=this.one<{handle:string}>('SELECT handle FROM account_handles WHERE userId=?',id)
+    if(stored)return stored.handle
+    const base=name.toLowerCase()
+    const insert='INSERT INTO account_handles(userId,handle) VALUES(?,?) ON CONFLICT DO NOTHING'
+    if(this.run(insert,id,base).changes)return base
+    this.run(insert,id,`${base}-${id}`)
+    return this.one<{handle:string}>('SELECT handle FROM account_handles WHERE userId=?',id)!.handle
   }
 }
 export function permit(user:User,permission:string){
@@ -148,7 +217,8 @@ export function session(store:Store,req:Request,kind?:string){
   return result
 }
 export function actor(store:Store,req:Request,permission?:string,kind='web'){
-  const user=store.user(session(store,req,kind).userId)
+  const {userId}=session(store,req,kind)
+  const user=kind==='game'?store.gameUser(userId):store.user(userId)
   if(permission)permit(user,permission)
   return user
 }

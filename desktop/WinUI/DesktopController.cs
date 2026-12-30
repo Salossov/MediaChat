@@ -1,0 +1,1534 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.Serialization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Windows.Storage.Pickers;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Graphics.Imaging;
+
+namespace MediaChat;
+
+internal sealed class DesktopController : INotifyPropertyChanged
+{
+    private static readonly TimeSpan RegularInterval = TimeSpan.FromMinutes(30);
+    private const string OriginVariable = "MEDIA_CHAT_URL";
+    private readonly MainWindow window;
+    private readonly string storageRoot;
+    private readonly DispatcherQueueTimer timer;
+    private readonly DispatcherQueueTimer gameTimer;
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly SemaphoreSlim dialogs = new(1);
+    private Api api;
+    private Storage storage;
+    private Installer installer;
+    private Broker broker;
+    private MetricsClient metricsClient;
+    private SelfUpdateManager selfUpdater;
+    private DesktopPreferences preferences;
+    private CancellationTokenSource telemetryLifetime;
+    private CancellationTokenSource packEventsLifetime;
+    private CancellationTokenSource originLifetime;
+    private CancellationTokenSource selectionLifetime;
+    private CancellationTokenSource active;
+    private TaskCompletionSource activeCompletion;
+    private NativeTray tray;
+    private Session session;
+    private BrokerConfig brokerConfig;
+    private Profile selectedProfile;
+    private LauncherOption selectedLauncher;
+    private bool replacingLaunchers;
+    private bool replacingProfiles;
+    private bool exiting;
+    private bool closed;
+    private bool started;
+    private bool switchingOrigin;
+    private bool serverReady;
+    private bool authenticated;
+    private bool settingsOpen;
+    private bool brokerApprovalPending;
+    private bool checkingUpdates;
+    private string deferredPackFolder;
+    private bool deferredNotified;
+    private bool observingGame;
+    private bool gameRunning;
+    private bool selectedGameRunning;
+    private string launchedGameFolder;
+    private bool packPublished;
+    private bool packCheckPending;
+    private bool packCheckQueued;
+    private bool packUpdateAvailable;
+    private bool buildInstalled;
+    private int accountGeneration;
+    private string status = "";
+    private string serverError = "";
+    private string connectionStatus = "";
+    private string updateNotice;
+    private string accountName = "Вход не выполнен";
+    private string accountHandle = "";
+    private string accountId = "";
+    private string buildStatus = "Сборка не выбрана";
+    private string javaStatus = "";
+    private string javaCatalogStatus = "";
+    private string installedJavaStatus = "";
+    private bool loadingJavaCatalog;
+    private CancellationTokenSource javaScan;
+    private JavaRelease selectedJavaRelease;
+    private string avatarInitials = "?";
+    private ImageSource avatar;
+
+    internal DesktopController(MainWindow window, string storageRoot = null, string origin = null)
+    {
+        this.window = window;
+        this.storageRoot = storageRoot ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MediaChat", "Desktop");
+        timer = window.DispatcherQueue.CreateTimer();
+        timer.Interval = RegularInterval;
+        timer.Tick += async (_, _) => await CheckScheduledUpdatesAsync();
+        gameTimer = window.DispatcherQueue.CreateTimer();
+        gameTimer.Interval = TimeSpan.FromSeconds(2);
+        gameTimer.Tick += async (_, _) => await ObserveGameAsync();
+        var configured = origin ?? Environment.GetEnvironmentVariable(OriginVariable) ?? Storage.PreferredOrigin(this.storageRoot);
+        string normalized = null;
+        if (configured != null)
+        {
+            try { normalized = NormalizeServerAddress(configured); }
+            catch (InvalidDataException ex) { ServerError = ex.Message; }
+        }
+        HasConfiguredOrigin = normalized != null;
+        Connect(normalized);
+    }
+
+    public event PropertyChangedEventHandler PropertyChanged;
+    internal bool HasConfiguredOrigin { get; private set; }
+    public string Origin => api.Origin;
+    public string ServerError { get => serverError; private set => Set(ref serverError, value); }
+    public string ConnectionStatus { get => connectionStatus; private set => Set(ref connectionStatus, value); }
+    public bool ServerReady => serverReady;
+    public bool IsAuthenticated => serverReady && authenticated;
+    public string Status { get => status; private set => Set(ref status, value); }
+    public string AccountName { get => accountName; private set => Set(ref accountName, value); }
+    public string AccountHandle { get => accountHandle; private set => Set(ref accountHandle, value); }
+    public string AccountId { get => accountId; private set => Set(ref accountId, value); }
+    public string BuildStatus { get => buildStatus; private set => Set(ref buildStatus, value); }
+    public string JavaStatus { get => javaStatus; private set => Set(ref javaStatus, value); }
+    public string JavaCatalogStatus { get => javaCatalogStatus; private set => Set(ref javaCatalogStatus, value); }
+    public string InstalledJavaStatus { get => installedJavaStatus; private set => Set(ref installedJavaStatus, value); }
+    public string AvatarInitials { get => avatarInitials; private set => Set(ref avatarInitials, value); }
+    public ImageSource Avatar { get => avatar; private set => Set(ref avatar, value); }
+    public string LoginLabel => IsAuthenticated ? "Выйти из аккаунта" : "Войти в аккаунт";
+    public ObservableCollection<Profile> Profiles { get; } = new();
+    public ObservableCollection<LauncherOption> Launchers { get; } = new();
+    public ObservableCollection<JavaRelease> JavaReleases { get; } = new();
+    public ObservableCollection<InstalledJava> InstalledJavaRuntimes { get; } = new();
+    public JavaRelease SelectedJavaRelease
+    {
+        get => selectedJavaRelease;
+        set
+        {
+            if (Equals(selectedJavaRelease, value)) return;
+            Set(ref selectedJavaRelease, value);
+            Changed(nameof(CanInstallJava));
+        }
+    }
+    public LauncherOption SelectedLauncher { get => selectedLauncher; private set => Set(ref selectedLauncher, value); }
+    public Profile SelectedProfile
+    {
+        get => selectedProfile;
+        set
+        {
+            if (replacingProfiles || value == selectedProfile) return;
+            SelectProfile(value);
+        }
+    }
+    public string SelectedPath => SelectedProfile?.Folder ?? "";
+    public bool IsBusy => active != null;
+    public bool IsReady => !IsBusy && !exiting && !switchingOrigin;
+    public bool CanApplyOrigin => !exiting && !switchingOrigin;
+    public bool IsPrismLauncher => SelectedLauncher?.SupportsImport == true;
+    private bool IsInstanceLauncher => IsPrismLauncher || string.Equals(Path.GetFileName(SelectedLauncher?.ExecutablePath),
+        "MultiMC.exe", StringComparison.OrdinalIgnoreCase);
+    public bool CanImportPrism => IsAuthenticated && IsReady && IsPrismLauncher;
+    public bool CanBrowseProfile => IsAuthenticated && IsReady && !IsInstanceLauncher;
+    public bool CanInstallJava => IsReady && SelectedJavaRelease != null;
+    public bool CanPlay => IsAuthenticated && IsReady && SelectedLauncher != null && (!IsInstanceLauncher || SelectedProfile?.InstanceId != null);
+    public bool CanInstall => IsAuthenticated && IsReady && SelectedProfile != null;
+    public bool CanConfigureOptional => CanInstall && !selectedGameRunning;
+    public bool CanToggleAutomatic => IsAuthenticated && IsReady;
+    public bool CanUpdateApp => ServerReady && IsReady;
+    public bool CanToggleAutomaticApp => ServerReady && IsReady && selfUpdater.HasTrustedKeys;
+    public bool Automatic => preferences.AutomaticPackUpdates ?? (session?.Folder == null || session.Automatic);
+    public string AutomaticLabel => "Автоматически обновлять сборку";
+    public bool AllowLivePacks => preferences.AllowLivePacks;
+    public bool IsGameRunning => gameRunning;
+    public string PackActionLabel => packUpdateAvailable ? "Обновить" : buildInstalled ? "Проверить файлы" : "Установить";
+    public bool AutomaticAppUpdates => preferences.AutomaticAppUpdates;
+    public bool CanClearLauncher => IsReady && preferences.LauncherExe != null;
+    public string AppVersion
+    {
+        get
+        {
+            var version = typeof(DesktopController).Assembly.GetName().Version;
+            var mode = selfUpdater.HasTrustedKeys
+                ? (AutomaticAppUpdates ? "подписанные обновления устанавливаются автоматически" : "доступны подписанные обновления")
+                : "обновления отключены (нет доверенного ключа)";
+            return $"Версия приложения {version} ({mode})." + (updateNotice == null ? "" : " " + updateNotice);
+        }
+    }
+    internal SelfUpdateStatus? LastSelfUpdateStatus { get; private set; }
+    internal bool SettingsOpen
+    {
+        get => settingsOpen;
+        set
+        {
+            settingsOpen = value;
+            if (value && brokerApprovalPending && !exiting) RefreshSelection();
+        }
+    }
+
+    private bool SameFolder => session?.Folder != null && EqualPath(SelectedPath, session.Folder);
+    private XamlRoot Root => window.InteractionRoot.XamlRoot;
+
+    private static bool EqualPath(string first, string second) =>
+        string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+
+    private void Changed([CallerMemberName] string property = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
+
+    private void Set<T>(ref T field, T value, [CallerMemberName] string property = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return;
+        field = value;
+        Changed(property);
+    }
+
+    private void RefreshState()
+    {
+        Changed(nameof(IsBusy));
+        Changed(nameof(IsReady));
+        Changed(nameof(CanApplyOrigin));
+        Changed(nameof(IsPrismLauncher));
+        Changed(nameof(CanImportPrism));
+        Changed(nameof(CanBrowseProfile));
+        Changed(nameof(CanInstallJava));
+        Changed(nameof(LoginLabel));
+        Changed(nameof(IsAuthenticated));
+        Changed(nameof(CanPlay));
+        Changed(nameof(CanInstall));
+        Changed(nameof(CanConfigureOptional));
+        Changed(nameof(CanToggleAutomatic));
+        Changed(nameof(CanToggleAutomaticApp));
+        Changed(nameof(CanUpdateApp));
+        Changed(nameof(CanClearLauncher));
+        Changed(nameof(Automatic));
+        Changed(nameof(AutomaticLabel));
+        Changed(nameof(AllowLivePacks));
+        Changed(nameof(AutomaticAppUpdates));
+        Changed(nameof(AppVersion));
+        var shouldCheck = !exiting && ServerReady && AutomaticAppUpdates && selfUpdater.HasTrustedKeys;
+        if (shouldCheck && !timer.IsRunning) timer.Start();
+        if (!shouldCheck) timer.Stop();
+        var watchGame = !exiting && IsAuthenticated &&
+            (SelectedProfile != null || session?.Folder != null || launchedGameFolder != null);
+        if (watchGame && !gameTimer.IsRunning) gameTimer.Start();
+        if (!watchGame)
+        {
+            gameTimer.Stop();
+            SetGameRunning(false, false);
+        }
+        QueuePackCheck();
+    }
+
+    private void Connect(string origin)
+    {
+        api = new Api(origin);
+        storage = new Storage(storageRoot, api.Origin);
+        try { preferences = storage.LoadPreferences(automaticAppUpdatesForNew: true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or SerializationException)
+        { preferences = new DesktopPreferences(); }
+        originLifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        var connection = api;
+        var token = originLifetime.Token;
+        broker = new Broker((server, nonce, ct) =>
+        {
+            var current = Volatile.Read(ref session);
+            if (current == null || token.IsCancellationRequested || !Volatile.Read(ref serverReady))
+                throw new InvalidOperationException("Войдите в MediaChat в приложении.");
+            return connection.BrokerCode(current.Token, server, nonce, ct);
+        });
+        installer = new Installer(storage, api);
+        metricsClient = new MetricsClient(api.Origin);
+        selfUpdater = new SelfUpdateManager(api.Origin, storage.UpdaterRoot,
+            typeof(DesktopController).Assembly.GetName().Version);
+    }
+
+    private void Disconnect()
+    {
+        StopPackEvents();
+        originLifetime.Cancel();
+        selectionLifetime?.Cancel();
+        selectionLifetime?.Dispose();
+        selectionLifetime = null;
+        broker.Dispose();
+        metricsClient.Dispose();
+        selfUpdater.Dispose();
+        api.Dispose();
+        originLifetime.Dispose();
+    }
+
+    internal async Task StartAsync()
+    {
+        if (started || exiting) return;
+        started = true;
+        var handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
+        tray = new NativeTray(handle, window.DispatcherQueue, Restore, () =>
+        {
+            Restore();
+            window.ShowSettings();
+        }, Exit, Hide);
+        tray.SetStatus(null);
+        window.AppWindow.Closing += (_, args) =>
+        {
+            if (exiting && active == null) return;
+            if (!exiting && !tray.Available)
+            {
+                if (active == null)
+                {
+                    DisposeOnClose();
+                    return;
+                }
+                args.Cancel = true;
+                Exit();
+                return;
+            }
+            args.Cancel = true;
+            if (!exiting) Hide();
+        };
+        window.Closed += (_, _) => DisposeOnClose();
+        if (HasConfiguredOrigin || await HasSavedSessionAsync())
+        {
+            if (CanApplyOrigin && !ServerReady) await VerifyOriginAsync(Origin, remember: false);
+        }
+        if (!ServerReady && IsReady) await DiscoverLaunchersAsync();
+    }
+
+    private async Task<bool> HasSavedSessionAsync()
+    {
+        var current = storage;
+        try { return await Task.Run(current.Load) != null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
+            FormatException or ArgumentException or SerializationException) { return false; }
+    }
+
+    internal static string NormalizeServerAddress(string address)
+    {
+        var value = address?.Trim();
+        if (string.IsNullOrEmpty(value) || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            throw new InvalidDataException("Укажите домен или IP-адрес сервера MediaChat.");
+        if (value.Contains("://", StringComparison.Ordinal)) return Api.NormalizeOrigin(value);
+        if (IPAddress.TryParse(value, out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6)
+            value = "[" + value + "]";
+        var secure = Api.NormalizeOrigin("https://" + value);
+        return new Uri(secure).IsLoopback ? Api.NormalizeOrigin("http://" + value) : secure;
+    }
+
+    internal async Task ApplyOriginAsync(string address)
+    {
+        if (!CanApplyOrigin) return;
+        ServerError = "";
+        string next;
+        try { next = NormalizeServerAddress(address); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
+        {
+            ServerError = ex.Message;
+            return;
+        }
+        await VerifyOriginAsync(next, remember: true);
+    }
+
+    private async Task VerifyOriginAsync(string next, bool remember)
+    {
+        var sameOrigin = EqualPath(next, Origin);
+        var previousStatus = ConnectionStatus;
+        var verified = false;
+        switchingOrigin = true;
+        ServerError = "";
+        ConnectionStatus = "Проверяем сервер MediaChat...";
+        RefreshState();
+        try
+        {
+            string version;
+            try
+            {
+                version = await CheckHealthAsync(next, lifetime.Token);
+                verified = true;
+                if (exiting) return;
+                if (remember) await Task.Run(() => storage.RememberOrigin(next), lifetime.Token);
+            }
+            catch (OperationCanceledException) when (exiting) { return; }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException or
+                InvalidDataException or OperationCanceledException or ApiError or JsonException)
+            {
+                if (exiting) return;
+                if (sameOrigin && !verified) SetServerReady(false);
+                ConnectionStatus = ServerReady ? previousStatus : "";
+                ServerError = ex switch
+                {
+                    ApiError or JsonException => "Сервер не подтвердил, что это MediaChat.",
+                    OperationCanceledException => "Сервер MediaChat не ответил вовремя.",
+                    HttpRequestException => "Не удалось подключиться к серверу MediaChat.",
+                    _ => ex.Message
+                };
+                return;
+            }
+            if (exiting) return;
+            if (!sameOrigin)
+            {
+                Status = "Переключаем сервер...";
+                if (IsBusy)
+                {
+                    var previous = activeCompletion.Task;
+                    Cancel();
+                    await previous;
+                }
+                if (exiting) return;
+                if (Environment.GetEnvironmentVariable(OriginVariable) != null)
+                    Environment.SetEnvironmentVariable(OriginVariable, next, EnvironmentVariableTarget.Process);
+                Disconnect();
+                session = null;
+                brokerConfig = null;
+                SetAccount(null);
+                updateNotice = null;
+                LastSelfUpdateStatus = null;
+                ResetDeferral();
+                Connect(next);
+                ReplaceLaunchers(Array.Empty<LauncherOption>(), null);
+                ReplaceProfiles(Array.Empty<Profile>(), null);
+            }
+            HasConfiguredOrigin = true;
+            Changed(nameof(Origin));
+            SetServerReady(true);
+            ConnectionStatus = $"Сервер MediaChat подключен. Версия {version}.";
+            if (!authenticated && !IsBusy) await BootstrapAsync();
+        }
+        finally
+        {
+            switchingOrigin = false;
+            if (!exiting) RefreshState();
+        }
+    }
+
+    private static async Task<string> CheckHealthAsync(string origin, CancellationToken ct)
+    {
+        using var candidate = new Api(origin);
+        using var health = JsonDocument.Parse(await candidate.HealthDocument(ct));
+        var value = health.RootElement;
+        if (value.ValueKind == JsonValueKind.Object &&
+            value.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True &&
+            value.TryGetProperty("version", out var version) && version.ValueKind == JsonValueKind.String &&
+            version.GetString() is { Length: > 0 and <= 32 } number &&
+            number.All(c => c == '.' || c is >= '0' and <= '9') && Version.TryParse(number, out _))
+            return number;
+        throw new InvalidDataException("Сервер не подтвердил, что это MediaChat.");
+    }
+
+    private void SetServerReady(bool ready)
+    {
+        if (serverReady == ready) return;
+        serverReady = ready;
+        RefreshPackEvents();
+        RefreshState();
+        Changed(nameof(ServerReady));
+        if (authenticated) RefreshSelection();
+    }
+
+    private async Task BootstrapAsync()
+    {
+        await RunAsync("Проверяем сеанс...", InitializeAsync, originSwitch: true);
+        if (!exiting && AutomaticAppUpdates && selfUpdater.HasTrustedKeys)
+            await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct),
+                background: true, originSwitch: true);
+    }
+
+    private async Task<string> InitializeAsync(CancellationToken ct)
+    {
+        await RefreshLaunchersAsync(ct);
+        var restored = await Task.Run(() =>
+        {
+            selfUpdater.CleanupOldHelpers();
+            return selfUpdater.LoadState();
+        }, ct);
+        updateNotice = restored?.lastStatus == "rolled_back"
+            ? "Предыдущее обновление было отменено (выполнен откат)." : null;
+        try { session = await Task.Run(storage.Load, ct); }
+        catch (Exception ex) when (ex is CryptographicException or IOException or FormatException or ArgumentException or SerializationException)
+        { return "Сохраненный сеанс поврежден или недоступен. Войдите заново."; }
+        if (session == null) return "Для установки модов войдите в аккаунт MediaChat.";
+        AccountName = "Сохраненный сеанс";
+        var account = await api.Me(session.Token, ct);
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(account.id))
+            throw new InvalidDataException("Сервер не подтвердил сохраненный сеанс.");
+        SetAccount(account);
+        await LoadInstancesAsync(preferences.InstanceFolder ?? session.Folder, ct);
+        if (session.Folder != null && !Directory.Exists(session.Folder))
+        {
+            var saveError = await DisableAutomaticAsync();
+            return "Папка сборки недоступна. " + (saveError ?? "Автообновление выключено.");
+        }
+        tray?.SetStatus(Automatic ? "автообновление включено" : null);
+        return Automatic ? "Автоматическое обновление сборки включено." : "Обновление только по вашей команде.";
+    }
+
+    internal Task AuthenticateAsync() => !ServerReady ? Task.CompletedTask :
+        RunAsync(IsAuthenticated ? "Выходим..." : "Открываем браузер...", AuthenticateCoreAsync);
+
+    private async Task<string> AuthenticateCoreAsync(CancellationToken ct)
+    {
+        if (!IsAuthenticated)
+        {
+            var result = await api.SignIn((url, code) =>
+            {
+                Status = "Подтвердите вход в браузере. Код " + code;
+                if (!StartProcess(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }))
+                    throw new InvalidOperationException("Не удалось открыть браузер.");
+            }, ct);
+            ct.ThrowIfCancellationRequested();
+            var signed = new Session { Token = result.token };
+            await Task.Run(() => storage.Remember(signed), ct);
+            session = signed;
+            SetAccount(result.user);
+            await LoadInstancesAsync(preferences.InstanceFolder, ct);
+            return "Вход выполнен.";
+        }
+
+        var old = session;
+        if (brokerConfig?.trustedServers?.Length > 0)
+        {
+            try { await api.RevokeBroker(old.Token, ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            { return "Не удалось отозвать игровые сеансы. Выход не выполнен: " + ex.Message; }
+        }
+        await Task.Run(() =>
+        {
+            broker.Remove(old.Folder);
+            storage.Forget();
+        }, ct);
+        ClearSession();
+        try { await api.Logout(old.Token, ct); }
+        catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized) { }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        { return "Локальный сеанс удален. Сервер не подтвердил выход. Отзовите сеанс на сайте."; }
+        return "Вы вышли из аккаунта. Обновления остановлены.";
+    }
+
+    private void ClearSession()
+    {
+        session = null;
+        brokerConfig = null;
+        SetAccount(null);
+        ResetDeferral();
+        tray?.SetStatus(null);
+        ReplaceProfiles(Array.Empty<Profile>(), null);
+    }
+
+    private void SetAccount(Account account)
+    {
+        var generation = ++accountGeneration;
+        authenticated = !string.IsNullOrWhiteSpace(account?.id);
+        if (!authenticated) launchedGameFolder = null;
+        AccountName = account == null ? "Вход не выполнен"
+            : string.IsNullOrWhiteSpace(account.name) ? "Аккаунт MediaChat" : account.name;
+        AccountHandle = string.IsNullOrWhiteSpace(account?.handle) ? "" : "@" + account.handle;
+        AccountId = account?.id ?? "";
+        AvatarInitials = string.IsNullOrWhiteSpace(account?.name) ? "?" : string.Concat(
+            account.name.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Take(2)
+                .Select(word => StringInfo.GetNextTextElement(word).ToUpperInvariant()));
+        Avatar = null;
+        telemetryLifetime?.Cancel();
+        telemetryLifetime?.Dispose();
+        telemetryLifetime = null;
+        if (authenticated && session != null)
+        {
+            telemetryLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
+            _ = DesktopTelemetry.RunAsync(metricsClient, session.Token, typeof(DesktopController).Assembly.GetName().Version.ToString(),
+                telemetryLifetime.Token);
+        }
+        RefreshPackEvents();
+        Changed(nameof(IsAuthenticated));
+        Changed(nameof(LoginLabel));
+        if (account?.look?.skin != null && session != null)
+            _ = LoadAvatarAsync(account, session.Token, generation, originLifetime.Token);
+    }
+
+    private async Task LoadAvatarAsync(Account account, string token, int generation, CancellationToken ct)
+    {
+        try
+        {
+            var png = await api.Skin(account, token, ct);
+            if (png == null || ct.IsCancellationRequested || generation != accountGeneration) return;
+            using var stream = new MemoryStream(png, false);
+            using var random = stream.AsRandomAccessStream();
+            var decoder = await BitmapDecoder.CreateAsync(BitmapDecoder.PngDecoderId, random);
+            var pixels = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                new BitmapTransform(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+            if (ct.IsCancellationRequested || generation != accountGeneration) return;
+            var skin = pixels.DetachPixelData();
+            var face = new byte[8 * 8 * 4];
+            for (var y = 0; y < 8; y++)
+            for (var x = 0; x < 8; x++)
+            {
+                var entry = ((y + 8) * 64 + x + 8) * 4;
+                var overlay = entry + 32 * 4;
+                var destination = (y * 8 + x) * 4;
+                var remaining = 255 - skin[overlay + 3];
+                for (var channel = 0; channel < 4; channel++)
+                    face[destination + channel] = (byte)(skin[overlay + channel] +
+                        (skin[entry + channel] * remaining + 127) / 255);
+            }
+            var image = new WriteableBitmap(8, 8);
+            using var output = image.PixelBuffer.AsStream();
+            output.Write(face);
+            image.Invalidate();
+            Avatar = image;
+        }
+        catch (Exception) { }
+    }
+
+    private void SelectProfile(Profile profile)
+    {
+        var changedFolder = !EqualPath(selectedProfile?.Folder, profile?.Folder);
+        selectedProfile = profile;
+        if (changedFolder)
+        {
+            SetPackAction(false, false);
+            SetGameRunning(gameRunning, false);
+            RequestPackCheck();
+        }
+        Changed(nameof(SelectedProfile));
+        Changed(nameof(SelectedPath));
+        RefreshState();
+        RefreshSelection();
+    }
+
+    private void RefreshSelection()
+    {
+        brokerApprovalPending = false;
+        selectionLifetime?.Cancel();
+        selectionLifetime?.Dispose();
+        selectionLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
+        var ct = selectionLifetime.Token;
+        var folder = SelectedProfile?.Folder;
+        var current = session;
+        BuildStatus = IsAuthenticated && folder != null ? "Проверяем сборку..." : "Сборка не выбрана";
+        _ = ObserveGameAsync();
+        if (!IsAuthenticated || current == null || folder == null || exiting) return;
+        _ = RefreshBuildStatusAsync(folder, storage, ct);
+        _ = LoadBrokerConfigAsync(folder, current.Token, ct);
+    }
+
+    private async Task RefreshBuildStatusAsync(string folder, Storage currentStorage, CancellationToken ct)
+    {
+        try
+        {
+            var installed = await Task.Run(() => Installer.HasInstalledPack(folder, currentStorage.Managed(folder)), ct);
+            ct.ThrowIfCancellationRequested();
+            SetPackAction(installed, packUpdateAvailable);
+            BuildStatus = installed ? "Сборка установлена" : "Сборка не установлена";
+        }
+        catch (Exception)
+        {
+            if (!ct.IsCancellationRequested)
+                BuildStatus = "Состояние сборки недоступно";
+        }
+    }
+
+    private void RefreshPackEvents()
+    {
+        if (!IsAuthenticated || session == null)
+        {
+            StopPackEvents();
+            return;
+        }
+        if (packEventsLifetime != null) return;
+        packEventsLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
+        var ct = packEventsLifetime.Token;
+        _ = PackUpdateEvents.ListenAsync(api, session.Token, available => window.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ct.IsCancellationRequested) return;
+            packPublished = available;
+            if (available) RequestPackCheck();
+            else
+            {
+                packCheckPending = false;
+                SetPackAction(buildInstalled, false);
+                ResetDeferral();
+            }
+        }), ct);
+    }
+
+    private void StopPackEvents()
+    {
+        packEventsLifetime?.Cancel();
+        packEventsLifetime?.Dispose();
+        packEventsLifetime = null;
+        packPublished = false;
+        packCheckPending = false;
+        SetPackAction(false, false);
+    }
+
+    private void SetPackAction(bool installed, bool available)
+    {
+        if (buildInstalled == installed && packUpdateAvailable == available) return;
+        buildInstalled = installed;
+        packUpdateAvailable = available;
+        Changed(nameof(PackActionLabel));
+    }
+
+    private void RequestPackCheck()
+    {
+        if (!packPublished) return;
+        packCheckPending = true;
+        QueuePackCheck();
+    }
+
+    private void QueuePackCheck()
+    {
+        if (packCheckQueued || !packCheckPending || !IsReady || !IsAuthenticated ||
+            (SelectedProfile == null && (!Automatic || session?.Folder == null))) return;
+        packCheckQueued = window.DispatcherQueue.TryEnqueue(async () =>
+        {
+            packCheckQueued = false;
+            if (!packCheckPending || !IsReady || !IsAuthenticated) return;
+            packCheckPending = false;
+            await RunAsync(null, CheckAnnouncedPackAsync, background: true);
+        });
+    }
+
+    private void SetGameRunning(bool running, bool selectedRunning)
+    {
+        if (running != gameRunning)
+        {
+            gameRunning = running;
+            Changed(nameof(IsGameRunning));
+        }
+        if (selectedRunning != selectedGameRunning)
+        {
+            selectedGameRunning = selectedRunning;
+            Changed(nameof(CanConfigureOptional));
+        }
+    }
+
+    private async Task ObserveGameAsync()
+    {
+        if (observingGame || exiting || !IsAuthenticated) return;
+        var selected = SelectedProfile?.Folder;
+        var installed = session?.Folder;
+        var launched = launchedGameFolder;
+        var deferred = deferredPackFolder;
+        var folders = new[] { selected, installed, launched, deferred }.Where(folder => folder != null)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (folders.Length == 0) return;
+        var account = accountGeneration;
+        observingGame = true;
+        try
+        {
+            var running = await Task.Run(() => folders.Where(GameProcess.IsRunning).ToArray());
+            if (exiting || account != accountGeneration || !IsAuthenticated) return;
+            if (EqualPath(selected, SelectedProfile?.Folder))
+                SetGameRunning(running.Length > 0, running.Contains(selected, StringComparer.OrdinalIgnoreCase));
+            if (deferred != null && EqualPath(deferred, deferredPackFolder) &&
+                !running.Contains(deferred, StringComparer.OrdinalIgnoreCase))
+            {
+                ResetDeferral();
+                RequestPackCheck();
+            }
+        }
+        finally { observingGame = false; }
+    }
+
+    private async Task LoadBrokerConfigAsync(string folder, string token, CancellationToken ct)
+    {
+        var connection = api;
+        var currentBroker = broker;
+        try
+        {
+            var config = await connection.BrokerConfig(token, ct);
+            ct.ThrowIfCancellationRequested();
+            brokerConfig = config;
+            if (string.IsNullOrWhiteSpace(config.api) || string.IsNullOrWhiteSpace(config.networkId) ||
+                !EqualPath(Api.NormalizeOrigin(config.api), connection.Origin)) return;
+            var alreadyConfigured = await Task.Run(() =>
+            {
+                var path = Path.Combine(folder, "config", Broker.ConfigName);
+                return Paths.Exists(path) && new FileInfo(path).Length <= 65536 &&
+                    EqualPath(Json.Decode<BrokerConfig>(File.ReadAllBytes(path)).api, connection.Origin) &&
+                    currentBroker.IsConfigured(folder, config.networkId);
+            }, ct);
+            if (!alreadyConfigured)
+            {
+                if (!settingsOpen)
+                {
+                    brokerApprovalPending = true;
+                    return;
+                }
+                var details = new StackPanel { Spacing = 8, Children =
+                {
+                    DialogText("Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?"),
+                    new LocationLink { Location = folder }
+                } };
+                if (!await ConfirmAsync("Доверенная сборка", details, ct))
+                    return;
+            }
+            ct.ThrowIfCancellationRequested();
+            await Task.Run(() => currentBroker.Configure(folder, connection.Origin, config.networkId, config.trustedServers), ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            if (!ct.IsCancellationRequested) Status = "Не удалось передать настройки доверенной сети в сборку. " + ex.Message;
+        }
+        catch (Exception) { }
+    }
+
+    private static string Roaming => Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+    internal Task DiscoverLaunchersAsync() => RunAsync("Ищем установленные лаунчеры...", async ct =>
+    {
+        await RefreshLaunchersAsync(ct);
+        if (IsAuthenticated) await LoadInstancesAsync(preferences.InstanceFolder ?? session.Folder, ct);
+        return Launchers.Count == 0 ? "Лаунчеры не найдены. Можно указать EXE вручную." : $"Найдено лаунчеров: {Launchers.Count}.";
+    });
+
+    private async Task RefreshLaunchersAsync(CancellationToken ct)
+    {
+        var options = await MediaChat.Profiles.FindLaunchersAsync(Roaming, preferences.LauncherExe, ct);
+        ct.ThrowIfCancellationRequested();
+        ReplaceLaunchers(options, preferences.LauncherExe);
+    }
+
+    private void ReplaceLaunchers(IReadOnlyList<LauncherOption> options, string preferred)
+    {
+        replacingLaunchers = true;
+        try
+        {
+            Launchers.Clear();
+            foreach (var option in options) Launchers.Add(option);
+            SelectedLauncher = options.FirstOrDefault(option => EqualPath(option.ExecutablePath, preferred)) ??
+                (options.Count == 1 && string.IsNullOrEmpty(preferred) ? options[0] : null);
+        }
+        finally { replacingLaunchers = false; }
+        RefreshState();
+    }
+
+    internal Task SelectLauncherAsync(LauncherOption option) => replacingLaunchers || option == null ||
+        ReferenceEquals(option, SelectedLauncher) || !Launchers.Contains(option) ? Task.CompletedTask :
+        RunAsync("Загружаем инстансы лаунчера...", async ct =>
+        {
+            await SaveLauncherAsync(option.ExecutablePath, ct, option);
+            if (option.SupportsImport) _ = RefreshInstalledJavaAsync();
+            return $"Выбран {option.Name}.";
+        });
+
+    internal Task DiscoverAsync() => !IsAuthenticated || SelectedLauncher == null ? Task.CompletedTask :
+        RunAsync("Ищем инстансы выбранного лаунчера...", async ct =>
+        {
+            await LoadInstancesAsync(SelectedPath, ct);
+            return Profiles.Count == 0 ? "В выбранном лаунчере нет инстансов." : $"Найдено инстансов: {Profiles.Count}.";
+        });
+
+    private async Task LoadInstancesAsync(string preferred, CancellationToken ct)
+    {
+        var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, SelectedLauncher, ct);
+        ct.ThrowIfCancellationRequested();
+        if (!IsInstanceLauncher && Directory.Exists(preferred) && !profiles.Any(profile => EqualPath(profile.Folder, preferred)))
+        {
+            try { profiles.Add(new Profile("Сохраненная сборка", preferred, SelectedLauncher?.ExecutablePath)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+        }
+        ReplaceProfiles(profiles, preferred);
+    }
+
+    private void ReplaceProfiles(IEnumerable<Profile> profiles, string preferred)
+    {
+        replacingProfiles = true;
+        try
+        {
+            Profiles.Clear();
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var profile in profiles)
+                if (folders.Add(profile.Folder)) Profiles.Add(profile);
+        }
+        finally { replacingProfiles = false; }
+        SelectProfile(Profiles.FirstOrDefault(profile => EqualPath(profile.Folder, preferred)));
+    }
+
+    internal Task SelectInstanceAsync(Profile profile) => replacingProfiles || !IsAuthenticated || profile == null ||
+        ReferenceEquals(profile, SelectedProfile) || !Profiles.Contains(profile) ? Task.CompletedTask :
+        RunAsync("Сохраняем инстанс...", async ct =>
+        {
+            await RememberInstanceAsync(profile, ct);
+            return "Инстанс выбран.";
+        });
+
+    private async Task RememberInstanceAsync(Profile profile, CancellationToken ct)
+    {
+        var next = preferences.Copy();
+        next.LauncherExe = SelectedLauncher?.ExecutablePath ?? preferences.LauncherExe;
+        next.InstanceFolder = profile.Folder;
+        await SavePreferencesAsync(next, ct);
+        var existing = Profiles.FirstOrDefault(candidate => EqualPath(candidate.Folder, profile.Folder));
+        if (existing == null) Profiles.Add(profile);
+        SelectProfile(existing ?? profile);
+    }
+
+    internal Task BrowseAsync() => !CanBrowseProfile ? Task.CompletedTask : RunAsync("Выберите папку игры.", async ct =>
+    {
+        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать папку сборки" };
+        var result = await picker.PickSingleFolderAsync().AsTask(ct);
+        ct.ThrowIfCancellationRequested();
+        if (result == null) return "Выбор отменен.";
+        var profile = new Profile("Выбрано вручную", result.Path, SelectedLauncher?.ExecutablePath);
+        if (EqualPath(Path.GetFileName(profile.Folder), "mods"))
+            throw new IOException("Выберите родительскую папку каталога mods.");
+        await RememberInstanceAsync(profile, ct);
+        return "Папка сборки выбрана.";
+    });
+
+    internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync("Открываем лаунчер...", ct =>
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!StartProcess(MediaChat.Profiles.StartInfo(SelectedProfile, SelectedLauncher.ExecutablePath)))
+            return Task.FromResult("Не удалось запустить лаунчер.");
+        launchedGameFolder = SelectedProfile?.Folder;
+        return Task.FromResult("Лаунчер запущен.");
+    });
+
+    internal Task ChooseLauncherAsync() => RunAsync("Выберите EXE лаунчера Minecraft.", async ct =>
+    {
+        var picker = new FileOpenPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать лаунчер" };
+        picker.FileTypeFilter.Add(".exe");
+        if (preferences.LauncherExe != null) picker.SuggestedFolder = Path.GetDirectoryName(preferences.LauncherExe);
+        var result = await picker.PickSingleFileAsync().AsTask(ct);
+        if (result == null) return "Выбор отменен.";
+        var launcher = MediaChat.Profiles.ValidateLauncher(result.Path);
+        await SaveLauncherAsync(launcher, ct);
+        return "Лаунчер сохранен.";
+    });
+
+    internal Task ClearLauncherAsync() => !CanClearLauncher ? Task.CompletedTask :
+        RunAsync("Сбрасываем настройки лаунчера...", async ct =>
+        {
+            await SaveLauncherAsync(null, ct);
+            return "Путь к лаунчеру сброшен.";
+        });
+
+    private async Task SaveLauncherAsync(string launcher, CancellationToken ct, LauncherOption known = null)
+    {
+        var instance = EqualPath(launcher, SelectedLauncher?.ExecutablePath) ? SelectedPath : null;
+        var next = preferences.Copy();
+        next.LauncherExe = launcher;
+        next.InstanceFolder = instance;
+        await SavePreferencesAsync(next, ct);
+        if (known == null) await RefreshLaunchersAsync(ct);
+        else SelectedLauncher = known;
+        if (IsAuthenticated) await LoadInstancesAsync(instance, ct);
+    }
+
+    private async Task RefreshInstalledJavaAsync(CancellationToken cancellationToken = default)
+    {
+        javaScan?.Cancel();
+        javaScan?.Dispose();
+        javaScan = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
+        var ct = javaScan.Token;
+        InstalledJavaStatus = "Ищем установленную Java...";
+        try
+        {
+            var installed = await InstalledJavaDiscovery.FindAsync(storageRoot, ct,
+                IsPrismLauncher ? SelectedLauncher.Root : null);
+            ct.ThrowIfCancellationRequested();
+            InstalledJavaRuntimes.Clear();
+            foreach (var runtime in installed) InstalledJavaRuntimes.Add(runtime);
+            InstalledJavaStatus = installed.Count == 0 ? "Установленная Java не найдена" : "";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            if (!ct.IsCancellationRequested) InstalledJavaStatus = "Не удалось проверить установленную Java";
+        }
+    }
+
+    internal Task EnsureJavaCatalogAsync() => Task.WhenAll(LoadJavaReleasesAsync(), RefreshInstalledJavaAsync());
+
+    private async Task LoadJavaReleasesAsync()
+    {
+        if (loadingJavaCatalog || JavaReleases.Count > 0) return;
+        loadingJavaCatalog = true;
+        JavaCatalogStatus = "Загружаем каталог Jabba...";
+        var ct = lifetime.Token;
+        try
+        {
+            var releases = await JabbaJava.LoadCatalogAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            foreach (var release in releases) JavaReleases.Add(release);
+            JavaCatalogStatus = releases.Count == 0 ? "В каталоге нет версий для Windows x64" : "";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException)
+        {
+            if (!exiting) JavaCatalogStatus = "Не удалось загрузить каталог Jabba. Откройте раздел «Лаунчер» еще раз.";
+        }
+        finally { loadingJavaCatalog = false; }
+    }
+
+    internal Task InstallJavaAsync() => !CanInstallJava ? Task.CompletedTask :
+        RunAsync("Устанавливаем выбранную Java через Jabba...", async ct =>
+        {
+            var release = SelectedJavaRelease;
+            var executable = await JabbaJava.InstallAsync(release, ct, storageRoot);
+            if (release.Major == 21)
+            {
+                var next = preferences.Copy();
+                next.Java21Path = executable;
+                await SavePreferencesAsync(next, ct);
+            }
+            var label = JabbaJava.DescribeInstalled(executable) ?? release.ToString();
+            JavaStatus = $"Установлена {label}";
+            await RefreshInstalledJavaAsync(ct);
+            return $"{release.Vendor} {release.Version} готова к использованию.";
+        });
+
+    internal Task ImportPrismAsync() => !CanImportPrism ? Task.CompletedTask :
+        RunAsync("Готовим инстанс MediaChat для Prism...", async ct =>
+        {
+            var launcher = SelectedLauncher;
+            var id = Guid.NewGuid().ToString("N");
+            var marker = ".mediachat-import-" + id;
+            var folder = Path.Combine(storageRoot, "prism-import", id);
+            var zip = Path.Combine(folder, "MediaChat.zip");
+            var opened = false;
+            var imported = false;
+            try
+            {
+                await Task.Run(() =>
+                {
+                    Directory.CreateDirectory(Paths.Local(folder, false));
+                    PrismInstanceArchive.Create(zip, marker, JabbaJava.FindJava21(storageRoot, preferences.Java21Path));
+                }, ct);
+                ct.ThrowIfCancellationRequested();
+                opened = StartProcess(MediaChat.Profiles.ImportPrism(launcher, zip));
+                if (!opened) throw new IOException("Не удалось открыть импорт Prism Launcher.");
+                Status = "Подтвердите импорт в Prism Launcher. Здесь появится новый инстанс.";
+                var wait = Stopwatch.StartNew();
+                while (wait.Elapsed < TimeSpan.FromMinutes(2))
+                {
+                    var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, launcher, ct);
+                    var created = profiles.FirstOrDefault(profile => File.Exists(Path.Combine(profile.Folder, marker)));
+                    if (created != null)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await RememberInstanceAsync(created, ct);
+                        ReplaceProfiles(profiles, created.Folder);
+                        imported = true;
+                        TryDeleteImportFile(Path.Combine(created.Folder, marker));
+                        return "Инстанс создан в Prism. Теперь можно установить файлы сборки.";
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                }
+                return "Prism еще не подтвердил импорт. После завершения обновите список инстансов.";
+            }
+            finally
+            {
+                if (!opened || imported)
+                {
+                    TryDeleteImportFile(zip);
+                    try { if (Directory.Exists(folder)) Directory.Delete(folder); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+            }
+        });
+
+    private static void TryDeleteImportFile(string path)
+    {
+        try { File.Delete(Paths.LocalFile(path)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal Task SetAutomaticAppUpdatesAsync(bool enabled) => !CanToggleAutomaticApp || enabled == AutomaticAppUpdates
+        ? Task.CompletedTask : RunAsync("Настраиваем обновление приложения...", async ct =>
+        {
+            if (enabled && !await ConfirmAsync("Автообновление MediaChat",
+                "MediaChat будет проверять обновления при запуске и каждые 30 минут. Подписанные обновления будут " +
+                "устанавливаться автоматически с перезапуском приложения. Включить?", ct)) return "Настройки сохранены без изменений.";
+            var next = preferences.Copy();
+            next.AutomaticAppUpdates = enabled;
+            await SavePreferencesAsync(next, ct);
+            return enabled ? "Автообновление приложения включено." : "Автообновление приложения отключено.";
+        });
+
+    private async Task SavePreferencesAsync(DesktopPreferences next, CancellationToken ct)
+    {
+        await Task.Run(() => storage.RememberPreferences(next), ct);
+        preferences = next;
+    }
+
+    internal Task SetAutomaticAsync(bool enabled) => !CanToggleAutomatic || enabled == Automatic ? Task.CompletedTask :
+        RunAsync("Настраиваем обновление сборки...", async ct =>
+        {
+            var next = preferences.Copy();
+            next.AutomaticPackUpdates = enabled;
+            await SavePreferencesAsync(next, ct);
+            if (!enabled) ResetDeferral();
+            else RequestPackCheck();
+            tray?.SetStatus(enabled ? "автообновление включено" : null);
+            return enabled ? "Обновления включены." : "Обновления отключены.";
+        });
+
+    internal Task SetAllowLivePacksAsync(bool enabled) => !IsReady || enabled == AllowLivePacks ? Task.CompletedTask :
+        RunAsync("Сохраняем настройки сборки...", async ct =>
+        {
+            var next = preferences.Copy();
+            next.AllowLivePacks = enabled;
+            await SavePreferencesAsync(next, ct);
+            if (enabled && Automatic) RequestPackCheck();
+            return "Настройки обновления сохранены.";
+        });
+
+    private async Task SaveSessionAsync(string folder, bool automatic, CancellationToken ct)
+    {
+        var saved = new Session { Token = session.Token, Folder = folder, Automatic = automatic };
+        await Task.Run(() => storage.Remember(saved), ct);
+        session = saved;
+    }
+
+    private async Task<string> DisableAutomaticAsync()
+    {
+        if (!Automatic) return null;
+        var disabled = preferences.Copy();
+        disabled.AutomaticPackUpdates = false;
+        preferences = disabled;
+        ResetDeferral();
+        try { await Task.Run(() => storage.RememberPreferences(disabled)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        { return "Не удалось сохранить отключение автообновления. " + ex.Message; }
+        return null;
+    }
+
+    internal Task ConfigureOptionalAsync() => !CanConfigureOptional ? Task.CompletedTask :
+        RunAsync("Получаем список дополнительных модов...", async ct =>
+        {
+            var folder = SelectedPath;
+            await CheckInstallFolderAsync(folder, ct);
+            var manifest = await FetchManifestAsync(session.Token, ct);
+            if (manifest.optionalGroups?.Length is null or 0) return "В этой сборке пока нет дополнительных модов.";
+            var initial = await ReadOptionalAsync(manifest, folder, ct);
+            await dialogs.WaitAsync(ct);
+            string[] selected;
+            try
+            {
+                var connection = api;
+                var accountToken = session.Token;
+                Status = "Выберите необязательные моды.";
+                selected = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups, initial, ct,
+                    (mod, token) => connection.ModIcon(mod, accountToken, token));
+            }
+            finally { dialogs.Release(); }
+            if (selected == null) return "Выбор дополнительных модов отменен.";
+            return await InstallManifestAsync(folder, OptionalMods.Select(manifest, selected), false, false, ct,
+                optionalSelection: selected);
+        });
+
+    internal Task InstallAsync() => !CanInstall ? Task.CompletedTask :
+        RunAsync("Получаем список модов...", async ct =>
+        {
+            var folder = SelectedPath;
+            var manifest = await FetchManifestAsync(session.Token, ct);
+            var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, folder, ct));
+            var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
+            if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
+                return "Закройте игру, чтобы обновить остальные файлы сборки.";
+            return await InstallManifestAsync(folder, pack, false, liveOnly, ct);
+        });
+
+    private async Task<Pack> FetchManifestAsync(string token, CancellationToken ct)
+    {
+        var manifest = await api.Manifest(token, ct);
+        Installer.Validate(manifest);
+        return manifest;
+    }
+
+    private Task<string[]> ReadOptionalAsync(Pack pack, string folder, CancellationToken ct) => Task.Run(() =>
+        pack.optionalGroups?.Length > 0
+            ? storage.LoadOptionalGroups(folder) ?? OptionalMods.InferLegacy(pack, storage, folder)
+            : Array.Empty<string>(), ct);
+
+    private async Task CheckInstallFolderAsync(string folder, CancellationToken ct)
+    {
+        try { await Task.Run(() => Paths.Local(folder), ct); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (EqualPath(folder, session.Folder))
+            {
+                var saveError = await DisableAutomaticAsync();
+                if (saveError != null) throw new IOException(saveError, ex);
+            }
+            throw;
+        }
+        var blocked = await Task.Run(() => GameProcess.Check(folder), ct);
+        if (blocked != null) throw new GameRunningException(blocked);
+    }
+
+    private Task<bool> HasPendingPackChangesAsync(string folder, Pack pack, CancellationToken ct, bool liveOnly = false) =>
+        Task.Run(() => Installer.HasPendingChanges(folder, pack, storage.Managed(folder), liveOnly), ct);
+
+    private async Task<string> CheckAnnouncedPackAsync(CancellationToken ct)
+    {
+        var target = Automatic ? session.Folder : null;
+        var selected = SelectedProfile?.Folder;
+        if (target == null && selected == null) return null;
+        Pack manifest;
+        try { manifest = await FetchManifestAsync(session.Token, ct); }
+        catch (ApiError ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            SetPackAction(buildInstalled, false);
+            ResetDeferral();
+            return null;
+        }
+
+        if (selected != null && !EqualPath(selected, target))
+        {
+            try
+            {
+                var hasUpdate = await Task.Run(() =>
+                {
+                    var managed = storage.Managed(selected);
+                    if (managed.Count == 0) return false;
+                    var known = storage.LoadOptionalGroups(selected) ?? OptionalMods.InferLegacy(manifest, storage, selected);
+                    var selectedPack = OptionalMods.Select(manifest, known);
+                    return GameProcess.IsRunning(selected) || Installer.HasPendingChanges(selected, selectedPack, managed);
+                }, ct);
+                SetPackAction(buildInstalled, packPublished && hasUpdate);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
+                SerializationException or InvalidDataException)
+            {
+                SetPackAction(buildInstalled, false);
+                if (target == null) throw;
+            }
+        }
+        if (target == null || !packPublished) return null;
+
+        try
+        {
+            var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, target, ct));
+            var running = await Task.Run(() => GameProcess.IsRunning(target), ct);
+            if (running)
+            {
+                if (EqualPath(selected, target)) SetPackAction(buildInstalled, packPublished);
+                if (packPublished) deferredPackFolder = target;
+                if (!AllowLivePacks || !await HasPendingPackChangesAsync(target, pack, ct, liveOnly: true))
+                    return null;
+                return packPublished ? await InstallManifestAsync(target, pack, true, true, ct) : null;
+            }
+            var pending = await HasPendingPackChangesAsync(target, pack, ct);
+            if (EqualPath(selected, target)) SetPackAction(buildInstalled, packPublished && pending);
+            if (!pending || !packPublished)
+            {
+                ResetDeferral();
+                return null;
+            }
+            var result = await InstallManifestAsync(target, pack, true, false, ct);
+            ResetDeferral();
+            return result;
+        }
+        catch (GameRunningException)
+        {
+            if (packPublished) deferredPackFolder = target;
+            throw;
+        }
+        catch (IOException) when (GameProcess.IsRunning(target))
+        {
+            if (packPublished) deferredPackFolder = target;
+            throw new GameRunningException("Обновление сборки продолжится после выхода из игры.");
+        }
+    }
+
+    private async Task<string> InstallManifestAsync(string folder, Pack pack, bool background, bool liveOnly,
+        CancellationToken ct, string[] optionalSelection = null)
+    {
+        var knownFolder = EqualPath(session.Folder, folder);
+        if (!background)
+        {
+            var mods = pack.mods.Select(mod => Installer.RelativePath(mod, true));
+            var files = mods.Concat((pack.files ?? Array.Empty<Mod>()).Select(file => Installer.RelativePath(file, false)))
+                .Where(file => !liveOnly || Installer.IsLivePackPath(file)).ToArray();
+            if (!liveOnly && files.Length == 0 && !knownFolder && !await HasPendingPackChangesAsync(folder, pack, ct))
+                return "В наборе нет файлов для установки.";
+            var details = new StackPanel { Spacing = 6 };
+            details.Children.Add(DialogText($"Версия {pack.version}, файлов: {files.Length}"));
+            foreach (var file in files.Take(8))
+                details.Children.Add(new LocationLink { Location = Path.Combine(folder, file), Caption = file });
+            if (files.Length > 8) details.Children.Add(DialogText("И еще " + (files.Length - 8)));
+            details.Children.Add(DialogText("Папка сборки"));
+            details.Children.Add(new LocationLink { Location = folder });
+            details.Children.Add(DialogText(liveOnly ? "Будут обновлены ресурспаки и шейдерпаки." :
+                "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. " +
+                "Устаревшие файлы MediaChat будут отключены." +
+                (Automatic && !knownFolder ? " Следующие версии этой сборки будут устанавливаться автоматически." : "")));
+            if (!await ConfirmAsync(liveOnly ? "Обновление ресурсов" : "Установка сборки", details, ct,
+                liveOnly ? "Обновить" : "Установить"))
+                return "Установка отменена.";
+        }
+        if (!liveOnly) await CheckInstallFolderAsync(folder, ct);
+        Status = "Проверяем файлы и устанавливаем набор...";
+        var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly), ct);
+        if (!knownFolder && !liveOnly)
+        {
+            await SaveSessionAsync(folder, Automatic, CancellationToken.None);
+            ResetDeferral();
+        }
+        if (optionalSelection != null)
+        {
+            try
+            {
+                await Task.Run(() => storage.RememberOptionalGroups(folder, optionalSelection));
+                result += " Выбор дополнительных модов сохранен.";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
+                InvalidDataException or SerializationException)
+            {
+                result += " Не удалось сохранить выбор дополнительных модов. " + ex.Message;
+                if (SameFolder && Automatic)
+                {
+                    var saveError = await DisableAutomaticAsync();
+                    result += " " + (saveError ?? "Автообновление сборки отключено.");
+                    tray?.SetStatus(null);
+                }
+            }
+        }
+        if (EqualPath(SelectedProfile?.Folder, folder))
+        {
+            SetPackAction(buildInstalled, liveOnly && packPublished);
+            RefreshSelection();
+        }
+        return result;
+    }
+
+    private static TextBlock DialogText(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
+
+    private static ContentDialog NewDialog(string title, object content, string accept, string reject) => new()
+    {
+        Title = title, Content = content, PrimaryButtonText = accept, CloseButtonText = reject,
+        DefaultButton = ContentDialogButton.Close
+    };
+
+    private Task<bool> ConfirmAsync(string title, object content, CancellationToken ct, string accept = "Разрешить") =>
+        ShowDialogAsync(NewDialog(title, new ScrollViewer
+        {
+            Content = content is string text ? DialogText(text) : content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 350
+        }, accept, "Отмена"), ct);
+
+    private async Task<bool> ShowDialogAsync(ContentDialog dialog, CancellationToken ct)
+    {
+        await dialogs.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            dialog.XamlRoot = Root;
+            var visible = true;
+            using var registration = ct.Register(() => window.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (visible) dialog.Hide();
+            }));
+            try
+            {
+                var result = await dialog.ShowAsync();
+                ct.ThrowIfCancellationRequested();
+                return result == ContentDialogResult.Primary;
+            }
+            finally { visible = false; }
+        }
+        finally { dialogs.Release(); }
+    }
+
+    internal Task CheckAppUpdateAsync() => !CanUpdateApp ? Task.CompletedTask :
+        RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(false, ct));
+
+    private async Task<string> CheckSelfUpdateAsync(bool background, CancellationToken ct)
+    {
+        if (!selfUpdater.HasTrustedKeys)
+        {
+            LastSelfUpdateStatus = SelfUpdateStatus.Disabled;
+            return "Доверенный ключ обновлений не настроен. Обновление приложения отключено.";
+        }
+        var executable = Environment.ProcessPath ?? throw new IOException("Путь к приложению недоступен.");
+        var result = await Task.Run(() => selfUpdater.CheckAndStageAsync(executable, ct), ct);
+        LastSelfUpdateStatus = result.Status;
+        if (result.Status != SelfUpdateStatus.Staged || result.PlanPath == null) return result.Message;
+        var target = result.Envelope?.metadata?.version ?? "новая версия";
+        updateNotice = $"Доступна версия {target}.";
+        if (background && !AutomaticAppUpdates) return $"Подготовлено обновление приложения до версии {target}.";
+        var notes = result.Envelope?.metadata?.notes;
+        var changes = string.IsNullOrWhiteSpace(notes) ? "" :
+            "\n\nИзменения\n" + (notes.Length <= 500 ? notes : notes.Substring(0, 500) + "...");
+        if (!background && !await ConfirmAsync("Обновление приложения",
+            $"Подготовлена подписанная версия MediaChat {target}.{changes}\n\n" +
+            "Приложение закроется, установит обновление с проверкой подписи и запустится снова.", ct, "Установить"))
+            return "Установка обновления приложения отменена. Подготовленный файл сохранен.";
+        var helper = await Task.Run(() => selfUpdater.PrepareHelperCopy(executable), ct);
+        ct.ThrowIfCancellationRequested();
+        var start = new ProcessStartInfo(helper) { UseShellExecute = false };
+        start.ArgumentList.Add(SelfUpdateApplier.ApplyArg);
+        start.ArgumentList.Add(result.PlanPath);
+        if (!StartProcess(start)) return "Не удалось запустить помощник обновления.";
+        Exit();
+        return $"Устанавливаем обновление приложения до версии {target}...";
+    }
+
+    private async Task CheckScheduledUpdatesAsync()
+    {
+        if (checkingUpdates || settingsOpen || !IsReady || !ServerReady) return;
+        checkingUpdates = true;
+        try
+        {
+            if (AutomaticAppUpdates && selfUpdater.HasTrustedKeys)
+                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), background: true);
+        }
+        finally { checkingUpdates = false; }
+    }
+
+    private async Task RunAsync(string progress, Func<CancellationToken, Task<string>> action, bool background = false,
+        bool originSwitch = false)
+    {
+        if (exiting || IsBusy || switchingOrigin && !originSwitch) return;
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        activeCompletion = completion;
+        active = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        var ct = active.Token;
+        if (progress != null)
+        {
+            Status = progress;
+            if (background) tray?.SetStatus("проверка обновлений...");
+        }
+        RefreshState();
+        try
+        {
+            var message = await action(ct);
+            if (exiting || message == null) return;
+            Status = message;
+            if (!background) return;
+            tray?.SetStatus(message);
+            if (!window.AppWindow.IsVisible && (message.Contains("Обновлено файлов:") ||
+                message.Contains("Подготовлено обновление приложения"))) tray?.Notify(message);
+        }
+        catch (GameRunningException ex)
+        {
+            if (exiting) return;
+            Status = ex.Message;
+            tray?.SetStatus("обновление отложено (закройте игру)");
+            if (background && !window.AppWindow.IsVisible && !deferredNotified)
+            {
+                deferredNotified = true;
+                tray?.Notify(ex.Message);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (exiting) return;
+            if (ex is ApiError error && error.Status == HttpStatusCode.Unauthorized)
+            {
+                var folder = session?.Folder;
+                ClearSession();
+                try { await Task.Run(() => { broker.Remove(folder); storage.Forget(); }); }
+                catch { }
+            }
+            Status = ct.IsCancellationRequested ? "Операция отменена."
+                : ex is OperationCanceledException ? "Сервер не ответил вовремя." : ex.Message;
+            if (background)
+            {
+                tray?.SetStatus("ошибка обновления");
+                if (!window.AppWindow.IsVisible) tray?.Notify(Status, warning: true);
+            }
+        }
+        finally
+        {
+            active.Dispose();
+            active = null;
+            activeCompletion = null;
+            completion.TrySetResult();
+            if (exiting) window.Close();
+            else RefreshState();
+        }
+    }
+
+    private void ResetDeferral()
+    {
+        deferredPackFolder = null;
+        deferredNotified = false;
+    }
+
+    internal void Cancel() => active?.Cancel();
+
+    internal void Restore()
+    {
+        if (exiting) return;
+        window.AppWindow.Show();
+        if (window.AppWindow.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
+            presenter.Restore();
+        window.Activate();
+    }
+
+    private void Hide()
+    {
+        if (!exiting && tray?.Available == true) window.AppWindow.Hide();
+    }
+
+    private void Exit()
+    {
+        if (exiting) return;
+        exiting = true;
+        lifetime.Cancel();
+        if (active == null) window.Close();
+        else RefreshState();
+    }
+
+    private void DisposeOnClose()
+    {
+        if (closed) return;
+        closed = true;
+        exiting = true;
+        timer.Stop();
+        gameTimer.Stop();
+        lifetime.Cancel();
+        javaScan?.Dispose();
+        telemetryLifetime?.Dispose();
+        tray?.Dispose();
+        Disconnect();
+        lifetime.Dispose();
+    }
+
+    private static bool StartProcess(ProcessStartInfo start)
+    {
+        using var process = Process.Start(start);
+        return process != null;
+    }
+}

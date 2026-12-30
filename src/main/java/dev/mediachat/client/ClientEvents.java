@@ -25,10 +25,14 @@ import java.util.regex.Pattern;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientChatReceivedEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
+import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 
 @EventBusSubscriber(modid = "mediachat", value = Dist.CLIENT)
 public final class ClientEvents {
@@ -94,12 +98,29 @@ public final class ClientEvents {
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         resetSession(null, null);
+        ChatVanillaBridge.clear();
+        Minecraft.getInstance().execute(ChatImageCache::clear);
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void onSystemChat(ClientChatReceivedEvent.System event) {
+        ChatVanillaBridge.onSystemChat(event);
+    }
+
+    @SubscribeEvent
+    public static void onChatHud(RenderGuiLayerEvent.Pre event) {
+        var screen = Minecraft.getInstance().screen;
+        if (VanillaGuiLayers.CHAT.equals(event.getName())
+                && (screen instanceof ChatPreview || screen instanceof ChatSettingsScreen)) {
+            event.setCanceled(true);
+        }
     }
 
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
         ClientPacketListener connection = mc.getConnection();
+        ChatVanillaBridge.syncConnection(connection);
         String token = GameSession.accessToken();
         boolean eligible = connection != null
                 && mc.level != null

@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.sun.management.OperatingSystemMXBean;
 import dev.mediachat.game.GameApi;
+import dev.mediachat.game.MetricsSocket;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
@@ -14,6 +15,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -40,11 +42,15 @@ final class ClientMetrics {
     private static long joinStartedAtMs;
     private static long joinMs = -1;
     private static boolean joinSent;
+    private static long joinGeneration;
     private static long logOffset = -1;
     private static final Set<String> errors = new LinkedHashSet<>();
-    private static volatile boolean enabled;
+    private static boolean enabled;
+    private static String policyToken;
+    private static long policyGeneration;
+    private static MetricsSocket socket;
     private static volatile boolean versionExplicit;
-    private static volatile int intervalSeconds = 60;
+    private static int intervalSeconds = 60;
     private static volatile String version = "managed";
 
     private ClientMetrics() { }
@@ -80,30 +86,63 @@ final class ClientMetrics {
         joinStartedAtMs = System.currentTimeMillis();
         joinMs = -1;
         joinSent = false;
+        joinGeneration++;
     }
 
     static void refreshPolicy() {
-        if (!GameSession.connectedToNetwork()) { enabled = false; return; }
-        String token = GameSession.accessToken();
-        if (token == null || token.isBlank()) { enabled = false; return; }
-        GameApi.get("/api/metrics/config", token).thenAccept(config -> {
-            boolean nextEnabled = config.has("enabled") && config.get("enabled").getAsBoolean();
-            int nextInterval = config.has("intervalSeconds")
-                    ? Math.max(15, Math.min(3600, config.get("intervalSeconds").getAsInt()))
-                    : intervalSeconds;
-            synchronized (ClientMetrics.class) {
-                boolean turnedOn = !enabled && nextEnabled;
-                enabled = nextEnabled;
-                intervalSeconds = nextInterval;
-                if (turnedOn && nextSend == 0) {
-                    nextSend = System.nanoTime() + nextInterval * 1_000_000_000L;
-                }
+        String token = GameSession.connectedToNetwork() ? GameSession.accessToken() : null;
+        long request;
+        synchronized (ClientMetrics.class) {
+            if (!Objects.equals(policyToken, token)) {
+                disablePolicy();
+                policyToken = token;
             }
-        }).exceptionally(error -> { enabled = false; return null; });
+            request = ++policyGeneration;
+        }
+        if (token == null) return;
+        GameApi.get("/api/metrics/config", token).whenComplete((config, error) -> applyPolicy(request, token, config));
+    }
+
+    private static synchronized void applyPolicy(long request, String token, JsonObject config) {
+        if (request != policyGeneration || !token.equals(GameSession.accessToken())) return;
+        int nextInterval = enabledInterval(config);
+        if (nextInterval == 0) {
+            disablePolicy();
+            return;
+        }
+        if (!enabled || intervalSeconds != nextInterval) {
+            nextSend = System.nanoTime() + nextInterval * 1_000_000_000L;
+        }
+        intervalSeconds = nextInterval;
+        enabled = true;
+    }
+
+    private static int enabledInterval(JsonObject config) {
+        if (config == null) return 0;
+        try {
+            var flag = config.getAsJsonPrimitive("enabled");
+            var interval = config.getAsJsonPrimitive("intervalSeconds");
+            if (flag == null || !flag.isBoolean() || !flag.getAsBoolean() || interval == null || !interval.isNumber()) return 0;
+            int seconds = interval.getAsBigDecimal().intValueExact();
+            return seconds >= 15 && seconds <= 3600 ? seconds : 0;
+        } catch (RuntimeException ignored) {
+            return 0;
+        }
+    }
+
+    private static void disablePolicy() {
+        enabled = false;
+        nextSend = 0;
+        lastFrameAt = 0;
+        frameCount = 0;
+        frameTotalMs = 0;
+        var old = socket;
+        socket = null;
+        if (old != null) old.close();
     }
 
     static synchronized void recordRenderFrame() {
-        if (!GameSession.connectedToNetwork()) { lastFrameAt = 0; return; }
+        if (!enabled || !GameSession.connectedToNetwork()) { lastFrameAt = 0; return; }
         long now = System.nanoTime();
         if (lastFrameAt != 0) {
             double deltaMs = (now - lastFrameAt) / 1_000_000.0;
@@ -122,7 +161,14 @@ final class ClientMetrics {
 
     static synchronized void tick(double fps) {
         if (!Double.isFinite(fps) || fps < 0 || fps > 10000) return;
-        if (!enabled || !GameSession.connectedToNetwork()) return;
+        String token = GameSession.accessToken();
+        if (!enabled) return;
+        if (token == null || !token.equals(policyToken) || !GameSession.connectedToNetwork()) {
+            policyToken = null;
+            policyGeneration++;
+            disablePolicy();
+            return;
+        }
         long now = System.nanoTime();
         if (nextSend == 0) {
             nextSend = now + intervalSeconds * 1_000_000_000L;
@@ -148,14 +194,14 @@ final class ClientMetrics {
         double cpuPercent = readProcessCpuPercent();
         if (cpuPercent >= 0) values.addProperty("cpuPercent", round2(cpuPercent));
 
-        if (startupMs >= 0 && !startupSent) {
+        boolean sendsStartup = startupMs >= 0 && !startupSent;
+        long sentJoin = joinMs >= 0 && !joinSent ? joinGeneration : -1;
+        if (sendsStartup) {
             values.addProperty("startupMs", startupMs);
-            startupSent = true;
         }
         if (pingMs >= 0) values.addProperty("pingMs", pingMs);
-        if (joinMs >= 0 && !joinSent) {
+        if (sentJoin >= 0) {
             values.addProperty("joinMs", joinMs);
-            joinSent = true;
         }
 
         JsonObject body = new JsonObject();
@@ -167,9 +213,21 @@ final class ClientMetrics {
         errors.clear();
         body.add("errors", errorList);
 
-        String token = GameSession.accessToken();
-        if (token != null && !token.isBlank() && GameSession.connectedToNetwork()) {
-            GameApi.post("/api/metrics/sample", body, token).exceptionally(ignored -> null);
+        if (!token.equals(GameSession.accessToken()) || !GameSession.connectedToNetwork()) return;
+        if (socket == null) socket = new MetricsSocket(token);
+        var current = socket;
+        current.send(body).thenAcceptAsync(status -> sampleAcknowledged(current, status, sendsStartup, sentJoin));
+    }
+
+    private static synchronized void sampleAcknowledged(MetricsSocket current, int status, boolean startup, long join) {
+        if (current != socket) return;
+        if (status == 200) {
+            if (startup) startupSent = true;
+            if (join == joinGeneration) joinSent = true;
+            nextSend = System.nanoTime() + intervalSeconds * 1_000_000_000L;
+        } else if (status == 401 || status == 403) {
+            policyGeneration++;
+            disablePolicy();
         }
     }
 
@@ -269,15 +327,14 @@ final class ClientMetrics {
         }
     }
     static synchronized void disconnected() {
-        enabled = false;
-        nextSend = 0;
-        lastFrameAt = 0;
-        frameTotalMs = 0;
-        frameCount = 0;
+        policyGeneration++;
+        policyToken = null;
+        disablePolicy();
         pingMs = -1;
         joinStartedAtMs = 0;
         joinMs = -1;
         joinSent = false;
+        joinGeneration++;
         errors.clear();
     }
 

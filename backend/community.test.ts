@@ -25,7 +25,7 @@ beforeEach(()=>{
     store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',id,name,id+'@example.test','test')
     store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(key),id,'web',Date.now()+60_000)
     store.run("INSERT INTO membership(userId,roleId) VALUES(?,'everyone')",id)
-    if(id==='owner')store.run("INSERT INTO membership(userId,roleId) VALUES(?,'owner')",id)
+    if(id==='owner')store.run('INSERT INTO instance_owners(userId) VALUES(?)',id)
   }
   handlers=new Map()
   community(store,((method,path,handler)=>handlers.set(method+' '+path,handler)) as Routes)

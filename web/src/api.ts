@@ -3,10 +3,17 @@ export type SavedLook = Record<'skin' | 'cape' | 'wings', string | null> & { thi
 export interface User {
   id: string
   name: string
+  handle?: string
+  minecraftName?: string | null
+  minecraftNameLocked?: boolean
+  displayNameNextAt?: string | null
+  minecraftNameNextAt?: string | null
+  avatarUrl?: string | null
   email: string
   linked: boolean
   permissions: string[]
   roleIds: string[]
+  isOwner: boolean
   used: number
   quota: number
   look: SavedLook
@@ -30,6 +37,16 @@ export interface FileItem {
 
 export interface FileList { files: FileItem[]; used: number; quota: number }
 export type PackKind = 'sticker' | 'emoji'
+export type PackItemAction = 'move' | 'copy' | 'delete' | 'hide' | 'show' | 'up' | 'down'
+
+export interface PackItem {
+  id: string
+  name: string
+  url: string
+  mime?: string
+  fileName?: string
+  hidden?: boolean
+}
 
 export interface Pack {
   id: string
@@ -39,7 +56,10 @@ export interface Pack {
   ownerId: string
   ownerName: string
   added: boolean
-  items: { id: string; name: string; url: string }[]
+  canEdit?: boolean
+  used?: number
+  limit?: number
+  items: PackItem[]
 }
 
 export class ApiError extends Error {
@@ -103,10 +123,10 @@ export async function editorFile(item: FileItem) {
   return new File([await (await request(url)).blob()], item.name, {type:item.mime})
 }
 
-export async function uploadFile(file: File, folderId?: string|null): Promise<FileItem> {
+export async function uploadFile(file: File, folderId?: string|null, sharedDrive=false): Promise<FileItem> {
   const extension = file.name.split('.').at(-1)?.toLowerCase()
   const imageTypes: Record<string, string> = { png: 'image/png', apng: 'image/apng', webp: 'image/webp', avif: 'image/avif' }
-  return (await request('/api/files', {
+  return (await request(sharedDrive?'/api/shared-drive/files':'/api/files', {
     method: 'POST', body: file,
     headers: {
       'Content-Type': file.type || (extension && imageTypes[extension]) || 'application/octet-stream',

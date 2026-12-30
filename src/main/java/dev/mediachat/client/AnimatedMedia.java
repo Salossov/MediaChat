@@ -31,9 +31,32 @@ final class AnimatedMedia {
         return durationsMs.length - 1;
     }
 
+    static boolean isMcan(byte[] bytes) {
+        return bytes != null && bytes.length >= 16
+                && bytes[0] == 'M' && bytes[1] == 'C' && bytes[2] == 'A' && bytes[3] == 'N';
+    }
+
+    static int chooseColumns(int frameWidth, int frameHeight, int frameCount, int maxAtlasSide, long maxAtlasPixels) {
+        if (frameWidth <= 0 || frameHeight <= 0 || frameCount < 2) return 0;
+        int maxColumns = Math.min(frameCount, maxAtlasSide / frameWidth);
+        int bestColumns = 0;
+        long bestArea = Long.MAX_VALUE;
+        for (int candidate = 1; candidate <= maxColumns; candidate++) {
+            long rows = (frameCount + (long) candidate - 1L) / candidate;
+            long atlasWidth = (long) candidate * frameWidth;
+            long atlasHeight = rows * frameHeight;
+            if (atlasWidth > maxAtlasSide || atlasHeight > maxAtlasSide) continue;
+            long area = atlasWidth * atlasHeight;
+            if (area <= maxAtlasPixels && (area < bestArea || (area == bestArea && candidate > bestColumns))) {
+                bestColumns = candidate;
+                bestArea = area;
+            }
+        }
+        return bestColumns;
+    }
+
     static Atlas parse(byte[] bytes) {
-        if (bytes == null || bytes.length < 16 || bytes.length > MAX_BYTES
-                || bytes[0] != 'M' || bytes[1] != 'C' || bytes[2] != 'A' || bytes[3] != 'N') return null;
+        if (!isMcan(bytes) || bytes.length > MAX_BYTES) return null;
         ByteBuffer header = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
         header.position(4);
         int frameWidth = Short.toUnsignedInt(header.getShort());

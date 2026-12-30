@@ -48,8 +48,8 @@ afterAll(async()=>{
 })
 test('real HTTP login, cookie, immutable identity and CSRF',async()=>{
   expect(a).toStartWith('mc_session=')
-  expect((await api('/api/me',a)).body.roleIds).toContain('owner')
-  expect((await api('/api/me',b)).body.roleIds).toEqual(['everyone'])
+  expect((await api('/api/me',a)).body).toMatchObject({isOwner:true,roleIds:['everyone']})
+  expect((await api('/api/me',b)).body).toMatchObject({isOwner:false,roleIds:['everyone']})
   await api('/api/register','',guest,409)
   await api('/api/login','',{...guest,password:'incorrect'},401)
   const current=await api('/api/login','',guest)
@@ -85,6 +85,40 @@ test('role precedence, hierarchy and backend checks',async()=>{
   await api('/api/game/messages',bearer(serverKey),message)
   expect(db.all('SELECT * FROM messages').length).toBe(1)
   await api('/api/admin/roles/'+r1+'/delete',a,{})
+})
+test('ownership survives removing every role and game permissions follow role assignment',async()=>{
+  const gameKey=bearer(serverKey)
+  const adminUser='/api/admin/users/'+owner
+  const gamePermission=async(permission:string)=>(await api('/api/game/check',gameKey,{id:owner,permission})).body.allowed
+  await api(adminUser,a,{roleIds:[],isOwner:false},403)
+  await api(adminUser,a,{roleIds:[]})
+  try{
+    expect((await api('/api/me',a)).body).toMatchObject({isOwner:true,roleIds:[]})
+    const admin=(await api('/api/admin',a)).body
+    expect(admin.users.find((user:{id:string})=>user.id===owner)).toMatchObject({isOwner:true,roleIds:[]})
+    expect(admin.roles.map((role:{id:string})=>role.id)).not.toContain('owner')
+    expect(await gamePermission('game.join')).toBe(false)
+    expect(await gamePermission('chat.moderate')).toBe(false)
+    const gameProfile=(await api('/api/game/users/'+owner,gameKey)).body
+    expect(gameProfile).toMatchObject({roleIds:[],permissions:[]})
+    expect(gameProfile.isOwner).toBeUndefined()
+    const {code,secret:proof}=(await api('/api/device/start','',{kind:'game'})).body
+    await api('/api/device/'+code+'/approve',a,{})
+    const game=(await api('/api/device/poll','',{secret:proof})).body
+    expect(game.user).toMatchObject({roleIds:[],permissions:[]})
+    expect(game.user.isOwner).toBeUndefined()
+    const gameSession=bearer(game.token)
+    expect((await api('/api/me',gameSession)).body.isOwner).toBeUndefined()
+    await api('/api/game/ticket',gameSession,{nonce:'test'},403)
+    const role=(await api('/api/admin/roles',a,{name:'Game Access',color:'#abcdef',position:1,allow:['game.join','chat.moderate'],deny:[]})).body.id
+    await api(adminUser,a,{roleIds:[role]})
+    expect(await gamePermission('game.join')).toBe(true)
+    expect(await gamePermission('chat.moderate')).toBe(true)
+    await api('/api/admin/roles/'+role+'/delete',a,{})
+    expect(await gamePermission('game.join')).toBe(false)
+  }finally{
+    await api(adminUser,a,{roleIds:['everyone']})
+  }
 })
 const upload=(name:string,data:Buffer,status=200)=>api('/api/files',b,data,status,{'X-File-Name':encodeURIComponent(name),'Content-Type':'application/octet-stream'})
 test('private video, HTTP ranges, sharing and immediate revocation',async()=>{
@@ -152,11 +186,14 @@ async function device(kind:string){
   await api('/api/device/'+code+'/approve',b,{})
   await api('/api/device/'+code+'/approve',a,{},410)
   const result=await poll()
+  if(kind==='desktop')expect(result.body.user.handle).toBe(guest.name.toLowerCase())
   await poll(410)
   return bearer(result.body.token)
 }
 test('device approval, desktop pack, reports, ticket replay and revocation',async()=>{
   const desktop=await device('desktop'),game=await device('game')
+  expect((await api('/api/me',desktop)).body).toMatchObject({name:'PlayerTwo',handle:'playerone'})
+  expect((await api('/api/me',game)).body).toMatchObject({name:'PlayerTwo',handle:'playerone'})
   writeFileSync(join(mods,'MediaChat.jar'),'testjar')
   const mod=(await api('/api/pack',desktop)).body.mods[0]
   expect(mod.sha256).toBe(hash('testjar'))
@@ -230,6 +267,43 @@ test('new mixed world, permanent guest UUID despite rename, verified license and
   await api('/api/unlink',second.account.cookie,{},409)
 })
 
+test('files.manage alone can browse a player drive without exposing links or changing the drive',async()=>{
+  const staff=(await api('/api/register','',{name:'FileStaff',email:'staff@example.org',password:secret()}))
+  const role=(await api('/api/admin/roles',a,{name:'File Staff',color:'#abcdef',position:10,allow:['files.manage'],deny:[]})).body.id
+  await api('/api/admin/users/'+staff.body.id,a,{roleIds:[role]})
+  const players='/api/admin/drive/users',drive='/api/admin/users/'+id+'/drive'
+  await api('/api/admin',staff.cookie,undefined,403)
+  await api(players,b,undefined,403)
+  await api(drive,b,undefined,403)
+  await api(drive,'',undefined,401)
+  await api('/api/admin/users/missing/drive',staff.cookie,undefined,404)
+  const player={id,name:db.user(id).name}
+  db.run('UPDATE users SET skin=?,revision=? WHERE id=?',Buffer.from('skin-bytes'),12,id)
+  const listed=(await api(players,staff.cookie)).body.users as Array<{id:string,name:string,avatarUrl:string|null}>
+  expect(listed).toContainEqual({...player,avatarUrl:'/api/looks/'+id+'/skin?v=12'})
+  const folder=(await api('/api/drive/folders',b,{name:'Private Folder'})).body
+  const file=(await upload('private.bin',Buffer.from('content'))).body
+  await api('/api/drive/action',b,{action:'move',ids:[file.id],parentId:folder.id})
+  await api('/api/files/'+file.id+'/share',b,{enabled:true})
+  await api('/api/drive/access',b,{id:folder.id,name:'AdminOne',role:'viewer'})
+  const trash=(await api('/api/drive/folders',a,{name:'Trash'})).body
+  db.run('UPDATE folders SET trashedAt=? WHERE id=?',folder.createdAt,trash.id)
+  db.run('INSERT INTO files(id,ownerId,name,size,mime,createdAt,parentId) VALUES(?,?,?,?,?,?,?)',
+    'hidden-child',id,'hidden.bin',1,'application/octet-stream',folder.createdAt,trash.id)
+
+  const result=(await api(drive,staff.cookie)).body
+  expect(result.user).toEqual(player)
+  expect(result.folders).toContainEqual({id:folder.id,name:folder.name,createdAt:folder.createdAt,ownerId:id,ownerName:player.name,parentId:null})
+  expect(result.files).toContainEqual({id:file.id,name:file.name,createdAt:file.createdAt,ownerId:id,ownerName:player.name,parentId:folder.id,size:file.size,mime:file.mime,url:file.url,linkActive:true})
+  expect(result.files.some((item:{id:string})=>item.id==='hidden-child')).toBe(false)
+  expect(result.folders.some((item:{id:string})=>item.id===trash.id)).toBe(false)
+  await api('/api/drive/action',staff.cookie,{action:'rename',ids:[file.id],name:'Changed'},403)
+  expect((await api(file.url,staff.cookie)).body).toBe('content')
+  expect(db.all('SELECT operation,target FROM audit WHERE actor=? ORDER BY id',staff.body.id)).toEqual([
+    {operation:'drive.read',target:id},{operation:'file.read',target:file.id}
+  ])
+})
+
 test.skipIf(!Bun.which('ffmpeg')||!Bun.which('ffprobe'))('AVIF upload, pack validation, game animation and legacy poster over HTTP',async()=>{
   const {body:file}=await api('/api/files',a,animatedAvif,200,{'X-File-Name':'motion.avif','Content-Type':'application/octet-stream'})
   expect(file.mime).toBe('image/avif')
@@ -248,3 +322,30 @@ test.skipIf(!Bun.which('ffmpeg')||!Bun.which('ffprobe'))('AVIF upload, pack vali
   expect(legacy.headers.get('content-type')).toBe('image/png')
   expect((await sharp(await legacy.arrayBuffer()).metadata()).width).toBe(16)
 },20000)
+
+test('web chat SSE and cookie mutations enforce same-origin checks',async()=>{
+  const foreignEvents=await fetch(origin+'/api/chat/events',{
+    headers:{Cookie:a,Origin:'https://evil.example.org'}
+  })
+  expect(foreignEvents.status).toBe(403)
+  await foreignEvents.text()
+
+  const crossSiteEvents=await fetch(origin+'/api/chat/events',{
+    headers:{Cookie:a,'Sec-Fetch-Site':'cross-site'}
+  })
+  expect(crossSiteEvents.status).toBe(403)
+  await crossSiteEvents.text()
+
+  await api('/api/chat/send',a,{channelId:'global',clientId:'csrf-1',text:'blocked'},403,{Origin:'https://evil.example.org'})
+  await api('/api/chat/send',a,{channelId:'global',clientId:'csrf-2',text:'blocked'},403,{'Sec-Fetch-Site':'cross-site'})
+
+  const abort=new AbortController()
+  const okEvents=await fetch(origin+'/api/chat/events',{
+    headers:{Cookie:a,Origin:origin},
+    signal:abort.signal
+  })
+  expect(okEvents.status).toBe(200)
+  expect(okEvents.headers.get('content-type')).toContain('text/event-stream')
+  expect(okEvents.headers.get('cache-control')).toContain('no-store')
+  abort.abort()
+})

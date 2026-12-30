@@ -1,11 +1,13 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -20,9 +22,13 @@ namespace MediaChat;
 
 internal static class Program
 {
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
     [STAThread]
     private static void Main()
     {
+        SetProcessDPIAware();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         try
@@ -38,17 +44,25 @@ internal static class Program
         if (!first) { wake.Set(); return; }
         try
         {
-            using var api = new Api(Environment.GetEnvironmentVariable("MEDIA_CHAT_URL"));
             var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MediaChat", "Desktop");
-            using var window = new Window(api, new Storage(root, api.Origin));
-            var handle = window.Handle;
-            var listener = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) =>
+            var environmentOrigin = Environment.GetEnvironmentVariable("MEDIA_CHAT_URL");
+            var origin = environmentOrigin ?? Storage.PreferredOrigin(root);
+            do
             {
-                try { window.BeginInvoke(new Action(window.Restore)); }
-                catch (InvalidOperationException) { }
-            }, null, Timeout.Infinite, false);
-            try { Application.Run(window); }
-            finally { listener.Unregister(null); }
+                using var api = new Api(origin);
+                using var window = new Window(api, new Storage(root, api.Origin));
+                var handle = window.Handle;
+                var listener = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) =>
+                {
+                    try { window.BeginInvoke(new Action(window.Restore)); }
+                    catch (InvalidOperationException) { }
+                }, null, Timeout.Infinite, false);
+                try { Application.Run(window); }
+                finally { listener.Unregister(null); }
+                origin = window.NextOrigin;
+                if (origin != null && environmentOrigin != null)
+                    Environment.SetEnvironmentVariable("MEDIA_CHAT_URL", origin, EnvironmentVariableTarget.Process);
+            } while (origin != null);
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "MediaChat", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
@@ -64,6 +78,7 @@ internal sealed class Window : Form
     private readonly SelfUpdateManager selfUpdater;
     private readonly bool ownsSelfUpdater;
     private readonly Func<string, string, bool> launchHelper;
+    private readonly Func<ProcessStartInfo, bool> launchGame;
     private readonly Func<string, string, bool> confirmAction;
     private readonly DesktopMetricsTracker metricsTracker = new();
     private readonly MetricsClient metricsClient;
@@ -73,27 +88,42 @@ internal sealed class Window : Form
     private readonly Installer installer;
     private readonly NotifyIcon tray;
     private readonly ToolStripMenuItem appUpdateMenuItem;
+    private readonly CancellationTokenSource lifetime = new();
     private readonly System.Windows.Forms.Timer updates = new() { Interval = RegularUpdateIntervalMs };
+    private readonly TextBox serverAddress = new() { Dock = DockStyle.Fill, AccessibleName = "Сервер MediaChat", MaxLength = 2048 };
+    private readonly Button applyServer = ActionButton("Применить");
+    private readonly Button gear = ActionButton("⚙");
+    private readonly Label serverStatus = Caption("");
     private readonly Label account = Caption("Вход не выполнен");
+    private readonly AvatarBadge avatar = new();
     private readonly Label appVersion = Caption("");
     private readonly Label metricsStatus = Caption("");
     private readonly Label status = Caption("");
-    private readonly Button login = ActionButton("Войти в браузере", true);
+    private readonly Button login = ActionButton("Войти в аккаунт");
+    private readonly Button play = ActionButton("Играть", true);
     private readonly Button search = ActionButton("Найти сборки");
     private readonly Button browse = ActionButton("Выбрать папку");
-    private readonly Button install = ActionButton("Установить или обновить", true);
+    private readonly Button install = ActionButton("Установить или обновить");
     private readonly Button diagnostic = ActionButton("Диагностика");
     private readonly Button cancel = ActionButton("Отменить");
-    private readonly Button appUpdate = ActionButton("Обновить приложение");
-    private readonly CheckBox automatic = new() { AutoSize = true, Text = "Обновлять эту сборку каждые 30 минут, пока MediaChat работает", Margin = new Padding(3, 10, 0, 14) };
-    private readonly ComboBox profiles = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 850 };
-    private readonly TextBox path = new() { BorderStyle = BorderStyle.None, ReadOnly = true, BackColor = Color.White, ForeColor = Color.DimGray, Dock = DockStyle.Fill, TabStop = false };
+    private readonly Button appUpdate = ActionButton("Проверить обновления приложения");
+    private readonly CheckBox automatic = new() { AutoSize = true, Text = "Обновлять моды каждые 30 минут", Margin = new Padding(3, 7, 0, 4) };
+    private readonly ComboBox profiles = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 630, AccessibleName = "Сборка Minecraft" };
+    private readonly TextBox path = new() { BorderStyle = BorderStyle.None, ReadOnly = true, BackColor = Surface, ForeColor = Muted, Dock = DockStyle.Fill, TabStop = false, AccessibleName = "Папка сборки" };
+    private readonly Form settings;
+    private readonly CheckBox automaticApp = new() { AutoSize = true, Text = "Автоматически устанавливать обновления" };
+    private readonly TextBox launcherPath = new() { ReadOnly = true, Dock = DockStyle.Fill, AccessibleName = "Путь к лаунчеру" };
+    private readonly Button clearLauncher = ActionButton("Сбросить");
+    private readonly Label settingsStatus = Caption("");
+    private DesktopPreferences preferences;
     private Session session;
     private CancellationTokenSource active;
     private bool exiting;
     private bool updateDeferred;
     private bool deferredNotified;
     private bool selectedManaged;
+    private int accountGeneration;
+    private int brokerGeneration;
     private BrokerConfig brokerConfig;
     private string selected => (profiles.SelectedItem as Profile)?.Folder;
     private bool same => session?.Folder != null && string.Equals(selected, session.Folder, StringComparison.OrdinalIgnoreCase);
@@ -106,6 +136,7 @@ internal sealed class Window : Form
     internal Label AppVersionLabel => appVersion;
     internal Label MetricsStatusLabel => metricsStatus;
     internal Button AppUpdateButton => appUpdate;
+    internal string NextOrigin { get; private set; }
 
     internal Window(Api api, Storage storage, Func<string, string> gameCheck = null,
         SelfUpdateManager selfUpdater = null, Func<string, string, bool> launchHelper = null,
@@ -113,40 +144,47 @@ internal sealed class Window : Form
     {
         this.api = api;
         this.storage = storage;
+        try { preferences = storage.LoadPreferences(); }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is CryptographicException || ex is SerializationException)
+        { preferences = new DesktopPreferences(); }
         this.metricsClient = metricsClient ?? new MetricsClient(api.Origin);
         ownsMetricsClient = metricsClient == null;
         this.selfUpdater = selfUpdater ?? new SelfUpdateManager(
             api.Origin,
-            Path.Combine(storage.Root, "updater"),
+            storage.UpdaterRoot,
             typeof(Window).Assembly.GetName().Version);
         ownsSelfUpdater = selfUpdater == null;
-        this.launchHelper = launchHelper ?? ((exe, args) =>
-            Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false }) != null);
+        launchGame = launchHelper == null ? StartProcess : start => launchHelper(start.FileName, start.Arguments);
+        this.launchHelper = launchHelper ?? ((exe, args) => StartProcess(new ProcessStartInfo(exe, args) { UseShellExecute = false }));
         this.confirmAction = confirmAction;
         broker = new Broker((server, nonce, ct) =>
         {
-            if (session == null) throw new InvalidOperationException("Войдите в MediaChat в приложении.");
-            return api.BrokerCode(session.Token, server, nonce, ct);
+            var current = session;
+            if (current == null || lifetime.IsCancellationRequested) throw new InvalidOperationException("Войдите в MediaChat в приложении.");
+            return api.BrokerCode(current.Token, server, nonce, ct);
         });
         this.gameCheck = gameCheck ?? GameProcess.Check;
         installer = new Installer(storage, api, this.gameCheck);
         Text = "MediaChat";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Font = new Font("Segoe UI", 10);
-        BackColor = Color.White;
-        ForeColor = Color.FromArgb(29, 38, 63);
+        Font = BodyFont;
+        BackColor = Surface;
+        ForeColor = Ink;
         AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(700, 620);
-        MinimumSize = new Size(700, 600);
+        ClientSize = new Size(492, 440);
+        MinimumSize = new Size(462, 430);
+        AutoScroll = true;
+        MaximizeBox = false;
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Открыть MediaChat", null, (_, _) => Restore());
-        menu.Items.Add("Проверить обновления", null, (_, _) => { Restore(); if (install.Enabled) install.PerformClick(); });
+        menu.Items.Add("Обновить сборку", null, (_, _) => { Restore(); if (install.Enabled) install.PerformClick(); });
         appUpdateMenuItem = new ToolStripMenuItem("Обновить приложение", null, (_, _) =>
         {
             Restore();
-            if (appUpdate.Enabled) appUpdate.PerformClick();
+            if (appUpdate.Enabled) Run("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(false, ct));
         });
         menu.Items.Add(appUpdateMenuItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -154,53 +192,77 @@ internal sealed class Window : Form
         tray = new NotifyIcon { Text = Text, Icon = Icon, ContextMenuStrip = menu };
         tray.DoubleClick += (_, _) => Restore();
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(24, 16, 24, 14), AutoScroll = true };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var title = Caption("MediaChat", 19);
-        var server = Caption(api.Origin);
-        server.ForeColor = Color.DimGray;
-        appVersion.ForeColor = Color.DimGray;
-        appVersion.MaximumSize = new Size(610, 0);
-        var heading = Caption("Сборка Minecraft", 13);
-        var hint = Caption("Выберите папку игры, в которой находится или будет создан каталог mods.");
-        hint.ForeColor = Color.DimGray;
-        metricsStatus.ForeColor = Color.DimGray;
-        metricsStatus.MaximumSize = new Size(610, 0);
-        var hide = ActionButton("Свернуть в трей");
-        var close = ActionButton("Завершить работу");
-        layout.Controls.Add(title);
-        layout.Controls.Add(server);
-        layout.Controls.Add(appVersion);
-        layout.Controls.Add(Row(login, account));
-        layout.Controls.Add(heading);
-        layout.Controls.Add(hint);
-        layout.Controls.Add(Row(search, browse));
+        var layout = Stack(new Padding(20, 12, 20, 16));
+        gear.Font = TitleFont;
+        gear.AccessibleName = "Настройки";
+        var header = Columns(Caption("MediaChat", 20), gear);
+        header.TabStop = false;
+        layout.Controls.Add(header);
+        layout.Controls.Add(Caption("Сервер MediaChat"));
+        serverAddress.Text = api.Origin;
+        serverAddress.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        layout.Controls.Add(Columns(serverAddress, applyServer));
+        serverStatus.ForeColor = Error;
+        serverStatus.Visible = false;
+        layout.Controls.Add(serverStatus);
+
+        account.AutoSize = false;
+        account.Dock = DockStyle.Fill;
+        account.AutoEllipsis = true;
+        account.TextAlign = ContentAlignment.MiddleLeft;
+        account.Margin = new Padding(8, 0, 4, 0);
+        var identity = Columns(account, login);
+        identity.ColumnCount = 3;
+        identity.ColumnStyles.Insert(0, new ColumnStyle(SizeType.AutoSize));
+        identity.SetCellPosition(login, new TableLayoutPanelCellPosition(2, 0));
+        identity.SetCellPosition(account, new TableLayoutPanelCellPosition(1, 0));
+        identity.Controls.Add(avatar, 0, 0);
+        identity.BackColor = Card;
+        identity.Padding = new Padding(8, 7, 6, 7);
+        identity.Margin = new Padding(3, 10, 3, 7);
+        layout.Controls.Add(identity);
+
+        layout.Controls.Add(Caption("Сборка Minecraft", 13));
         layout.Controls.Add(profiles);
         layout.Controls.Add(path);
+        layout.Controls.Add(Row(play, search, browse));
         layout.Controls.Add(automatic);
-        layout.Controls.Add(metricsStatus);
         layout.Controls.Add(Row(install, diagnostic, cancel));
-        status.MaximumSize = new Size(610, 0);
-        status.ForeColor = Color.FromArgb(40, 71, 160);
+        status.ForeColor = Muted;
         layout.Controls.Add(status);
-        layout.Controls.Add(Row(appUpdate, hide, close));
         Controls.Add(layout);
+        SizeChanged += (_, _) =>
+        {
+            status.MaximumSize = new Size(Math.Max(100, ClientSize.Width - layout.Padding.Horizontal - 24), 0);
+            serverStatus.MaximumSize = status.MaximumSize;
+        };
+        status.MaximumSize = new Size(ClientSize.Width - layout.Padding.Horizontal - 24, 0);
+        serverStatus.MaximumSize = status.MaximumSize;
+        settings = CreateSettings();
 
+        gear.Click += (_, _) => ShowSettings();
+        applyServer.Click += (_, _) => ApplyServerAddress();
+        serverAddress.TextChanged += (_, _) => { serverStatus.Visible = false; applyServer.Enabled = !exiting && serverAddress.Text != api.Origin; };
+        serverAddress.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            if (applyServer.Enabled) ApplyServerAddress();
+        };
+        applyServer.Enabled = false;
         login.Click += (_, _) => Run(session == null ? "Открываем браузер..." : "Выходим...", Authenticate);
+        play.Click += (_, _) => Run("Открываем лаунчер...", Play);
         search.Click += (_, _) => Run("Ищем стандартные сборки...", Discover);
         browse.Click += (_, _) => Run("Выберите папку игры.", Browse);
         profiles.SelectedIndexChanged += (_, _) => { RefreshManagedFlag(); RefreshActions(); _ = LoadBrokerConfig(); _ = RefreshMetricsConfigAsync(); };
         automatic.Click += (_, _) => Toggle();
         install.Click += (_, _) => Run("Получаем список модов...", ct => UpdatePack(false, ct));
         diagnostic.Click += (_, _) => Run("Ожидаем согласия на сбор данных.", Diagnose);
-        appUpdate.Click += (_, _) => Run("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(false, ct));
         cancel.Click += (_, _) => active?.Cancel();
-        hide.Click += (_, _) => Hide();
-        close.Click += (_, _) => Exit();
         updates.Tick += async (_, _) =>
         {
-            if (active != null) return;
-            if (!updateDeferred && this.selfUpdater.HasTrustedKeys)
+            if (active != null || settings.Visible || exiting) return;
+            if (!updateDeferred && automaticApp.Checked && this.selfUpdater.HasTrustedKeys)
                 await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), true);
             if (session?.Automatic == true && session.Folder != null)
                 Run("Проверяем обновления...", ct => UpdatePack(true, ct), true);
@@ -212,7 +274,7 @@ internal sealed class Window : Form
         {
             tray.Visible = true;
             await RunAsync("Проверяем сеанс...", Initialize);
-            if (this.selfUpdater.HasTrustedKeys)
+            if (!IsDisposed && !exiting && !settings.Visible && automaticApp.Checked && this.selfUpdater.HasTrustedKeys)
                 await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), true);
         };
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
@@ -222,41 +284,270 @@ internal sealed class Window : Form
             e.Cancel = true;
             Hide();
         };
+        var resourcesDisposed = false;
         Disposed += (_, _) =>
         {
+            if (resourcesDisposed) return;
+            resourcesDisposed = true;
+            lifetime.Cancel();
+            broker.Dispose();
             if (ownsSelfUpdater) this.selfUpdater.Dispose();
             if (ownsMetricsClient) this.metricsClient.Dispose();
-            broker.Dispose();
+            lifetime.Dispose();
             updates.Dispose();
+            settings.Dispose();
             tray.Visible = false;
             tray.Dispose();
             menu.Dispose();
         };
     }
 
+    private static readonly Color Surface = SystemInformation.HighContrast ? SystemColors.Window : Color.FromArgb(247, 247, 249);
+    private static readonly Color Card = SystemInformation.HighContrast ? SystemColors.Control : Color.White;
+    private static readonly Color Ink = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(30, 30, 34);
+    private static readonly Color Muted = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(89, 90, 101);
+    private static readonly Color Accent = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(50, 81, 210);
+    private static readonly Color Error = SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(168, 36, 44);
+    private static readonly Font BodyFont = UiFont(10, FontStyle.Regular);
+    private static readonly Font SectionFont = UiFont(13, FontStyle.Bold);
+    private static readonly Font TitleFont = UiFont(20, FontStyle.Bold);
+
+    private static Font UiFont(float size, FontStyle style)
+    {
+        var font = new Font("Segoe UI Variable", size, style);
+        if (font.Name.StartsWith("Segoe UI Variable", StringComparison.OrdinalIgnoreCase)) return font;
+        font.Dispose();
+        return new Font("Segoe UI", size, style);
+    }
+
+    private static bool StartProcess(ProcessStartInfo start)
+    {
+        using var process = Process.Start(start);
+        return process != null;
+    }
+
     private static Label Caption(string text, int size = 10) => new()
     {
         AutoSize = true, Text = text, UseMnemonic = false, Margin = new Padding(3, 7, 3, 4),
-        Font = new Font("Segoe UI", size, size > 10 ? FontStyle.Bold : FontStyle.Regular)
+        Font = size >= 20 ? TitleFont : size >= 13 ? SectionFont : BodyFont
     };
 
     private static Button ActionButton(string text, bool main = false)
     {
         var b = new Button
         {
-            Text = text, AutoSize = true, Padding = new Padding(9, 3, 9, 3), Cursor = Cursors.Hand,
-            FlatStyle = FlatStyle.Flat, BackColor = main ? Color.FromArgb(50, 81, 210) : Color.FromArgb(239, 242, 251),
-            ForeColor = main ? Color.White : Color.FromArgb(30, 46, 90)
+            Text = text, AutoSize = true, Padding = new Padding(9, 3, 9, 3), MinimumSize = new Size(0, 32),
+            Cursor = Cursors.Hand, FlatStyle = FlatStyle.Flat, BackColor = main ? Accent : Card,
+            ForeColor = main ? SystemColors.HighlightText : Ink
         };
-        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.BorderColor = main ? Accent : SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(214, 215, 223);
         return b;
+    }
+
+    private static TableLayoutPanel Stack(Padding padding)
+    {
+        var panel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top, ColumnCount = 1, AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = padding, TabStop = false
+        };
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        return panel;
+    }
+
+    private static TableLayoutPanel Columns(Control fill, Control end)
+    {
+        var panel = new TableLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2,
+            Dock = DockStyle.Fill, Margin = Padding.Empty, TabStop = false
+        };
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        panel.Controls.Add(fill, 0, 0);
+        panel.Controls.Add(end, 1, 0);
+        return panel;
     }
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5) };
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 3), TabStop = false };
         row.Controls.AddRange(controls);
         return row;
+    }
+
+    private Form CreateSettings()
+    {
+        var form = new Form
+        {
+            Text = "Настройки MediaChat", Font = Font, ForeColor = Ink, BackColor = Surface,
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96, 96), AutoScroll = true,
+            ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false, ClientSize = new Size(455, 364)
+        };
+        var area = Stack(new Padding(16, 10, 16, 14));
+        appVersion.ForeColor = metricsStatus.ForeColor = Muted;
+        settingsStatus.ForeColor = Error;
+        var choose = ActionButton("Выбрать EXE...");
+        var close = ActionButton("Закрыть");
+        close.DialogResult = DialogResult.Cancel;
+        form.CancelButton = close;
+        appUpdate.DialogResult = DialogResult.OK;
+        area.Controls.Add(Caption("Обновления приложения", 13));
+        area.Controls.Add(appVersion);
+        area.Controls.Add(automaticApp);
+        area.Controls.Add(Row(appUpdate));
+        area.Controls.Add(Caption("Лаунчер Minecraft", 13));
+        area.Controls.Add(launcherPath);
+        area.Controls.Add(Row(choose, clearLauncher));
+        area.Controls.Add(metricsStatus);
+        area.Controls.Add(settingsStatus);
+        area.Controls.Add(Row(close));
+        form.Controls.Add(area);
+        void SizeLabels()
+        {
+            var size = new Size(Math.Max(100, form.ClientSize.Width - area.Padding.Horizontal - 24), 0);
+            appVersion.MaximumSize = metricsStatus.MaximumSize = settingsStatus.MaximumSize = size;
+        }
+        SizeLabels();
+        form.SizeChanged += (_, _) => SizeLabels();
+        automaticApp.Click += (_, _) =>
+        {
+            var enabled = automaticApp.Checked;
+            if (enabled && !Confirm("Автообновление MediaChat",
+                "MediaChat будет проверять обновления при запуске и каждые 30 минут. Подписанные обновления будут устанавливаться автоматически с перезапуском приложения. Включить?", form))
+            {
+                RefreshSettings();
+                return;
+            }
+            SavePreferences(new DesktopPreferences { LauncherExe = preferences.LauncherExe, AutomaticAppUpdates = enabled });
+        };
+        choose.Click += (_, _) =>
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "Выберите EXE лаунчера Minecraft", Filter = "Программы (*.exe)|*.exe",
+                CheckFileExists = true, RestoreDirectory = true, FileName = preferences.LauncherExe ?? ""
+            };
+            if (dialog.ShowDialog(form) != DialogResult.OK) return;
+            try
+            {
+                var exe = Profiles.ValidateLauncher(dialog.FileName);
+                SavePreferences(new DesktopPreferences { LauncherExe = exe, AutomaticAppUpdates = preferences.AutomaticAppUpdates });
+            }
+            catch (Exception ex) { settingsStatus.Text = ex.Message; }
+        };
+        clearLauncher.Click += (_, _) => SavePreferences(new DesktopPreferences { AutomaticAppUpdates = preferences.AutomaticAppUpdates });
+        RefreshSettings();
+        return form;
+    }
+
+    private void RefreshSettings()
+    {
+        automaticApp.Checked = preferences.AutomaticAppUpdates;
+        automaticApp.Enabled = selfUpdater.HasTrustedKeys;
+        launcherPath.Text = preferences.LauncherExe ?? "Определяется по сборке";
+        clearLauncher.Enabled = !string.IsNullOrEmpty(preferences.LauncherExe);
+    }
+
+    private void SavePreferences(DesktopPreferences next)
+    {
+        try
+        {
+            storage.RememberPreferences(next);
+            preferences = next;
+            settingsStatus.Text = "";
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is CryptographicException)
+        { settingsStatus.Text = "Не удалось сохранить настройки. " + ex.Message; }
+        RefreshSettings();
+        RefreshActions();
+        RefreshAppVersionLabel();
+    }
+
+    private async void ShowSettings()
+    {
+        var previousLauncher = preferences.LauncherExe;
+        settingsStatus.Text = "";
+        var result = settings.ShowDialog(this);
+        if (result == DialogResult.OK)
+            await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(false, ct));
+        if (!IsDisposed && !exiting && !string.Equals(previousLauncher, preferences.LauncherExe, StringComparison.OrdinalIgnoreCase))
+            Run("Ищем сборки...", Discover);
+    }
+
+    private void ApplyServerAddress()
+    {
+        if (exiting) return;
+        try
+        {
+            var next = Api.NormalizeOrigin(serverAddress.Text);
+            storage.RememberOrigin(next);
+            serverAddress.Text = next;
+            if (string.Equals(next, api.Origin, StringComparison.OrdinalIgnoreCase)) return;
+            NextOrigin = next;
+            status.Text = "Переключаем сервер...";
+            Exit();
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+        {
+            serverStatus.Text = ex.Message;
+            serverStatus.Visible = true;
+            serverAddress.Focus();
+        }
+    }
+
+    private sealed class AvatarBadge : Control
+    {
+        private Bitmap face;
+        private string initials = "?";
+
+        internal AvatarBadge()
+        {
+            Size = new Size(36, 36);
+            Margin = new Padding(1, 0, 0, 0);
+            Anchor = AnchorStyles.Left;
+            TabStop = false;
+            AccessibleName = "Аватар";
+            AccessibleRole = AccessibleRole.Graphic;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        internal void Set(string name, Bitmap bitmap = null)
+        {
+            face?.Dispose();
+            face = bitmap;
+            initials = string.IsNullOrWhiteSpace(name) ? "?" : string.Concat(name.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+                .Take(2).Select(word => System.Globalization.StringInfo.GetNextTextElement(word).ToUpperInvariant()));
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var bounds = ClientRectangle;
+            var graphics = e.Graphics;
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var fill = new SolidBrush(Accent);
+            graphics.FillEllipse(fill, bounds);
+            if (face == null)
+            {
+                TextRenderer.DrawText(graphics, initials, SectionFont, bounds, SystemColors.HighlightText,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+            using var circle = new GraphicsPath();
+            circle.AddEllipse(bounds);
+            graphics.SetClip(circle);
+            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            graphics.DrawImage(face, bounds);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { face?.Dispose(); face = null; }
+            base.Dispose(disposing);
+        }
     }
 
     internal static string FormatTrayText(string text)
@@ -272,6 +563,7 @@ internal sealed class Window : Form
 
     internal void Restore()
     {
+        if (exiting) return;
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
@@ -279,16 +571,18 @@ internal sealed class Window : Form
 
     private void Exit()
     {
+        if (exiting) return;
         exiting = true;
+        lifetime.Cancel();
         if (active == null) Close();
-        else active.Cancel();
+        else RefreshActions();
     }
 
     private void RefreshAppVersionLabel(string notice = null)
     {
         var ver = typeof(Window).Assembly.GetName().Version?.ToString() ?? "0.3.0.0";
         var mode = selfUpdater.HasTrustedKeys
-            ? "подписанные обновления включены"
+            ? "подписанные обновления включены" + (preferences.AutomaticAppUpdates ? ", установка автоматическая" : "")
             : "автообновление отключено (нет доверенного ключа)";
         appVersion.Text = string.IsNullOrWhiteSpace(notice)
             ? $"Версия приложения: {ver} ({mode})."
@@ -315,20 +609,20 @@ internal sealed class Window : Form
         var currentFolder = selected;
         var managed = selectedManaged;
         var gen = ++metricsGeneration;
-        if (currentSession == null || !managed || string.IsNullOrWhiteSpace(currentFolder))
+        if (currentSession == null || !managed || string.IsNullOrWhiteSpace(currentFolder) || exiting)
         {
             RefreshMetricsStatus();
             return;
         }
         try
         {
-            await metricsTracker.RefreshConfigAsync(currentFolder, true, true, metricsClient, currentSession.Token, CancellationToken.None).ConfigureAwait(false);
+            await metricsTracker.RefreshConfigAsync(currentFolder, true, true, metricsClient, currentSession.Token, lifetime.Token).ConfigureAwait(false);
         }
         catch { return; }
-        if (IsDisposed || gen != metricsGeneration) return;
+        if (exiting || IsDisposed || gen != metricsGeneration) return;
         Action apply = () =>
         {
-            if (IsDisposed || gen != metricsGeneration) return;
+            if (exiting || IsDisposed || gen != metricsGeneration) return;
             metricsStatus.Text = "Метрики управляемой сборки: " + metricsTracker.StatusSummary;
         };
         if (InvokeRequired)
@@ -341,19 +635,22 @@ internal sealed class Window : Form
 
     private void RefreshActions()
     {
-        var ready = active == null;
-        login.Text = session == null ? "Войти в браузере" : "Выйти из аккаунта";
-        login.Enabled = search.Enabled = browse.Enabled = profiles.Enabled = ready;
+        var ready = active == null && !exiting;
+        login.Text = session == null ? "Войти в аккаунт" : "Выйти из аккаунта";
+        login.Enabled = search.Enabled = browse.Enabled = profiles.Enabled = gear.Enabled = ready;
+        play.Enabled = ready && (selected != null || !string.IsNullOrEmpty(preferences.LauncherExe));
+        serverAddress.Enabled = !exiting;
+        applyServer.Enabled = !exiting && serverAddress.Text != api.Origin;
         install.Enabled = ready && selected != null && session != null;
         diagnostic.Enabled = ready;
         appUpdate.Enabled = ready;
         appUpdateMenuItem.Enabled = ready;
         automatic.Enabled = ready && (same || session?.Automatic == true);
         automatic.Checked = session?.Automatic == true;
-        automatic.Text = automatic.Checked && !same ? "Обновления включены для ранее выбранной сборки. Снять для отключения" :
-            "Обновлять эту сборку каждые 30 минут, пока MediaChat работает";
-        updates.Enabled = (session?.Automatic == true && session.Folder != null) || selfUpdater.HasTrustedKeys;
-        cancel.Visible = !ready;
+        automatic.Text = automatic.Checked && !same ? "Обновлять моды в сохраненной сборке" : "Обновлять моды каждые 30 минут";
+        updates.Enabled = !exiting && ((session?.Automatic == true && session.Folder != null) ||
+            (preferences.AutomaticAppUpdates && selfUpdater.HasTrustedKeys));
+        cancel.Visible = active != null && !exiting;
         path.Text = selected ?? "";
         RefreshMetricsStatus();
     }
@@ -364,13 +661,14 @@ internal sealed class Window : Form
     internal async Task RunAsync(string progress, Func<CancellationToken, Task<string>> action, bool background = false)
     {
         if (active != null || exiting) return;
-        active = new CancellationTokenSource();
+        active = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         status.Text = progress;
         if (background) SetTrayStatus("проверка обновлений...");
         RefreshActions();
         try
         {
             var message = await action(active.Token);
+            if (IsDisposed || NextOrigin != null) return;
             status.Text = message;
             if (background)
             {
@@ -385,6 +683,7 @@ internal sealed class Window : Form
         }
         catch (GameRunningException ex)
         {
+            if (IsDisposed || NextOrigin != null) return;
             status.Text = ex.Message;
             updateDeferred = true;
             if (background) updates.Interval = DeferredRetryIntervalMs;
@@ -397,10 +696,11 @@ internal sealed class Window : Form
         }
         catch (Exception ex)
         {
+            if (IsDisposed || NextOrigin != null) return;
             if (ex is ApiError error && error.Status == HttpStatusCode.Unauthorized)
             {
                 session = null;
-                account.Text = "Вход не выполнен";
+                SetAccount(null);
                 try { storage.Forget(); } catch { }
             }
             status.Text = active.IsCancellationRequested ? "Операция отменена." :
@@ -416,8 +716,11 @@ internal sealed class Window : Form
         {
             active.Dispose();
             active = null;
-            RefreshActions();
-            if (exiting) Close();
+            if (!IsDisposed)
+            {
+                if (exiting) Close();
+                else RefreshActions();
+            }
         }
     }
 
@@ -430,10 +733,10 @@ internal sealed class Window : Form
         else
             RefreshAppVersionLabel();
         try { session = storage.Load(); }
-        catch (Exception ex) when (ex is CryptographicException || ex is IOException || ex is FormatException || ex is ArgumentException)
+        catch (Exception ex) when (ex is CryptographicException || ex is IOException || ex is FormatException || ex is ArgumentException || ex is SerializationException)
         {
             session = null;
-            account.Text = "Вход не выполнен";
+            SetAccount(null);
             RefreshManagedFlag();
             RefreshMetricsStatus();
             return "Сохраненный сеанс поврежден или недоступен. Войдите заново.";
@@ -445,6 +748,9 @@ internal sealed class Window : Form
             return "Для установки модов войдите в аккаунт MediaChat.";
         }
         account.Text = "Сохраненный сеанс";
+        var info = await api.Me(session.Token, ct);
+        ct.ThrowIfCancellationRequested();
+        SetAccount(info);
         if (session.Folder != null)
         {
             try { profiles.SelectedIndex = profiles.Items.Add(new Profile("Сохраненная сборка", session.Folder)); }
@@ -457,7 +763,6 @@ internal sealed class Window : Form
                     "Папка сборки недоступна. " + saveError;
             }
         }
-        account.Text = (await api.Me(session.Token, ct)).name;
         RefreshManagedFlag();
         RefreshMetricsStatus();
         _ = RefreshMetricsConfigAsync();
@@ -479,7 +784,7 @@ internal sealed class Window : Form
             return result.Message;
 
         var targetVersion = result.Envelope?.metadata?.version ?? "новая";
-        if (background)
+        if (background && !preferences.AutomaticAppUpdates)
         {
             RefreshAppVersionLabel($"Доступна версия {targetVersion}.");
             return $"Подготовлено обновление приложения до версии {targetVersion}. Нажмите «Обновить приложение» для установки.";
@@ -489,7 +794,7 @@ internal sealed class Window : Form
         var notesBlock = string.IsNullOrWhiteSpace(notes)
             ? ""
             : "\n\nИзменения:\n" + (notes.Length <= 500 ? notes : notes.Substring(0, 500) + "...");
-        if (!Confirm("Обновление приложения",
+        if (!background && !Confirm("Обновление приложения",
             $"Подготовлена подписанная версия MediaChat {targetVersion}.{notesBlock}\n\n" +
             "Приложение закроется, заменит исполняемый файл с проверкой подписи и запустится снова. Продолжить?"))
         {
@@ -497,11 +802,13 @@ internal sealed class Window : Form
             return "Установка обновления приложения отменена. Подготовленный файл сохранен.";
         }
 
+        ct.ThrowIfCancellationRequested();
         var helper = selfUpdater.PrepareHelperCopy(Application.ExecutablePath);
         if (!launchHelper(helper, $"{SelfUpdateApplier.ApplyArg} \"{result.PlanPath}\""))
             return "Не удалось запустить помощник обновления. Текущая версия не изменена.";
 
         exiting = true;
+        lifetime.Cancel();
         if (active == null) Close();
         return $"Устанавливаем обновление приложения до версии {targetVersion}...";
     }
@@ -513,12 +820,13 @@ internal sealed class Window : Form
             var result = await api.SignIn((url, code) =>
             {
                 status.Text = "Подтвердите вход в браузере. Код " + code;
-                Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
+                StartProcess(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
             }, ct);
+            ct.ThrowIfCancellationRequested();
             var signed = new Session { Token = result.token };
             storage.Remember(signed);
             session = signed;
-            account.Text = result.user.name;
+            SetAccount(result.user);
             if (!string.IsNullOrWhiteSpace(selected))
             {
                 RefreshManagedFlag();
@@ -541,38 +849,79 @@ internal sealed class Window : Form
         deferredNotified = false;
         updates.Interval = RegularUpdateIntervalMs;
         SetTrayStatus(null);
-        account.Text = "Вход не выполнен";
+        SetAccount(null);
         try { await api.Logout(token, ct); }
         catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized) { }
         catch (Exception) { return "Локальный сеанс удален. Сервер не подтвердил выход. Отзовите сеанс на сайте."; }
         return "Вы вышли из аккаунта. Обновления остановлены.";
     }
 
-    private void ConfigureBroker()
+    private void SetAccount(Account current)
     {
-        var folder = selected ?? session?.Folder;
-        if (session == null || brokerConfig == null || string.IsNullOrWhiteSpace(folder)) return;
-        if (!broker.IsConfigured(folder, brokerConfig.networkId)
-            && !Confirm("Доверенная сборка", "Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?\n\n" + folder)) return;
-        try { broker.Configure(folder, brokerConfig.api, brokerConfig.networkId, brokerConfig.trustedServers); }
+        var generation = ++accountGeneration;
+        account.Text = current == null ? "Вход не выполнен" :
+            string.IsNullOrWhiteSpace(current.name) ? "Аккаунт MediaChat" : current.name;
+        avatar.Set(current?.name);
+        if (current?.look?.skin != null && session != null)
+            _ = LoadAvatar(current, session.Token, generation);
+    }
+
+    private async Task LoadAvatar(Account current, string token, int generation)
+    {
+        try
+        {
+            var png = await api.Skin(current, token, lifetime.Token);
+            if (png == null || exiting || IsDisposed || generation != accountGeneration) return;
+            using var stream = new MemoryStream(png, false);
+            using var skin = Image.FromStream(stream, false, true);
+            var face = new Bitmap(8, 8);
+            try
+            {
+                using var graphics = Graphics.FromImage(face);
+                var target = new Rectangle(0, 0, 8, 8);
+                graphics.DrawImage(skin, target, 8, 8, 8, 8, GraphicsUnit.Pixel);
+                graphics.DrawImage(skin, target, 40, 8, 8, 8, GraphicsUnit.Pixel);
+                avatar.Set(current.name, face);
+            }
+            catch { face.Dispose(); throw; }
+        }
+        catch (Exception) { }
+    }
+
+    private void ConfigureBroker(string folder, BrokerConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(config.api) || string.IsNullOrWhiteSpace(config.networkId) ||
+            !string.Equals(Api.NormalizeOrigin(config.api), api.Origin, StringComparison.OrdinalIgnoreCase)) return;
+        var configPath = Path.Combine(folder, "config", Broker.ConfigName);
+        var current = Paths.Exists(configPath) && new FileInfo(configPath).Length <= 65536 &&
+            string.Equals(Json.Decode<BrokerConfig>(File.ReadAllBytes(configPath)).api, api.Origin, StringComparison.OrdinalIgnoreCase) &&
+            broker.IsConfigured(folder, config.networkId);
+        if (!current && !Confirm("Доверенная сборка", "Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?\n\n" + folder)) return;
+        if (exiting) return;
+        try { broker.Configure(folder, api.Origin, config.networkId, config.trustedServers); }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
         { status.Text = "Не удалось передать настройки доверенной сети в выбранную сборку: " + ex.Message; }
     }
 
     private async Task LoadBrokerConfig()
     {
-        if (session == null || string.IsNullOrWhiteSpace(selected)) return;
+        var currentSession = session;
+        var folder = selected;
+        var generation = ++brokerGeneration;
+        if (currentSession == null || string.IsNullOrWhiteSpace(folder) || exiting) return;
         try
         {
-            brokerConfig = await api.BrokerConfig(session.Token, CancellationToken.None);
-            ConfigureBroker();
+            var config = await api.BrokerConfig(currentSession.Token, lifetime.Token);
+            if (exiting || IsDisposed || generation != brokerGeneration || session?.Token != currentSession.Token) return;
+            brokerConfig = config;
+            ConfigureBroker(folder, config);
         }
-        catch (Exception) { brokerConfig = null; }
+        catch (Exception) { }
     }
 
     private async Task<string> Discover(CancellationToken ct)
     {
-        var options = await Task.Run(() => Profiles.Find(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)), ct);
+        var options = await Profiles.FindAsync(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), preferences.LauncherExe, ct);
         ct.ThrowIfCancellationRequested();
         var previous = selected ?? session?.Folder;
         if (session?.Folder != null && !options.Any(p => p.Folder.Equals(session.Folder, StringComparison.OrdinalIgnoreCase)))
@@ -587,6 +936,20 @@ internal sealed class Window : Form
             .FindIndex(p => p.Folder.Equals(previous, StringComparison.OrdinalIgnoreCase));
         if (profiles.SelectedIndex < 0 && profiles.Items.Count > 0) profiles.SelectedIndex = 0;
         return profiles.Items.Count == 0 ? "Стандартные сборки не найдены. Укажите папку вручную." : $"Найдено сборок: {profiles.Items.Count}. Проверьте путь перед установкой.";
+    }
+
+    private async Task<string> Play(CancellationToken ct)
+    {
+        var profile = profiles.SelectedItem as Profile;
+        var launcher = preferences.LauncherExe;
+        if (profile != null && profile.LauncherExe == null)
+        {
+            var discovered = await Profiles.FindAsync(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), launcher, ct);
+            profile = discovered.FirstOrDefault(p => string.Equals(p.Folder, profile.Folder, StringComparison.OrdinalIgnoreCase)) ?? profile;
+        }
+        ct.ThrowIfCancellationRequested();
+        if (!launchGame(Profiles.StartInfo(profile, launcher))) return "Не удалось запустить лаунчер.";
+        return "Лаунчер запущен.";
     }
 
     private Task<string> Browse(CancellationToken ct)
@@ -620,10 +983,10 @@ internal sealed class Window : Form
         RefreshActions();
     }
 
-    private bool Confirm(string title, string message) =>
+    private bool Confirm(string title, string message, Form owner = null) =>
         confirmAction != null
             ? confirmAction(title, message)
-            : MessageBox.Show(this, message, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            : MessageBox.Show(owner ?? this, message, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 
     private string DisableAutomatic()
     {

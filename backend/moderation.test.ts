@@ -12,7 +12,8 @@ test('network moderation, complaint decisions, expiry and live connection revoca
   const players=['Owner','Reporter','Subject'].map(name=>{
     const id=uuid(),web=secret(),game=secret()
     db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',id,name,name+'@example.test',secret())
-    db.run('INSERT INTO membership VALUES(?,?)',id,name==='Owner'?'owner':'everyone')
+    db.run("INSERT INTO membership VALUES(?,'everyone')",id)
+    if(name==='Owner')db.run('INSERT INTO instance_owners(userId) VALUES(?)',id)
     for(const [kind,key] of [['web',web],['game',game]])db.run('INSERT INTO sessions VALUES(?,?,?,?)',hash(key),id,kind,Date.now()+60_000)
     return {name,id,web,game}
   })

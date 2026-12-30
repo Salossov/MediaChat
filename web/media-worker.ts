@@ -61,7 +61,7 @@ function closeSource(){
   }
   info=undefined
 }
-async function run(args:string[],output:string,probe=false){
+async function run(args:string[],output:string,probe=false,keepOutput=false){
   await engine()
   remove(output)
   ff.reset()
@@ -72,7 +72,7 @@ async function run(args:string[],output:string,probe=false){
     throw Error('Кодек не смог обработать файл. '+reason.slice(-4).join(' ').slice(0,240))
   }
   const bytes=ff.FS.readFile(output)
-  remove(output)
+  if(!keepOutput)remove(output)
   if(!bytes.length)throw Error('В этом фрагменте нет доступных кадров.')
   return bytes
 }
@@ -97,16 +97,17 @@ function normalizeTransform(o:Pick<Conversion,'zoom'|'panX'|'panY'|'rotation'|'f
   return {zoom,panX,panY,rotation,flip,identity:zoom===1&&panX===0&&panY===0&&rotation===0&&!flip}
 }
 function paint(ctx:OffscreenCanvasRenderingContext2D,frame:VideoFrame|ImageBitmap,fill:boolean,tf:Transform){
-  const n=ctx.canvas.width,w='displayWidth' in frame?frame.displayWidth:frame.width,h='displayHeight' in frame?frame.displayHeight:frame.height
-  const factor=(fill?Math.max(n/w,n/h):Math.min(n/w,n/h))*tf.zoom
+  const tw=ctx.canvas.width,th=ctx.canvas.height
+  const w='displayWidth' in frame?frame.displayWidth:frame.width,h='displayHeight' in frame?frame.displayHeight:frame.height
+  const factor=(fill?Math.max(tw/w,th/h):Math.min(tw/w,th/h))*tf.zoom
   const dw=Math.round(w*factor),dh=Math.round(h*factor)
-  ctx.clearRect(0,0,n,n)
+  ctx.clearRect(0,0,tw,th)
   if(tf.identity){
-    ctx.drawImage(frame,Math.floor((n-dw)/2),Math.floor((n-dh)/2),dw,dh)
+    ctx.drawImage(frame,Math.floor((tw-dw)/2),Math.floor((th-dh)/2),dw,dh)
     return
   }
   ctx.save()
-  ctx.translate(n*(0.5+tf.panX),n*(0.5+tf.panY))
+  ctx.translate(tw*(0.5+tf.panX),th*(0.5+tf.panY))
   ctx.scale(tf.flip?-1:1,1)
   ctx.rotate(tf.rotation*Math.PI/180)
   ctx.drawImage(frame,-dw/2,-dh/2,dw,dh)
@@ -121,20 +122,20 @@ function drawCover(ctx:OffscreenCanvasRenderingContext2D,frame:VideoFrame|ImageB
   ctx.clearRect(0,0,tw,th)
   ctx.drawImage(frame,sx,sy,sw,sh,0,0,tw,th)
 }
-function videoTransform(w:number,h:number,n:number,fill:boolean,tf:Transform):string|null{
+function videoTransform(w:number,h:number,tw:number,th:number,fill:boolean,tf:Transform):string|null{
   const {zoom,panX,panY,rotation,flip}=tf
-  const factor=(fill?Math.max(n/w,n/h):Math.min(n/w,n/h))*zoom
+  const factor=(fill?Math.max(tw/w,th/h):Math.min(tw/w,th/h))*zoom
   const swap=rotation===90||rotation===270
   const dw0=Math.round(w*factor),dh0=Math.round(h*factor)
   if(dw0<=0||dh0<=0)return null
   const rw=swap?h:w,rh=swap?w:h
   const dw=swap?dh0:dw0,dh=swap?dw0:dh0
-  const left=n*(0.5+panX)-dw/2,top=n*(0.5+panY)-dh/2
+  const left=tw*(0.5+panX)-dw/2,top=th*(0.5+panY)-dh/2
   const vx0=Math.max(0,left),vy0=Math.max(0,top)
-  const vx1=Math.min(n,left+dw),vy1=Math.min(n,top+dh)
+  const vx1=Math.min(tw,left+dw),vy1=Math.min(th,top+dh)
   if(vx1<=vx0||vy1<=vy0)return null
   const dx0=Math.max(0,Math.round(vx0)),dy0=Math.max(0,Math.round(vy0))
-  const dx1=Math.min(n,Math.round(vx1)),dy1=Math.min(n,Math.round(vy1))
+  const dx1=Math.min(tw,Math.round(vx1)),dy1=Math.min(th,Math.round(vy1))
   if(dx1<=dx0||dy1<=dy0)return null
   const scaleX=dw/rw,scaleY=dh/rh
   const ox0=Math.max(0,(dx0-left)/scaleX),oy0=Math.max(0,(dy0-top)/scaleY)
@@ -173,10 +174,10 @@ function videoTransform(w:number,h:number,n:number,fill:boolean,tf:Transform):st
   filters.push('scale='+sw+':'+sh,'format=rgba')
   const dl=Math.round(left+bx0*scaleX),dt=Math.round(top+by0*scaleY)
   const fx=Math.max(0,-dl),fy=Math.max(0,-dt)
-  const fw=Math.min(sw,n-dl)-fx,fh=Math.min(sh,n-dt)-fy
+  const fw=Math.min(sw,tw-dl)-fx,fh=Math.min(sh,th-dt)-fy
   if(fw<=0||fh<=0)return null
   if(fw<sw||fh<sh)filters.push('crop='+fw+':'+fh+':'+fx+':'+fy)
-  if(fw<n||fh<n)filters.push('pad='+n+':'+n+':'+Math.max(0,dl)+':'+Math.max(0,dt)+':color=black@0')
+  if(fw<tw||fh<th)filters.push('pad='+tw+':'+th+':'+Math.max(0,dl)+':'+Math.max(0,dt)+':color=black@0')
   return filters.join(',')
 }
 async function inspect(file:File):Promise<MediaInfo>{
@@ -236,31 +237,35 @@ function clampPreviewStart(start:number){
 }
 async function frames(options:Omit<Conversion,'quality'|'format'|'seconds'|'fps'> & {seconds?:number,fps?:number}){
   if(!info)throw Error('Исходник не загружен.')
-  const {size:n,fill,start,seconds=0,fps=1,animated}=options
+  const {size:n,width,height,fill,start,seconds=0,fps=1,animated}=options
+  const tw=Math.round(width||n),th=Math.round(height||n)
+  if(!Number.isInteger(tw)||!Number.isInteger(th)||tw<1||th<1||tw>512||th>512)
+    throw Error('Укажите размеры от 1 до 512 пикселей.')
   const tf=normalizeTransform(options)
   const count=animated?Math.max(1,Math.round(seconds*fps)):1
-  if(count*n*n*4>64*1024*1024)throw Error('Слишком много кадров. Уменьшите размер, длительность или частоту.')
+  if(animated&&count>120)throw Error('Слишком много кадров. Максимум для наборов — 120.')
+  if(count*tw*th*4>64*1024*1024)throw Error('Слишком много кадров. Уменьшите размер, длительность или частоту.')
   if(info.video){
     const prefix=animated?'fps='+fps+',':''
     if(tf.identity){
-      const resize=fill?'scale='+n+':'+n+':force_original_aspect_ratio=increase,crop='+n+':'+n:
-        'scale='+n+':'+n+':force_original_aspect_ratio=decrease,format=rgba,pad='+n+':'+n+':(ow-iw)/2:(oh-ih)/2:color=black@0'
+      const resize=fill?'scale='+tw+':'+th+':force_original_aspect_ratio=increase,crop='+tw+':'+th:
+        'scale='+tw+':'+th+':force_original_aspect_ratio=decrease,format=rgba,pad='+tw+':'+th+':(ow-iw)/2:(oh-ih)/2:color=black@0'
       return run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
         '-vf',prefix+resize+',format=rgba','-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
     }
-    const vf=videoTransform(info.width,info.height,n,fill,tf)
+    const vf=videoTransform(info.width,info.height,tw,th,fill,tf)
     if(!vf){
       const probe=await run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
         '-vf',prefix+'scale=1:1,format=gray','-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
-      return new Uint8Array(probe.length*n*n*4)
+      return new Uint8Array(probe.length*tw*th*4)
     }
     return run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
       '-vf',prefix+vf,'-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
   }
   const src=source
   if(!src)throw Error('Исходник не загружен.')
-  const ctx=new OffscreenCanvas(n,n).getContext('2d',{willReadFrequently:true})!
-  const data=new Uint8Array(count*n*n*4)
+  const ctx=new OffscreenCanvas(tw,th).getContext('2d',{willReadFrequently:true})!
+  const data=new Uint8Array(count*tw*th*4)
   let last=-1
   for(let i=0;i<count;i++){
     const frame=info.ends?.length?info.ends.findIndex(t=>t>start+i/fps):0
@@ -271,19 +276,21 @@ async function frames(options:Omit<Conversion,'quality'|'format'|'seconds'|'fps'
       if(image!==src)image.close()
       last=idx
     }
-    data.set(ctx.getImageData(0,0,n,n).data,i*n*n*4)
+    data.set(ctx.getImageData(0,0,tw,th).data,i*tw*th*4)
   }
   return data
 }
-async function encodeAV1(data:Bytes,n:number,fps:number,quality:number){
-  const config:VideoEncoderConfig={codec:'av01.0.04M.08',width:n,height:n,framerate:fps,hardwareAcceleration:'prefer-software',
-    bitrate:Math.max(80000,Math.round(n*n*fps*(0.1+quality*quality/6800)))}
-  if(!self.VideoEncoder||!(await VideoEncoder.isConfigSupported(config)).supported)
+async function encodeAV1(data:Bytes,tw:number,th:number,fps:number,quality:number){
+  const config:VideoEncoderConfig={codec:'av01.0.04M.08',width:tw,height:th,framerate:fps,hardwareAcceleration:'prefer-software',
+    bitrate:Math.max(80000,Math.round(tw*th*fps*(0.1+quality*quality/6800)))}
+  if(!self.VideoEncoder||!(await VideoEncoder.isConfigSupported(config)).supported){
+    if(tw%2||th%2)throw Error('AV1-анимация требует четных ширины и высоты в этом браузере. Выберите WebP/APNG или четные размеры.')
     throw Error('В браузере нет кодека AV1 для анимации. Выберите WebP или APNG.')
+  }
   const ivf=new Uint8Array(32)
   ivf.set([68,75,73,70,0,0,32,0,65,86,48,49])
   const header=new DataView(ivf.buffer)
-  header.setUint16(12,n,true); header.setUint16(14,n,true)
+  header.setUint16(12,tw,true); header.setUint16(14,th,true)
   header.setUint32(16,fps,true); header.setUint32(20,1,true)
   const chunks=[ivf]
   let failure:DOMException|undefined
@@ -296,7 +303,7 @@ async function encodeAV1(data:Bytes,n:number,fps:number,quality:number){
   }})
   try{
     encoder.configure(config)
-    const stride=n*n*4
+    const stride=tw*th*4
     for(let i=0;i<data.length/stride;i++){
       const buf=data.subarray(i*stride,(i+1)*stride)
       for(let j=0;j<stride;j+=4){
@@ -306,7 +313,7 @@ async function encodeAV1(data:Bytes,n:number,fps:number,quality:number){
           buf[j+3]=255
         }
       }
-      const frame=new VideoFrame(buf,{format:'RGBA',codedWidth:n,codedHeight:n,timestamp:Math.round(i*1e6/fps)})
+      const frame=new VideoFrame(buf,{format:'RGBA',codedWidth:tw,codedHeight:th,timestamp:Math.round(i*1e6/fps)})
       encoder.encode(frame,{keyFrame:i===0})
       frame.close()
       if(encoder.encodeQueueSize>5)await encoder.flush()
@@ -333,11 +340,135 @@ async function probeAudio(path:string){
   return !!parsed.streams?.some(stream=>stream.codec_type==='audio')
 }
 type ProjectPacket=import('./src/render').RenderJob
+type ExportContainer='mp4'|'mkv'|'webm'
+type ExportVideoCodec='h264'|'hevc'|'av1'|'vp9'
+type ExportAudioCodec='aac'|'opus'
+type ResolvedExport={container:ExportContainer,codec:ExportVideoCodec,audioCodec:ExportAudioCodec,ext:string,mime:string,ffmpegFormat:'mp4'|'matroska'|'webm'}
+function resolveVideoExport(rawContainer?:string,rawCodec?:string,rawAudio?:string):ResolvedExport{
+  const container:ExportContainer=rawContainer==='mkv'||rawContainer==='webm'?rawContainer:'mp4'
+  const allowed:Record<ExportContainer,ExportVideoCodec[]>={
+    mp4:['h264','hevc','av1'],
+    mkv:['h264','hevc','av1','vp9'],
+    webm:['vp9','av1']
+  }
+  const codec:ExportVideoCodec=rawCodec&&allowed[container].includes(rawCodec as ExportVideoCodec)
+    ?rawCodec as ExportVideoCodec:allowed[container][0]
+  const audioCodec:ExportAudioCodec=container==='webm'||(container==='mkv'&&(codec==='vp9'||codec==='av1'||rawAudio==='opus'))
+    ?'opus':'aac'
+  const meta:Record<ExportContainer,{ext:string,mime:string,ffmpegFormat:'mp4'|'matroska'|'webm'}>={
+    mp4:{ext:'mp4',mime:'video/mp4',ffmpegFormat:'mp4'},
+    mkv:{ext:'mkv',mime:'video/x-matroska',ffmpegFormat:'matroska'},
+    webm:{ext:'webm',mime:'video/webm',ffmpegFormat:'webm'}
+  }
+  return {container,codec,audioCodec,...meta[container]}
+}
+async function pickVideoEncoderConfig(codec:'hevc'|'av1',width:number,height:number,fps:number):Promise<VideoEncoderConfig>{
+  if(!self.VideoEncoder||typeof VideoEncoder.isConfigSupported!=='function'){
+    throw Error('Браузер не поддерживает WebCodecs для кодека '+codec.toUpperCase()+'. Выберите H.264 или VP9.')
+  }
+  const candidates=codec==='hevc'
+    ?['hvc1.1.6.L93.B0','hvc1.1.6.L120.B0','hvc1.1.6.L123.B0','hvc1.1.6.L150.B0','hev1.1.6.L93.B0','hev1.1.6.L120.B0','hev1.1.6.L123.B0']
+    :['av01.0.04M.08','av01.0.05M.08','av01.0.08M.08','av01.0.09M.08','av01.0.12M.08']
+  const bpp=codec==='av1'?0.08:0.1
+  const bitrate=Math.max(250000,Math.min(24000000,Math.round(width*height*fps*bpp)))
+  for(const mode of ['prefer-hardware','no-preference','prefer-software'] as HardwareAcceleration[]){
+    for(const codecString of candidates){
+      try{
+        const config={
+          codec:codecString,width,height,framerate:fps,bitrate,hardwareAcceleration:mode,
+          ...(codec==='hevc'?{hevc:{format:'annexb'}}:{})
+        } as VideoEncoderConfig
+        const support=await VideoEncoder.isConfigSupported(config)
+        if(support.supported)return support.config||config
+      }catch{}
+    }
+  }
+  throw Error(codec==='hevc'
+    ?'Кодек HEVC недоступен в этом браузере (нет WebCodecs-энкодера HEVC и libx265).'
+    :'Кодек AV1 недоступен в этом браузере (нет WebCodecs-энкодера AV1).')
+}
+async function encodeProjectWebCodecs(interFile:string,total:number,width:number,height:number,fps:number,codec:'hevc'|'av1',config:VideoEncoderConfig){
+  const totalFrames=Math.max(1,Math.round(total*fps))
+  const frameBytes=Math.round(width*height*3/2)
+  const batchFrames=Math.max(1,Math.min(30,Math.floor((16*1024*1024)/frameBytes)))
+  const chunks:Uint8Array[]=[]
+  let ivfHeader:DataView|undefined
+  let frameCount=0
+  if(codec==='av1'){
+    const ivf=new Uint8Array(32)
+    ivf.set([68,75,73,70,0,0,32,0,65,86,48,49])
+    ivfHeader=new DataView(ivf.buffer)
+    ivfHeader.setUint16(12,width,true);ivfHeader.setUint16(14,height,true)
+    ivfHeader.setUint32(16,fps,true);ivfHeader.setUint32(20,1,true)
+    chunks.push(ivf)
+  }
+  let failure:DOMException|undefined
+  const encoder=new VideoEncoder({
+    error:e=>failure=e,
+    output:chunk=>{
+      if(codec==='av1'){
+        const packet=new Uint8Array(12+chunk.byteLength)
+        const view=new DataView(packet.buffer)
+        view.setUint32(0,chunk.byteLength,true)
+        view.setUint32(4,Math.round(chunk.timestamp*fps/1e6),true)
+        chunk.copyTo(packet.subarray(12))
+        chunks.push(packet)
+        frameCount++
+      }else{
+        const packet=new Uint8Array(chunk.byteLength)
+        chunk.copyTo(packet)
+        chunks.push(packet)
+      }
+    }
+  })
+  const keyInterval=Math.max(1,Math.round(fps*2))
+  let encoded=0
+  try{
+    encoder.configure(config)
+    for(let start=0;start<totalFrames;start+=batchFrames){
+      const end=Math.min(totalFrames,start+batchFrames)
+      postMessage({status:'Кодирование '+codec.toUpperCase()+' '+Math.round((start/totalFrames)*100)+'%'})
+      const raw=await run([
+        '-i',interFile,'-map','0:v:0','-an',
+        '-vf','trim=start_frame='+start+':end_frame='+end+',setpts=PTS-STARTPTS,format=yuv420p',
+        '-f','rawvideo','-pix_fmt','yuv420p','chunk.yuv'
+      ],'chunk.yuv')
+      const got=Math.floor(raw.byteLength/frameBytes)
+      for(let i=0;i<got;i++){
+        const slice=raw.subarray(i*frameBytes,(i+1)*frameBytes)
+        const frame=new VideoFrame(slice,{
+          format:'I420',codedWidth:width,codedHeight:height,
+          timestamp:Math.round(encoded*1e6/fps),duration:Math.round(1e6/fps)
+        })
+        encoder.encode(frame,{keyFrame:encoded%keyInterval===0})
+        frame.close()
+        encoded++
+        if(encoder.encodeQueueSize>4)await encoder.flush()
+        if(failure)throw failure
+      }
+      await tick()
+    }
+    await encoder.flush()
+    if(failure)throw failure
+  }finally{
+    remove('chunk.yuv')
+    if(encoder.state!=='closed')encoder.close()
+  }
+  if(!encoded||chunks.length<=(codec==='av1'?1:0))throw Error('WebCodecs не вернул видеопоток для '+codec.toUpperCase()+'.')
+  if(ivfHeader)ivfHeader.setUint32(24,frameCount,true)
+  return new Uint8Array(await new Blob(chunks as BlobPart[]).arrayBuffer())
+}
 async function handleProject(job:ProjectPacket){
   if(!job.clips.length)throw Error('Добавьте видео или изображение на таймлайн.')
+  const spec=resolveVideoExport(job.container,job.videoCodec,job.audioCodec)
   const width=Math.round(numberArg(job.width,16,3840,1280)/2)*2
   const height=Math.round(numberArg(job.height,16,2160,720)/2)*2
   const fps=numberArg(job.fps,1,60,30)
+  let webCodecsConfig:VideoEncoderConfig|undefined
+  if(spec.codec==='hevc'||spec.codec==='av1'){
+    postMessage({status:'Проверка кодека '+spec.codec.toUpperCase()})
+    webCodecsConfig=await pickVideoEncoderConfig(spec.codec,width,height,fps)
+  }
   const clips=job.clips.map(clip=>({
     ...clip,
     start:numberArg(clip.start,0,86400,0),
@@ -437,11 +568,50 @@ async function handleProject(job:ProjectPacket){
   filters.push('anullsrc=r=48000:cl=stereo:d='+total+'[silence]')
   audioLabels.push('[silence]')
   filters.push(audioLabels.join('')+'amix=inputs='+audioLabels.length+':duration=longest:normalize=0,atrim=duration='+total+',aresample=async=1:first_pts=0[mixa]')
-  postMessage({status:'Монтаж видео и микширование звука'})
-  const bytes=await run([...args,'-filter_complex',filters.join(';'),'-map','['+base+']','-map','[mixa]',
-    '-t',String(total),'-r',String(fps),'-c:v','libx264','-preset','ultrafast','-crf','20','-pix_fmt','yuv420p',
-    '-c:a','aac','-b:a','192k','-ar','48000','-ac','2','-movflags','+faststart','-f','mp4','project.mp4'],'project.mp4')
-  postMessage({result:new Blob([bytes],{type:'video/mp4'}),ext:'mp4',count:1})
+
+  const audioArgs=spec.audioCodec==='opus'
+    ?['-c:a','libopus','-b:a','128k','-ar','48000','-ac','2']
+    :['-c:a','aac','-b:a','192k','-ar','48000','-ac','2']
+  const outName='project.'+spec.ext
+
+  if(spec.codec==='h264'||spec.codec==='vp9'){
+    postMessage({status:'Монтаж видео и микширование звука ('+spec.codec.toUpperCase()+' → '+spec.container.toUpperCase()+')'})
+    const videoArgs=spec.codec==='vp9'
+      ?['-c:v','libvpx-vp9','-deadline','realtime','-cpu-used','6','-b:v','0','-crf','32','-pix_fmt','yuv420p']
+      :['-c:v','libx264','-preset','ultrafast','-crf','20','-pix_fmt','yuv420p']
+    const muxFlags=spec.container==='mp4'?['-movflags','+faststart']:[]
+    const bytes=await run([...args,'-filter_complex',filters.join(';'),'-map','['+base+']','-map','[mixa]',
+      '-t',String(total),'-r',String(fps),...videoArgs,...audioArgs,...muxFlags,'-f',spec.ffmpegFormat,outName],outName)
+    postMessage({result:new Blob([bytes],{type:spec.mime}),ext:spec.ext,count:1})
+    return
+  }
+
+  const audioFile=spec.audioCodec==='opus'?'mixa.ogg':'mixa.m4a'
+  const audioFormat=spec.audioCodec==='opus'?'ogg':'mp4'
+  const interFile='inter.mp4'
+  const elemFile=spec.codec==='hevc'?'stream.h265':'stream.ivf'
+  try{
+    postMessage({status:'Сборка промежуточного видео и звука'})
+    await run([...args,'-filter_complex',filters.join(';'),
+      '-map','['+base+']','-t',String(total),'-r',String(fps),'-c:v','libx264','-preset','ultrafast','-crf','15','-pix_fmt','yuv420p','-f','mp4',interFile,
+      '-map','[mixa]','-t',String(total),...audioArgs,'-f',audioFormat,audioFile],audioFile,false,true)
+    const encoded=await encodeProjectWebCodecs(interFile,total,width,height,fps,spec.codec,webCodecsConfig!)
+    remove(interFile)
+    ff.FS.writeFile(elemFile,encoded)
+    postMessage({status:'Упаковка в '+spec.container.toUpperCase()})
+    let bytes:Bytes
+    if(spec.codec==='hevc'){
+      await run(['-r',String(fps),'-f','hevc','-i',elemFile,'-c:v','copy','-tag:v','hvc1','-f','mp4','hevc-pts.mp4'],'hevc-pts.mp4',false,true)
+      const muxFlags=spec.container==='mp4'?['-movflags','+faststart']:[]
+      bytes=await run(['-i','hevc-pts.mp4','-i',audioFile,'-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','copy','-shortest',...muxFlags,'-f',spec.ffmpegFormat,outName],outName)
+    }else{
+      const muxFlags=spec.container==='mp4'?['-movflags','+faststart']:[]
+      bytes=await run(['-i',elemFile,'-i',audioFile,'-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','copy','-shortest',...muxFlags,'-f',spec.ffmpegFormat,outName],outName)
+    }
+    postMessage({result:new Blob([bytes],{type:spec.mime}),ext:spec.ext,count:1})
+  }finally{
+    for(const name of [interFile,audioFile,elemFile,'hevc-pts.mp4',outName])remove(name)
+  }
 }
 async function handleProxy(file:File){
   await engine()
@@ -453,33 +623,36 @@ async function handleProxy(file:File){
   postMessage({result:new Blob([bytes],{type:'video/mp4'}),ext:'mp4',count:1})
 }
 async function handleEncode(options:Conversion){
-  const {size:n,fps,quality,format}=options
+  const {size:n,width,height,fps,quality,format}=options
+  const tw=Math.round(width||n),th=Math.round(height||n)
+  if(!Number.isInteger(tw)||!Number.isInteger(th)||tw<1||th<1||tw>512||th>512)
+    throw Error('Укажите размеры от 1 до 512 пикселей.')
   say('Подготовка кадров')
   const rgba=await frames(options)
-  const count=rgba.length/(4*n*n)
+  const count=rgba.length/(4*tw*th)
   const anim=count>1
   const ext=format==='png'&&anim?'apng':format
   say('Кодирование '+ext.toUpperCase())
   let bytes
   if(format==='avif'){
-    if(anim)bytes=await encodeAV1(rgba,n,fps,quality)
+    if(anim)bytes=await encodeAV1(rgba,tw,th,fps,quality)
     else{
       avif??=await Module({wasmBinary:await unpack(avData),locateFile:name=>name})
-      const output=avif.encode(rgba,n,n,{quality,qualityAlpha:-1,denoiseLevel:0,tileColsLog2:0,tileRowsLog2:0,
+      const output=avif.encode(rgba,tw,th,{quality,qualityAlpha:-1,denoiseLevel:0,tileColsLog2:0,tileRowsLog2:0,
         speed:7,subsample:1,chromaDeltaQ:false,sharpness:0,tune:0,enableSharpYUV:false,bitDepth:8})
       if(!output)throw Error('Не удалось записать AVIF.')
       bytes=new Uint8Array(output)
     }
   }else if(ext==='png'){
-    const ctx=new OffscreenCanvas(n,n).getContext('2d')!
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),n,n),0,0)
+    const ctx=new OffscreenCanvas(tw,th).getContext('2d')!
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),tw,th),0,0)
     bytes=new Uint8Array(await (await ctx.canvas.convertToBlob()).arrayBuffer())
   }else{
     await engine()
     ff.FS.writeFile('raw',rgba)
     const opts=ext==='apng'?['-c:v','apng','-plays','0','-f','apng']:
       ['-c:v',anim?'libwebp_anim':'libwebp','-quality',String(quality),'-loop','0','-f','webp']
-    bytes=await run(['-f','rawvideo','-pix_fmt','rgba','-s',n+'x'+n,'-r',String(fps),'-i','raw',...opts,'out'],'out')
+    bytes=await run(['-f','rawvideo','-pix_fmt','rgba','-s',tw+'x'+th,'-r',String(fps),'-i','raw',...opts,'out'],'out')
   }
   postMessage({result:new Blob([bytes],{type:'image/'+ext}),ext,count})
 }

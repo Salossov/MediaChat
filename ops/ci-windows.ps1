@@ -22,7 +22,7 @@ $options = @('--no-daemon', 'build')
 if ($Offline) { $options += '--offline' }
 & ./gradlew.bat @options
 pwsh -NoProfile -File desktop/build.ps1 -Test
-pwsh -NoProfile -File desktop/test-self-update.ps1
+pwsh -NoProfile -File desktop/test-self-update.ps1 -Bundle build/MediaChat.exe
 python ops/package_windows.py
 $image = ($env:MEDIA_CHAT_IMAGE ?? 'ghcr.io/salossov/mediachat').ToLowerInvariant()
 if ($image -notmatch '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._-]+/[a-z0-9._-]+$') { throw 'Invalid release image' }

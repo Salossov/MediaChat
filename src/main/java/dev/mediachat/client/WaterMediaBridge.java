@@ -7,9 +7,13 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -19,8 +23,22 @@ import java.util.regex.Pattern;
 public final class WaterMediaBridge {
     private static final String WATERMEDIA_CLASS = "org.watermedia.WaterMedia";
     private static final String WATERMEDIA_PLAYER_API = "org.watermedia.api.player.PlayerAPI";
+    private static final String WATERMEDIA_CODECS_API = "org.watermedia.api.codecs.CodecsAPI";
+    private static final String WATERMEDIA_IMAGE_READER = "org.watermedia.api.codecs.ImageReader";
+    private static final String WATERMEDIA_PIXEL_FORMAT = "org.watermedia.api.util.PixelFormat";
     private static final String WATERMEDIA_CONFIG = "org.watermedia.WaterMediaConfig";
     private static final String PLAYBACK_IMPL = "dev.mediachat.client.WaterMediaPlayback";
+    private static final String IMAGE_DECODER_IMPL = "dev.mediachat.client.WaterMediaImageDecoder";
+    private static final String VIDEO_DECODER_IMPL = "dev.mediachat.client.WaterMediaVideoDecoder";
+    private static final String FFMPEG_AVFORMAT = "org.bytedeco.ffmpeg.global.avformat";
+    private static final String FFMPEG_AVCODEC = "org.bytedeco.ffmpeg.global.avcodec";
+    private static final String FFMPEG_AVUTIL = "org.bytedeco.ffmpeg.global.avutil";
+    private static final String FFMPEG_SWSCALE = "org.bytedeco.ffmpeg.global.swscale";
+    static final int MAX_IMAGE_SOURCE_BYTES = 16 * 1024 * 1024;
+    static final int MAX_VIDEO_SOURCE_BYTES = 4 * 1024 * 1024;
+    static final int MAX_VIDEO_FRAME_SIDE = 512;
+    static final long MAX_VIDEO_DURATION_MS = 30_000L;
+    static final long MAX_VIDEO_DECODE_TIME_MS = 3_000L;
     private static final String TOKEN_HEADER = "X-WaterMedia-Token";
     private static final String STORAGE_PATH = "/watermedia";
     private static final String UPLOAD_PATH = "/watermedia/upload";
@@ -54,6 +72,202 @@ public final class WaterMediaBridge {
             return true;
         } catch (ClassNotFoundException | LinkageError ignored) {
             return false;
+        }
+    }
+
+    /**
+     * Checks specifically for WaterMedia's local byte image decoder API ({@code CodecsAPI.reader}).
+     * WaterFrames-only or player-only installations return {@code false}.
+     */
+    public static boolean isImageDecoderAvailable() {
+        return isImageDecoderAvailable(WaterMediaBridge.class.getClassLoader());
+    }
+
+    static boolean isImageDecoderAvailable(ClassLoader cl) {
+        if (cl == null) return false;
+        try {
+            Class.forName(WATERMEDIA_CLASS, false, cl);
+            Class<?> codecs = Class.forName(WATERMEDIA_CODECS_API, false, cl);
+            Class<?> reader = Class.forName(WATERMEDIA_IMAGE_READER, false, cl);
+            Class<?> pixelFormat = Class.forName(WATERMEDIA_PIXEL_FORMAT, false, cl);
+            Method method = codecs.getMethod("reader", ByteBuffer.class, pixelFormat);
+            return reader.isAssignableFrom(method.getReturnType());
+        } catch (ClassNotFoundException | NoSuchMethodException | LinkageError | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Checks whether WaterMedia's bundled FFmpeg runtime is loaded and JavaCPP bindings are present.
+     * WaterFrames-only installations or disabled/unloaded FFmpeg return {@code false}.
+     */
+    public static boolean isVideoDecoderAvailable() {
+        return isVideoDecoderAvailable(WaterMediaBridge.class.getClassLoader());
+    }
+
+    static boolean isVideoDecoderAvailable(ClassLoader cl) {
+        if (cl == null) return false;
+        try {
+            Class.forName(WATERMEDIA_CLASS, false, cl);
+            Class<?> codecs = Class.forName(WATERMEDIA_CODECS_API, false, cl);
+            Method loaded = codecs.getMethod("ffmpegLoaded");
+            Object result = loaded.invoke(null);
+            if (!(result instanceof Boolean ready) || !ready) return false;
+            Class.forName(FFMPEG_AVFORMAT, false, cl);
+            Class.forName(FFMPEG_AVCODEC, false, cl);
+            Class.forName(FFMPEG_AVUTIL, false, cl);
+            Class.forName(FFMPEG_SWSCALE, false, cl);
+            return true;
+        } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    static boolean isWebm(byte[] bytes) {
+        if (bytes == null || bytes.length < 16) return false;
+        // EBML header magic: 1A 45 DF A3
+        if ((bytes[0] & 0xFF) != 0x1A || (bytes[1] & 0xFF) != 0x45
+                || (bytes[2] & 0xFF) != 0xDF || (bytes[3] & 0xFF) != 0xA3) {
+            return false;
+        }
+        int limit = Math.min(bytes.length, 64);
+        for (int i = 4; i + 4 <= limit; i++) {
+            if (bytes[i] == 'w' && bytes[i + 1] == 'e' && bytes[i + 2] == 'b' && bytes[i + 3] == 'm') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Decodes already-authorized silent VP9 WebM derivative bytes via WaterMedia's bundled FFmpeg
+     * using an in-memory custom {@code AVIOContext}. Never passes URLs, credentials, or temp files.
+     */
+    static DecodedImage decodeVideoBytes(byte[] bytes) {
+        return decodeVideoBytes(
+                bytes,
+                AnimatedMedia.MAX_ATLAS_SIDE,
+                MAX_VIDEO_FRAME_SIDE,
+                AnimatedMedia.MAX_FRAMES,
+                AnimatedMedia.MAX_ATLAS_PIXELS,
+                MAX_VIDEO_SOURCE_BYTES,
+                MAX_VIDEO_DURATION_MS,
+                MAX_VIDEO_DECODE_TIME_MS);
+    }
+
+    static DecodedImage decodeVideoBytes(byte[] bytes, int maxAtlasSide, int maxFrameSide, int maxFrames,
+                                         long maxAtlasPixels, int maxSourceBytes, long maxDurationMs,
+                                         long maxDecodeTimeMs) {
+        if (bytes == null || bytes.length == 0 || bytes.length > maxSourceBytes) return null;
+        if (!isWebm(bytes)) return null;
+        if (!isVideoDecoderAvailable()) return null;
+        try {
+            Class<?> decoderClass = Class.forName(VIDEO_DECODER_IMPL, true, WaterMediaBridge.class.getClassLoader());
+            Method decode = decoderClass.getDeclaredMethod(
+                    "decode", byte[].class, int.class, int.class, int.class,
+                    long.class, int.class, long.class, long.class);
+            return (DecodedImage) decode.invoke(null, bytes, maxAtlasSide, maxFrameSide, maxFrames,
+                    maxAtlasPixels, maxSourceBytes, maxDurationMs, maxDecodeTimeMs);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    static boolean isAvif(byte[] bytes) {
+        return "AVIF".equals(sniffRasterFormat(bytes));
+    }
+
+    static String sniffRasterFormat(byte[] bytes) {
+        if (bytes == null || bytes.length < 12) return null;
+        if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+                && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A) {
+            return "PNG";
+        }
+        if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return "JPEG";
+        }
+        if (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return "WEBP";
+        }
+        if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8'
+                && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a') {
+            return "GIF";
+        }
+        if (bytes.length >= 12 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') {
+            long boxSize = ((long) (bytes[0] & 0xFF) << 24)
+                    | ((long) (bytes[1] & 0xFF) << 16)
+                    | ((long) (bytes[2] & 0xFF) << 8)
+                    | (bytes[3] & 0xFF);
+            int limit = boxSize >= 16 ? (int) Math.min(bytes.length, Math.min(boxSize, 128L)) : Math.min(bytes.length, 32);
+            if (isFtypBrand(bytes, 8, "avif") || isFtypBrand(bytes, 8, "avis")) {
+                return "AVIF";
+            }
+            for (int offset = 16; offset + 4 <= limit; offset += 4) {
+                if (isFtypBrand(bytes, offset, "avif") || isFtypBrand(bytes, offset, "avis")) {
+                    return "AVIF";
+                }
+            }
+            if (isFtypBrand(bytes, 8, "heic") || isFtypBrand(bytes, 8, "heix")
+                    || isFtypBrand(bytes, 8, "heim") || isFtypBrand(bytes, 8, "heis")
+                    || isFtypBrand(bytes, 8, "hevc") || isFtypBrand(bytes, 8, "hevx")
+                    || isFtypBrand(bytes, 8, "mif1") || isFtypBrand(bytes, 8, "msf1")) {
+                return "HEIF";
+            }
+        }
+        return null;
+    }
+
+    private static boolean isFtypBrand(byte[] bytes, int offset, String brand) {
+        if (offset + 4 > bytes.length) return false;
+        String value = new String(bytes, offset, 4, StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
+        return brand.equals(value);
+    }
+
+    /**
+     * Decodes already-authorized image bytes via WaterMedia's local pure-Java {@code CodecsAPI.reader}.
+     * Returns {@code null} when WaterMedia is unavailable, the format is unsupported (including AVIF/SVG),
+     * or dimensions/frames/bytes exceed safety limits.
+     */
+    static DecodedImage decodeImageBytes(byte[] bytes) {
+        return decodeImageBytes(
+                bytes,
+                AnimatedMedia.MAX_ATLAS_SIDE,
+                AnimatedMedia.MAX_FRAMES,
+                AnimatedMedia.MAX_ATLAS_PIXELS,
+                MAX_IMAGE_SOURCE_BYTES);
+    }
+
+    static DecodedImage decodeImageBytes(
+            byte[] bytes, int maxSide, int maxFrames, long maxAtlasPixels, int maxSourceBytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > maxSourceBytes) return null;
+        if (!isImageDecoderAvailable()) return null;
+        try {
+            Class<?> decoderClass = Class.forName(IMAGE_DECODER_IMPL, true, WaterMediaBridge.class.getClassLoader());
+            Method decode = decoderClass.getDeclaredMethod(
+                    "decode", byte[].class, int.class, int.class, long.class, int.class);
+            return (DecodedImage) decode.invoke(null, bytes, maxSide, maxFrames, maxAtlasPixels, maxSourceBytes);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    record DecodedImage(
+            String format,
+            int width,
+            int height,
+            int frameWidth,
+            int frameHeight,
+            int columns,
+            int[] durationsMs,
+            byte[] rgbaPixels) {
+        DecodedImage {
+            durationsMs = durationsMs == null ? null : Arrays.copyOf(durationsMs, durationsMs.length);
+            rgbaPixels = rgbaPixels == null ? null : rgbaPixels;
+        }
+
+        boolean animated() {
+            return durationsMs != null;
         }
     }
 

@@ -17,10 +17,15 @@ export type RenderClip = {
   saturation: number
 }
 
+import type { AudioCodec, VideoCodec, VideoContainer } from './videoExport'
+
 export type RenderJob = {
   width: number
   height: number
   fps: number
+  container?: VideoContainer
+  videoCodec?: VideoCodec
+  audioCodec?: AudioCodec
   clips: RenderClip[]
   audio: { file: File, at: number, start: number, duration: number, volume: number }[]
   overlays: { file: File, at: number, duration: number }[]

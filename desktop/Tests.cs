@@ -301,6 +301,25 @@ internal static class Tests
         }
         await Reject<InvalidDataException>(() => Task.Run(() => new Api("http://example.invalid")));
         Installer.Validate(Bundle(Item("[MC] мод 1.0+build.jar", "a")));
+
+        var optional = Bundle(Item("MediaChat.jar", "core"));
+        var shader = Item("iris.jar", "iris");
+        shader.id = "iris";
+        shader.requires = new[] { "sodium" };
+        var renderer = Item("sodium.jar", "sodium");
+        renderer.id = "sodium";
+        var extra = Item("zoom.jar", "zoom");
+        extra.id = "zoom";
+        optional.optionalGroups = new[]
+        {
+            new OptionalModGroup { id = "visuals", name = "Visuals", mods = new[] { shader, extra } },
+            new OptionalModGroup { id = "performance", name = "Performance", mods = new[] { renderer } }
+        };
+        var selected = OptionalMods.Select(optional, new[] { shader.id });
+        Assert(selected.mods.Select(mod => mod.name).SequenceEqual(new[] { "MediaChat.jar", "iris.jar", "sodium.jar" }),
+            "single optional mod brings its dependency from a different group");
+        shader.requires = new[] { "missing" };
+        await Reject<InvalidDataException>(() => Task.Run(() => OptionalMods.Select(optional, new[] { shader.id })));
     }
 
     private static async Task Files(string root)
@@ -308,12 +327,22 @@ internal static class Tests
         var folder = Directory.CreateDirectory(Path.Combine(root, "game")).FullName;
         var state = Path.Combine(root, "state");
         var store = new Storage(state, Origin);
+        Assert(store.LoadPreferences(automaticAppUpdatesForNew: true).AutomaticAppUpdates,
+            "new WinUI preferences default to automatic app updates");
+        var savedPreferences = new Storage(Path.Combine(root, "saved-preferences"), Origin);
+        savedPreferences.RememberPreferences(new DesktopPreferences { AutomaticAppUpdates = false });
+        Assert(!savedPreferences.LoadPreferences(automaticAppUpdatesForNew: true).AutomaticAppUpdates,
+            "existing automatic update choice stays off");
         store.Remember(new Session { Token = Token, Folder = folder, Automatic = true });
         Assert(store.Load().Token == Token && store.Load().Automatic && store.Load().Folder == folder, "DPAPI roundtrip");
         Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(Directory.GetFiles(state).Single())).Contains(Token), "encrypted on disk");
         Assert(new Storage(state, "https://example.invalid").Load() == null, "origin isolation");
         store.Forget();
         Assert(store.Load() == null, "cleared");
+        store.RememberOptionalGroups(folder, new[] { "sodium", "iris" });
+        Assert(new Storage(state, Origin).LoadOptionalGroups(folder).SequenceEqual(new[] { "iris", "sodium" }),
+            "optional mods survive reopening storage");
+        Assert(new Storage(state, "https://example.invalid").LoadOptionalGroups(folder) == null, "optional mods are scoped to the server");
 
         var fake = new Fake();
         using var api = new Api(Origin, fake);
@@ -332,8 +361,10 @@ internal static class Tests
         }
         fake.Data["a.jar"] = "old";
         fake.Manifest = Bundle(Item("a.jar", "old"));
+        Assert(!Installer.HasInstalledPack(folder, store.Managed(folder)), "empty folder has no installed pack");
         await installer.Install(folder, await api.Manifest(Token, CT), Token, CT);
         Assert(File.ReadAllText(FileAt("a.jar")) == "old", "install");
+        Assert(Installer.HasInstalledPack(folder, store.Managed(folder)), "present managed files mark the pack installed");
         await Apply(Item("a.jar", "old"));
         Assert(fake.Downloads == 1, "up to date");
         var configPath = Path.Combine(folder, "config", "sub", "controls.toml");
@@ -353,8 +384,10 @@ internal static class Tests
         await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack));
         Assert(File.ReadAllText(configPath) == "player settings", "player config edits preserved");
         File.Delete(packPath);
+        Assert(!Installer.HasInstalledPack(folder, store.Managed(folder)), "missing managed file changes install status");
         await ApplyPack(BundleWith(new[] { Item("a.jar", "old") }, config, resourcePack));
         Assert(!File.Exists(packPath), "deleted tracked file is not silently restored");
+        Assert(Installer.HasInstalledPack(folder, store.Managed(folder)), "explicit exclusions do not invalidate installed pack status");
         var delCfg = Item("deleted.toml", "v1");
         delCfg.path = "config/deleted.toml";
         fake.Data["deleted.toml"] = "v1";
@@ -427,12 +460,63 @@ internal static class Tests
             profiles = new Dictionary<string, GameProfile>
             {
                 ["demo"] = new GameProfile { name = "игра", gameDir = extra },
+                ["alias"] = new GameProfile { gameDir = Path.Combine(extra, "..", "EXTRA") },
                 ["vanilla"] = new GameProfile { name = "default" }
             }
         }));
         File.WriteAllText(Path.Combine(official, "launcher_profiles_microsoft_store.json"), "{bad");
         var found = Profiles.Find(roaming);
         Assert(found.Count == 6 && found.Any(p => p.Folder == extra) && found.All(p => !p.Folder.Contains("excluded")), "scoped profiles");
+
+        string Stub(string dir, string name)
+        {
+            var file = Path.Combine(dir, name);
+            File.WriteAllBytes(file, Array.Empty<byte>());
+            return file;
+        }
+        var portable = Make("Portable Launcher");
+        var prism = Stub(portable, "PrismLauncher.exe");
+        var pack = Make(@"Portable Launcher\instances\Мир & Friends\.minecraft");
+        var multi = Stub(Make("MultiMC"), "MultiMC.exe");
+        var multiPack = Make(@"MultiMC\instances\One Pack\minecraft");
+        var vanilla = Stub(Make("Minecraft Launcher"), "MinecraftLauncher.exe");
+        var modrinth = Stub(Make("Modrinth App"), "Modrinth App.exe");
+        var option = Make(@"Portable Launcher\instances\--help\minecraft");
+        Make(@"Portable Launcher\other\instances\excluded\minecraft");
+        var profiles = Profiles.FindAsync(roaming, prism, CT).GetAwaiter().GetResult();
+        var selected = profiles.Single(p => p.Folder == pack);
+        Assert(selected.LauncherExe == prism && selected.LauncherRoot == portable && selected.InstanceId == "Мир & Friends" &&
+            profiles.All(p => !p.Folder.Contains("excluded")), "portable Prism discovery uses only the chosen root");
+        var start = Profiles.StartInfo(selected);
+        Assert(!start.UseShellExecute && start.WorkingDirectory == portable && start.FileName == prism &&
+            start.Arguments == $"--dir \"{portable}\" --launch \"Мир & Friends\"", "Prism arguments use folder id and data root");
+        var other = profiles.Single(p => p.Folder == multiPack);
+        Assert(other.LauncherExe == multi && Profiles.StartInfo(other).Arguments ==
+            $"--dir \"{Path.GetDirectoryName(multi)}\" --launch \"One Pack\"", "MultiMC discovered with its own root");
+        Assert(profiles.Single(p => p.Folder == extra).LauncherExe == vanilla &&
+            profiles.Count(p => p.LauncherExe == modrinth && Profiles.StartInfo(p).Arguments == "") == 2,
+            "known vanilla and Modrinth executables");
+        var generic = Stub(portable, "Other Launcher.exe");
+        var fallback = Profiles.StartInfo(selected, generic);
+        Assert(!fallback.UseShellExecute && fallback.FileName == generic && fallback.Arguments == "" &&
+            Profiles.StartInfo(null, generic).Arguments == "" && Profiles.StartInfo(selected, multi).Arguments == "" &&
+            Profiles.StartInfo(new Profile("Manual", pack), prism).Arguments == "", "manual or mismatched launcher gets no arguments");
+        void RejectStart(Profile profile, string exe = null)
+        {
+            try { Profiles.StartInfo(profile, exe); }
+            catch (IOException) { Interlocked.Increment(ref checks); return; }
+            throw new Exception("accepted invalid launcher or instance " + exe);
+        }
+        foreach (var invalid in new[] { "local.exe", @"\\host\share\game.exe", Stub(portable, "test.cmd"),
+            Make("directory.exe"), Path.Combine(portable, "missing.exe"), prism + "\" --bad \"a.exe" })
+            RejectStart(selected, invalid);
+        RejectStart(profiles.Single(p => p.Folder == option));
+        RejectStart(new Profile("Unknown", extra, generic));
+        RejectStart(new Profile("Missing", extra));
+        var canceled = Profiles.FindAsync(roaming, prism, new CancellationToken(true));
+        try { canceled.GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { }
+        Assert(canceled.IsCanceled, "cancel pending profile search");
     }
 
     private static async Task Report(string root)
@@ -468,11 +552,13 @@ internal static class Tests
         {
             using (var running = new FileStream(Path.Combine(game, path), FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
             {
-                Assert(GameProcess.Check(game) != null, "active instance defers update");
-                Assert(GameProcess.Check(other) == null, "another instance is not blocked");
+                Assert(GameProcess.Check(game) != null && GameProcess.IsRunning(game), "active instance defers update");
+                Assert(GameProcess.Check(other) == null && !GameProcess.IsRunning(other), "another instance is not blocked");
             }
-            Assert(GameProcess.Check(game) == null, "stale marker does not block");
+            Assert(GameProcess.Check(game) == null && !GameProcess.IsRunning(game), "stale marker does not block");
         }
+        var missing = Path.Combine(root, "missing-game");
+        Assert(GameProcess.Check(missing) != null && !GameProcess.IsRunning(missing), "missing instance blocks install without appearing in game");
 
         var longTray = Window.FormatTrayText("MediaChat: " + new string('я', 100) + "\r\nline2");
         Assert(longTray.Length == 63 && longTray.EndsWith("...") && !longTray.Contains("\r") && !longTray.Contains("\n"),
@@ -557,6 +643,89 @@ internal static class Tests
             File.ReadAllText(Path.Combine(instanceA, "mods", "mod.jar")) == "v1" &&
             !Directory.Exists(Path.Combine(instanceB, "mods")),
             "auto-update applies to once-chosen instance after game closes");
+    }
+
+    private static async Task LivePackUpdates(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "live-instance")).FullName;
+        var state = Path.Combine(root, "live-state");
+        var store = new Storage(state, Origin);
+        var fake = new Fake();
+        using var api = new Api(Origin, fake);
+        string FileAt(string relative) => Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar));
+        Mod Entry(string relative, string data)
+        {
+            var item = Item(Path.GetFileName(relative), data);
+            item.path = relative;
+            fake.Data[item.name] = data;
+            return item;
+        }
+
+        const string modPath = "mods/core.jar", configPath = "config/client.toml", oldConfig = "config/old.toml";
+        const string resourcePath = "resourcepacks/common.zip", shaderPath = "shaderpacks/hot.zip";
+        const string retiredPath = "shaderpacks/retired.zip", deletedPath = "resourcepacks/deleted.zip";
+        const string userPack = "resourcepacks/custom.zip", legacyPath = "resourcepacks/legacy/nested.zip";
+        fake.Manifest = BundleWith(new[] { Entry(modPath, "mod v1") }, Entry(configPath, "cfg v1"), Entry(oldConfig, "old cfg"),
+            Entry(resourcePath, "resource v1"), Entry(retiredPath, "retired"), Entry(deletedPath, "deleted"), Entry(userPack, "custom"));
+        var installer = new Installer(store, api, _ => null);
+        await installer.Install(folder, fake.Manifest, Token, CT);
+        File.Delete(FileAt(deletedPath));
+        File.WriteAllText(FileAt(userPack), "player edit");
+        var stored = store.Managed(folder);
+        var legacyConfigKey = oldConfig.Replace('/', '\\');
+        stored.Remove(modPath);
+        stored.Remove(oldConfig);
+        stored.Add("core.jar", Sha("mod v1"));
+        stored.Add(legacyConfigKey, Sha("old cfg"));
+        stored.Add(legacyPath, Sha("legacy"));
+        Directory.CreateDirectory(Path.GetDirectoryName(FileAt(legacyPath)));
+        File.WriteAllText(FileAt(legacyPath), "legacy");
+        store.Commit(folder, stored);
+        var ledger = store.Managed(folder);
+        var ledgerFile = Directory.GetFiles(state, "*.mods").Single();
+
+        fake.Manifest = BundleWith(new[] { Entry(modPath, "mod v2") }, Entry(configPath, "cfg v2"), Entry(resourcePath, "resource v2"),
+            Entry(shaderPath, "shader v2"), Entry(deletedPath, "reissued"), Entry(userPack, "updated"));
+        var frozen = new Installer(store, api, _ => "Игра запущена.");
+        var before = fake.Downloads;
+        using (File.Open(FileAt(modPath), FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(FileAt(configPath), FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(FileAt(oldConfig), FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(FileAt(legacyPath), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert(Installer.HasPendingChanges(folder, fake.Manifest, ledger, livePacksOnly: true), "live pack changes detected without reading mods or configs");
+            await frozen.Install(folder, fake.Manifest, Token, CT, livePacksOnly: true);
+        }
+        var after = store.Managed(folder);
+        Assert(fake.Downloads == before + 2 && File.ReadAllText(FileAt(resourcePath)) == "resource v2" &&
+            File.ReadAllText(FileAt(shaderPath)) == "shader v2" && !File.Exists(FileAt(retiredPath)) && !after.ContainsKey(retiredPath),
+            "live update installed resource and shader packs and retired a managed shader pack");
+        Assert(after[modPath] == ledger[modPath] && after[configPath] == ledger[configPath] && after[oldConfig] == ledger[oldConfig] &&
+            after[legacyPath] == ledger[legacyPath] && File.ReadAllText(FileAt(modPath)) == "mod v1" &&
+            File.ReadAllText(FileAt(configPath)) == "cfg v1" && File.ReadAllText(FileAt(oldConfig)) == "old cfg" &&
+            File.ReadAllText(FileAt(legacyPath)) == "legacy", "live update preserves mod, config and out-of-scope legacy files and ledger");
+        Assert(!File.Exists(FileAt(deletedPath)) && after[deletedPath] == Installer.DeletedByUser &&
+            File.ReadAllText(FileAt(userPack)) == "player edit", "live update respects deleted and modified packs");
+        Assert(Installer.HasPendingChanges(folder, fake.Manifest, after) &&
+            !Installer.HasPendingChanges(folder, fake.Manifest, after, livePacksOnly: true), "full update remains pending after live update");
+
+        var savedBytes = File.ReadAllBytes(ledgerFile);
+        var entropy = Encoding.UTF8.GetBytes("MediaChat/Desktop/v1/" + Origin);
+        var raw = Json.Decode<Dictionary<string, string>>(ProtectedData.Unprotect(savedBytes, entropy, DataProtectionScope.CurrentUser));
+        Assert(raw["core.jar"] == stored["core.jar"] && raw[legacyConfigKey] == stored[legacyConfigKey] &&
+            !raw.ContainsKey(modPath) && !raw.ContainsKey(oldConfig), "live commit preserves raw legacy ledger keys and values");
+        await frozen.Install(folder, fake.Manifest, Token, CT, livePacksOnly: true);
+        Assert(fake.Downloads == before + 2 && File.ReadAllBytes(ledgerFile).SequenceEqual(savedBytes), "live no-op leaves ledger untouched");
+        await Reject<InvalidDataException>(() => frozen.Install(folder,
+            BundleWith(new[] { Item("bad.zip", "invalid mod") }, Entry(resourcePath, "resource v3")), Token, CT, livePacksOnly: true));
+        Assert(fake.Downloads == before + 2 && File.ReadAllText(FileAt(resourcePath)) == "resource v2", "full manifest validated before live update");
+
+        fake.Manifest = BundleWith(new[] { Entry(modPath, "mod v2") }, Entry(configPath, "cfg v2"));
+        int gameChecks = 0;
+        var startsDuringCommit = new Installer(store, api, _ => ++gameChecks >= 4 ? "Игра запущена." : null);
+        await Reject<GameRunningException>(() => startsDuringCommit.Install(folder, fake.Manifest, Token, CT));
+        Assert(File.ReadAllText(FileAt(modPath)) == "mod v1" && File.ReadAllText(FileAt(configPath)) == "cfg v1" &&
+            File.ReadAllBytes(ledgerFile).SequenceEqual(savedBytes), "game starting during commit rolls back full update");
     }
 
     private static void WindowDefaults(string root)
@@ -782,7 +951,7 @@ internal static class Tests
             Find(root);
             WindowDefaults(root);
             GameGuardAndAutoUpdate(root);
-            await Task.WhenAll(Auth(), Validate(), Files(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root));
+            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root));
             Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI)");
             return 0;
         }

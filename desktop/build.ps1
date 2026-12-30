@@ -14,7 +14,7 @@ $flags = @('/nologo','/nostdlib+','/noconfig','/langversion:latest','/utf8output
 foreach ($lib in 'mscorlib','System','System.Core','System.Security','System.Net.Http','System.Windows.Forms','System.Drawing','System.Runtime.Serialization','System.Xml') {
     $flags += "/reference:$ref\$lib.dll"
 }
-$sources = @('Api.cs','Storage.cs','Profiles.cs','Installer.cs','Diagnostics.cs','Window.cs') |
+$sources = @('Api.cs','Storage.cs','Profiles.cs','Installer.cs','Diagnostics.cs','OptionalMods.cs','Window.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 $sources += Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'Broker*.cs' | ForEach-Object FullName
 $sources += Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'SelfUpdate*.cs' | ForEach-Object FullName
@@ -77,8 +77,6 @@ try {
         $brush.Dispose()
     }
 } finally { $writer.Dispose() }
-& dotnet $compiler @flags /target:winexe "/win32icon:$icon" "/out:$temp\MediaChat.exe" @sources
-if ($LASTEXITCODE) { throw 'Desktop build failed.' }
 if ($Test) {
     & dotnet $compiler @flags /target:exe /main:MediaChat.Tests "/out:$temp\Tests.exe" @sources "$PSScriptRoot\Tests.cs"
     if ($LASTEXITCODE) { throw 'Test build failed.' }
@@ -87,5 +85,11 @@ if ($Test) {
     & dotnet $compiler @flags /target:exe /main:MediaChat.Integration "/out:$temp\Integration.exe" @sources "$PSScriptRoot\Integration.cs"
     if ($LASTEXITCODE) { throw 'Integration client build failed.' }
 }
-Copy-Item -LiteralPath "$temp\MediaChat.exe" -Destination "$out\MediaChat.exe" -Force
+$publish = Join-Path $temp 'publish'
+& dotnet publish "$PSScriptRoot\WinUI\MediaChat.WinUI.csproj" -c Release -o $publish
+if ($LASTEXITCODE) { throw 'WinUI publish failed.' }
+$exe = Join-Path $publish 'MediaChat.exe'
+if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -cne $version) { throw 'Unexpected desktop file version.' }
+if ((Get-Item -LiteralPath $exe).Length -gt 256MB) { throw 'Desktop EXE exceeds the signed updater limit.' }
+Copy-Item -LiteralPath $exe -Destination "$out\MediaChat.exe" -Force
 Get-Item -LiteralPath "$out\MediaChat.exe" | Select-Object FullName,Length

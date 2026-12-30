@@ -4,6 +4,7 @@
   "package": "dev.mediachat.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "CommandsMixin",
     "ServerLoginPacketListenerImplMixin"
   ],
   "client": [

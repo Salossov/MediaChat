@@ -59,7 +59,6 @@ function openUser(profile:User){
   site.account=player(profile.name,profile.email,profile.linked,profile.id)
   site.account.look={skin:0,cape:0,wings:0,thin:profile.look.thin}
   site.user=profile
-  site.offerLicense=!profile.linked
   site.callbackError=''
   site.page='profile'
 }
@@ -97,8 +96,7 @@ function converter(){
     <div class="landscape"></div>
     <header class="top">
       <Brand/>
-      <a v-if="site.online&&site.config?.desktop" class="demo online-button" href="/download/MediaChat.exe" download>Скачать MediaChat</a>
-      <button v-else-if="!site.online" class="demo" data-action="demo" @click="site.open(site.accounts[0])"><Avatar :look="site.accounts[0].look"/>Демо-профиль</button>
+      <button v-if="!site.online" class="demo" data-action="demo" @click="site.open(site.accounts[0])"><Avatar :look="site.accounts[0].look"/>Демо-профиль</button>
     </header>
     <main><form @submit.prevent="mfa?verifyMfa():submit()" @input="error=''">
       <h1>{{mfa?'Подтвердите вход':linked||(signup&&site.microsoftRegistration)?'Ваш профиль':signup?'Создать аккаунт':'Войти в MediaChat'}}</h1>

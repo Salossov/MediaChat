@@ -27,7 +27,7 @@ function fixture(){
   const route:Routes=(method,path,fn)=>routes.set(method+' '+path,fn)
   broker(store,route)
   store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)','u','player','p@example.test','hash')
-  store.run("INSERT INTO membership(userId,roleId) VALUES(?,'owner')",'u')
+  store.run("INSERT INTO membership(userId,roleId) VALUES(?,'everyone')",'u')
   store.run('INSERT INTO sessions VALUES(?,?,?,?)',hash('desktop-token'),'u','desktop',Date.now()+60_000)
   const call=(method:string,path:string,token:string,body:unknown)=>{
     const handler=routes.get(method+' '+path)

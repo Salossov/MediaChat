@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os'
 import {hash,Store,type Routes} from './core'
 import {community} from './community'
 import {metrics} from './metrics'
+import {createService} from './service'
 
 const stores:Store[]=[]
 const dirs:string[]=[]
@@ -13,7 +14,7 @@ function fixture(){
   const dir=mkdtempSync(join(tmpdir(),'mc-metrics-'));dirs.push(dir)
   const store=new Store({dir,origin:'https://media.example.test',serverKey:'test',mods:join(dir,'mods'),exe:join(dir,'test.exe')});stores.push(store)
   store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)','owner','owner','owner@example.test','hash')
-  store.run("INSERT INTO membership(userId,roleId) VALUES(?,'owner')",'owner')
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner')
   store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)','player','player','player@example.test','hash')
   store.run("INSERT INTO membership(userId,roleId) VALUES(?,'everyone')",'player')
   for(const [key,user,kind] of [['owner-token','owner','web'],['game-token','player','game'],['desktop-token','player','desktop']] as const)
@@ -37,7 +38,7 @@ test('only owner can change policy and game sample is validated and aggregated',
   expect(await call('GET','/api/metrics/config','desktop-token')).toEqual({enabled:true,intervalSeconds:30})
   const session='11111111-1111-4111-8111-111111111111'
   await call('POST','/api/metrics/sample','game-token',{version:'pack-1.2',session,values:{fps:60,frameMs:16.7,pingMs:22,cpuPercent:18.5,jvmUsedMb:512},errors:['mixin','mixin','/private/path']})
-  await expect(call('POST','/api/metrics/sample','desktop-token',{version:'pack-1.2',session:'22222222-2222-4222-8222-222222222222',values:{fps:60}})).rejects.toMatchObject({status:403})
+  await expect(call('POST','/api/metrics/sample','desktop-token',{version:'pack-1.2',session,values:{cpuPercent:10}})).rejects.toMatchObject({status:403})
   const report=await call('GET','/api/admin/metrics','owner-token') as {versions:{samples:number,fps:number,cpuPercent:number|null,errors:Record<string,number>,alert:boolean}[]}
   expect(report.versions).toHaveLength(1)
   expect(report.versions[0].samples).toBe(1)
@@ -49,6 +50,71 @@ test('only owner can change policy and game sample is validated and aggregated',
   await expect(call('POST','/api/metrics/sample','game-token',{version:'pack',session:'33333333-3333-4333-8333-333333333333',values:{cpuPercent:120}})).rejects.toMatchObject({status:400})
   await expect(call('POST','/api/metrics/sample','game-token',{version:'pack-1.2',session,values:{fps:61}})).rejects.toMatchObject({status:429})
 })
+
+test('authenticated game and desktop sockets revalidate policy and persist only allowed measurements',async()=>{
+  const reserve=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response()})
+  const port=reserve.port
+  await reserve.stop(true)
+  const origin=`http://127.0.0.1:${port}`
+  const dir=mkdtempSync(join(tmpdir(),'mc-metrics-socket-'));dirs.push(dir)
+  const {app,db}=createService({dir,origin,serverKey:'test',mods:join(dir,'mods'),exe:join(dir,'test.exe')});stores.push(db)
+  const socketUrl=`ws://127.0.0.1:${port}/api/metrics/socket`
+  type BunWebSocket=new (url:string,options:{headers:Record<string,string>})=>WebSocket
+  const connect=(headers:Record<string,string>,url=socketUrl)=>new Promise<WebSocket>((resolve,reject)=>{
+    const socket=new (WebSocket as unknown as BunWebSocket)(url,{headers})
+    socket.addEventListener('open',()=>resolve(socket),{once:true})
+    socket.addEventListener('error',()=>reject(new Error('WebSocket handshake failed')),{once:true})
+  })
+  const submit=(socket:WebSocket,sample:unknown)=>new Promise<unknown>(resolve=>{
+    socket.addEventListener('message',message=>resolve(JSON.parse(String(message.data))),{once:true})
+    socket.send(JSON.stringify(sample))
+  })
+  const policy=(enabled:boolean)=>fetch(origin+'/api/metrics/policy',{
+    method:'POST',headers:{Cookie:'mc_session=owner-token','Content-Type':'application/json'},
+    body:JSON.stringify({enabled,intervalSeconds:30,retentionDays:14})
+  })
+  app.listen({hostname:'127.0.0.1',port})
+  try{
+    db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)','owner','owner','owner@example.test','hash')
+    db.run('INSERT INTO instance_owners(userId) VALUES(?)','owner')
+    for(const kind of ['web','desktop','game'])
+      db.run('INSERT INTO sessions VALUES(?,?,?,?)',hash(kind==='web'?'owner-token':kind+'-token'),'owner',kind,Date.now()+60_000)
+    await expect(connect({Cookie:'mc_session=owner-token'})).rejects.toThrow()
+    await expect(connect({Authorization:'Bearer desktop-token',Origin:'https://other.example.test'})).rejects.toThrow()
+    await expect(connect({Authorization:'Bearer desktop-token'},socketUrl+'?sample=unused')).rejects.toThrow()
+    const desktop=await connect({Authorization:'Bearer desktop-token',Origin:origin})
+    const game=await connect({Authorization:'Bearer game-token'})
+    const values={cpuPercent:12.125,desktopWorkingSetMb:84,logicalCpuCount:8,physicalRamMb:16384,osMajor:10,osBuild:26100}
+    const sample={version:'0.4.2.0',session:crypto.randomUUID(),values}
+    expect(await submit(desktop,sample)).toEqual({ok:false,status:403})
+    expect((await policy(true)).status).toBe(200)
+    for(const payload of [
+      {...sample,values:{...values,fps:60}},
+      {...sample,values:{...values,path:'C:/private'}},
+      {...sample,values:{...values,logicalCpuCount:0}},
+      {...sample,errors:['/private/path']},
+      null
+    ])expect(await submit(desktop,payload)).toEqual({ok:false,status:400})
+    expect(await submit(desktop,sample)).toEqual({ok:true})
+    expect(await submit(desktop,sample)).toEqual({ok:false,status:429})
+    expect(await submit(game,{...sample,session:crypto.randomUUID(),values:{fps:60,physicalRamMb:16384}})).toEqual({ok:true})
+    const report=await (await fetch(origin+'/api/admin/metrics',{headers:{Cookie:'mc_session=owner-token'}})).json() as {versions:unknown[]}
+    expect(report.versions).toHaveLength(2)
+    expect(report.versions).toContainEqual(expect.objectContaining({
+      version:'MediaChat Windows 0.4.2.0',client:'desktop',cpuPercent:12.13,desktopWorkingSetMb:84,
+      physicalRamMb:16384,logicalCpuCount:8,osVersions:['10.26100'],fps:null
+    }))
+    expect(report.versions).toContainEqual(expect.objectContaining({version:'0.4.2.0',client:'game',physicalRamMb:null,cpuPercent:null,fps:60}))
+    expect((await policy(false)).status).toBe(200)
+    expect(await submit(desktop,{...sample,session:crypto.randomUUID()})).toEqual({ok:false,status:403})
+    db.run('DELETE FROM sessions WHERE hash=?',hash('desktop-token'))
+    expect(await submit(desktop,sample)).toEqual({ok:false,status:401})
+    const closed=new Promise<CloseEvent>(resolve=>game.addEventListener('close',resolve,{once:true}))
+    game.send('x'.repeat(8193))
+    expect([1006,1009]).toContain((await closed).code)
+    desktop.close()
+  }finally{await app.stop(true)}
+},15000)
 
 test('distinct affected sessions trigger deduplicated owner notification and respect cooldown',async()=>{
   const {store,call}=fixture()

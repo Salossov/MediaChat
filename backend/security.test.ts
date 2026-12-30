@@ -28,6 +28,44 @@ test('accepts a current or adjacent time step and rejects malformed or stale cod
   expect(verifyTotp(rfc6238Sha1Vector,'12345',time)).toBe(false)
 })
 
+test('exposes bounded user agents only to the session owner and migrates older session records',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'mediachat-security-agent-'));temporary.push(dir)
+  const store=new Store({dir,origin:'http://127.0.0.1:3210',serverKey:'security-test-key',mods:'',exe:''})
+  try{
+    store.db.exec('CREATE TABLE security_sessions(hash TEXT PRIMARY KEY,createdAt INTEGER NOT NULL)')
+    const id=crypto.randomUUID(),otherId=crypto.randomUUID(),raw='legacy-web-session',otherRaw='other-web-session'
+    const passwordHash=await Bun.password.hash('AgentPassword123','argon2id')
+    for(const [userId,name,email,sessionRaw] of [[id,'AgentTest','agent@example.test',raw],[otherId,'OtherTest','other-agent@example.test',otherRaw]] as const){
+      store.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',userId,name,email,passwordHash)
+      store.run("INSERT INTO membership VALUES(?,'everyone')",userId)
+      store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(sessionRaw),userId,'web',Date.now()+60000)
+    }
+    store.run('INSERT INTO security_sessions(hash,createdAt) VALUES(?,?)',hash(raw),Date.now())
+    const handlers=new Map<string,(request:Request,params:Record<string,string>)=>unknown>()
+    auth(store,(method,path,handler)=>handlers.set(method+' '+path,handler))
+    const get=()=>{
+      const handler=handlers.get('GET /api/security')!
+      return handler(new Request('http://127.0.0.1:3210/api/security',{headers:{cookie:'mc_session='+raw}}),{}) as {sessions:Array<{id:string,userAgent:string|null}>}
+    }
+    expect(store.all<{name:string}>('PRAGMA table_info(security_sessions)').some(column=>column.name==='userAgent')).toBe(true)
+    expect(get().sessions).toContainEqual(expect.objectContaining({id:hash(raw),userAgent:null}))
+    const userAgent='B'.repeat(700)
+    store.run('INSERT INTO security_sessions(hash,createdAt,userAgent) VALUES(?,?,?)',hash(otherRaw),Date.now(),userAgent.slice(0,512))
+    const sessions=get().sessions
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]?.userAgent).toBeNull()
+    store.run('INSERT INTO security_sessions(hash,createdAt,userAgent) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET userAgent=excluded.userAgent',hash(raw),Date.now(),userAgent.slice(0,512))
+    expect(get().sessions[0]?.userAgent).toHaveLength(512)
+    const login=handlers.get('POST /api/login')!
+    const loggedIn=await login(new Request('http://127.0.0.1:3210/api/login',{method:'POST',headers:{'content-type':'application/json','user-agent':userAgent},body:JSON.stringify({email:'agent@example.test',password:'AgentPassword123'})}),{}) as Response
+    expect(loggedIn.status).toBe(200)
+    const loginCookie=loggedIn.headers.get('set-cookie')?.match(/mc_session=([^;]+)/)?.[1]
+    expect(loginCookie).toBeTruthy()
+    const security=handlers.get('GET /api/security')!(new Request('http://127.0.0.1:3210/api/security',{headers:{cookie:'mc_session='+loginCookie}}),{}) as {sessions:Array<{userAgent:string|null}>}
+    expect(security.sessions.find(item=>item.userAgent!==null)?.userAgent).toHaveLength(512)
+  }finally{store.db.close()}
+})
+
 const temporary:string[]=[]
 afterEach(async()=>{await Bun.sleep(100);for(const path of temporary.splice(0)){try{rmSync(path,{recursive:true,force:true,maxRetries:5,retryDelay:100})}catch{}}})
 

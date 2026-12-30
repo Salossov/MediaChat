@@ -157,6 +157,25 @@ async function openEvents(token:string,opts?:{lastEventId?:string,since?:string,
   readers.push(reader)
   return reader
 }
+async function openChatEvents(token:string,opts?:{lastEventId?:string,since?:string,signal?:AbortSignal}){
+  const headers:Record<string,string>={Cookie:'mc_session='+token}
+  if(opts?.lastEventId)headers['Last-Event-ID']=opts.lastEventId
+  const query=opts?.since?'?since='+encodeURIComponent(opts.since):''
+  const res=await call('GET','/api/chat/events',new Request(origin+'/api/chat/events'+query,{headers,signal:opts?.signal})) as Response
+  expect(res.status).toBe(200)
+  expect(res.headers.get('content-type')).toContain('text/event-stream')
+  expect(res.headers.get('cache-control')).toContain('no-store')
+  const reader=new SseReader(res)
+  readers.push(reader)
+  return reader
+}
+function webPost(token:string,path:string,body:unknown){
+  return call('POST',path,new Request(origin+path,{
+    method:'POST',
+    headers:{Cookie:'mc_session='+token,'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  }))
+}
 async function expectProblem(run:()=>unknown,status:number){
   try{await run();throw new Error('Expected Problem '+status)}
   catch(error){expect(error).toBeInstanceOf(Problem);expect((error as Problem).status).toBe(status)}
@@ -393,5 +412,116 @@ describe('game event stream',()=>{
     db.run('DELETE FROM sessions WHERE hash=?',hash(tokens.aliceGame))
     publishChatEvent(db,'global','global','message')
     await replacement.waitClosed()
+  })
+})
+
+describe('web chat event stream',()=>{
+  it('enforces web cookie session and game.join authorization',async()=>{
+    const eveWeb='eve-web-token'
+    const aliceDesktop='alice-desktop-token'
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(eveWeb),ids.eve,'web',Date.now()+60_000)
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(aliceDesktop),ids.alice,'desktop',Date.now()+60_000)
+
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events')),401)
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events',{
+      headers:{Authorization:'Bearer '+tokens.aliceGame}
+    })),403)
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events',{
+      headers:{Authorization:'Bearer '+aliceDesktop}
+    })),403)
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events',{
+      headers:{Authorization:'Bearer '+tokens.aliceWeb}
+    })),401)
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events',{
+      headers:{Cookie:'mc_session='+tokens.aliceGame}
+    })),401)
+    await expectProblem(()=>call('GET','/api/chat/events',new Request(origin+'/api/chat/events',{
+      headers:{Cookie:'mc_session='+eveWeb}
+    })),403)
+  })
+
+  it('streams only ready and chat events, deduplicates web+game sends, isolates channels, and replays Last-Event-ID',async()=>{
+    const aliceChat=await openChatEvents(tokens.aliceWeb)
+    const bobChat=await openChatEvents(tokens.bobWeb)
+    const aliceGame=await openEvents(tokens.aliceGame)
+    const aliceReady=await aliceChat.next()
+    expect(aliceReady.event).toBe('ready')
+    expect(aliceReady.data.resync).toBe(true)
+    await bobChat.next()
+    await aliceGame.next()
+
+    // Look updates go only to /api/game/events, not /api/chat/events
+    const skin=await makePngDataUrl(64,20,120,220)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin,cape:null,wings:null,thin:true})
+    }))
+    expect((await aliceGame.next()).event).toBe('look')
+    await aliceChat.expectNone()
+    await bobChat.expectNone()
+
+    // Concurrent send with same clientId via web cookie and game bearer emits one chat invalidation
+    const payload={channelId:'global',clientId:'cross-1',text:'Once only'}
+    const [resWeb,resGame]=await Promise.all([
+      webPost(tokens.aliceWeb,'/api/chat/send',payload) as Promise<{message:{id:string}}>,
+      gamePost(tokens.aliceGame,'/api/chat/send',payload) as Promise<{message:{id:string}}>
+    ])
+    expect(resWeb.message.id).toBe(resGame.message.id)
+    expect(db.one<{cnt:number}>('SELECT count(*) cnt FROM chat_messages')?.cnt).toBe(1)
+
+    const aChatEvt=await aliceChat.next()
+    const bChatEvt=await bobChat.next()
+    const aGameEvt=await aliceGame.next()
+    expect(aChatEvt.event).toBe('chat')
+    expect(aChatEvt.data).toMatchObject({type:'chat',action:'message',channelId:'global'})
+    expect(bChatEvt.data).toMatchObject({type:'chat',action:'message',channelId:'global'})
+    expect(aGameEvt.data).toMatchObject({type:'chat',action:'message',channelId:'global'})
+    await aliceChat.expectNone()
+    await bobChat.expectNone()
+    await aliceGame.expectNone()
+
+    // Private group is isolated and unauthorized events are not replayed
+    await aliceChat.close()
+    const privateGroup=await webPost(tokens.bobWeb,'/api/chat/group',{
+      title:'Bob Secret',access:'invite',fullHistory:true,members:[]
+    }) as {channel:{id:string}}
+    await webPost(tokens.bobWeb,'/api/chat/send',{channelId:privateGroup.channel.id,clientId:'priv-1',text:'Shh'})
+    await webPost(tokens.bobWeb,'/api/chat/send',{channelId:'global',clientId:'pub-1',text:'Visible'})
+
+    const reconnected=await openChatEvents(tokens.aliceWeb,{lastEventId:aChatEvt.id})
+    expect((await reconnected.next()).data.resync).toBe(false)
+    expect((await reconnected.next()).data).toMatchObject({type:'chat',action:'message',channelId:'global'})
+    await reconnected.expectNone()
+  })
+
+  it('shares per-user SSE limits with /api/game/events and closes on revocation or ban',async()=>{
+    const opened:SseReader[]=[]
+    for(let i=0;i<2;i++){
+      const g=await openEvents(tokens.aliceGame)
+      await g.next()
+      opened.push(g)
+      const c=await openChatEvents(tokens.aliceWeb)
+      await c.next()
+      opened.push(c)
+    }
+    await expectProblem(()=>openChatEvents(tokens.aliceWeb),429)
+    await expectProblem(()=>openEvents(tokens.aliceGame),429)
+
+    await opened.pop()!.close()
+    const replacement=await openChatEvents(tokens.aliceWeb)
+    await replacement.next()
+
+    db.run('DELETE FROM sessions WHERE hash=?',hash(tokens.aliceWeb))
+    publishChatEvent(db,'global','global','message')
+    await replacement.waitClosed()
+
+    // Also closes on ban removing game.join
+    const bobStream=await openChatEvents(tokens.bobWeb)
+    await bobStream.next()
+    db.run("INSERT INTO sanctions(id,subject,issuedBy,kind,reason,createdAt,untilAt,revoked,revokedBy) VALUES('ban-bob',?,?,'ban','test',?,NULL,NULL,NULL)",
+      ids.bob,ids.alice,now())
+    publishChatEvent(db,'global','global','message')
+    await bobStream.waitClosed()
   })
 })

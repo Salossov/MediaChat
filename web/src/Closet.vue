@@ -3,6 +3,7 @@ import {computed,ref,watch,onUnmounted} from 'vue'
 import {Shirt,Bookmark,Feather,Upload,Check,Download,Ban,Undo2} from 'lucide-vue-next'
 import Player from './Player.vue'
 import Preview from './Preview.vue'
+import EntityPicker from './EntityPicker.vue'
 import {Wardrobe,type Part,type Custom} from './model'
 import {useSite} from './store'
 import {errorText} from './api'
@@ -19,11 +20,22 @@ const choices=computed(()=>{
   return data.concat(user.files[part.value].map(choice=>({choice,label:choice.name})))
 })
 const selected=computed(()=>choices.value.find(c=>c.choice===look.value[part.value])!)
+const skinPicker=ref('')
+const skinOptions=computed(()=>choices.value.map(({label,choice},index)=>({
+  value:String(index),
+  label,
+  detail:typeof choice==='number'?undefined:'Загруженный PNG',
+})))
 const height=computed(()=>part.value==='skin'?64:32)
 let version=0
 watch(part,()=>{error.value='';version++;reading.value=false})
+watch(selected,entry=>{skinPicker.value=part.value==='skin'?String(choices.value.indexOf(entry)):''},{immediate:true})
 watch(()=>user.look,saved=>{look.value={...saved}})
 onUnmounted(()=>version++)
+function pickSkin(value:string){
+  const entry=choices.value[Number(value)]
+  if(part.value==='skin'&&entry)look.value.skin=entry.choice
+}
 async function load(file?:File){
   over.value=false
   if(!file||pending.value||site.lookLoading)return
@@ -77,47 +89,51 @@ async function save(){
 }
 </script>
 <template>
-  <div class="dashboard closet">
+  <div class="closet">
     <Player :look="look" :part="part"/>
     <section class="grid gap-5 min-w-0">
       <div v-if="site.lookLoading||site.lookError" class="online-notice" role="status">
         <p>{{site.lookError||'Загружаем сохраненный образ…'}}</p>
         <button v-if="site.lookError" class="secondary" @click="site.restoreLook()">Повторить загрузку</button>
       </div>
-      <fieldset class="closet-fields grid gap-5 min-w-0" :disabled="pending||site.lookLoading">
-      <div class="tabs">
+      <fieldset class="closet-fields grid min-w-0" :disabled="pending||site.lookLoading" aria-label="Настройка образа">
+      <div class="tabs" role="group" aria-label="Тип текстуры">
         <button v-for="([label,icon],k) in parts" :key="k" :class="{active:part===k}" :aria-pressed="part===k" :data-action="'part-'+k" @click="part=k">
-          <component :is="icon" :size="18"/>{{label}}
+          <component :is="icon" :size="17" aria-hidden="true"/>{{label}}
         </button>
       </div>
-      <div class="spread">
-        <h3 class="truncate" :title="selected.label">{{selected.label}}</h3>
-        <button v-if="part==='skin'||look[part]!==0" class="link text-sm" @click="download"><Download :size="16"/>Скачать PNG</button>
+      <div v-if="part==='skin'" class="skin-search">
+        <label for="closet-skin">Поиск скина</label>
+        <EntityPicker id="closet-skin" v-model="skinPicker" :options="skinOptions" @change="pickSkin"/>
       </div>
-      <div class="gallery">
+      <div class="closet-selection">
+        <h3>{{selected.label}}</h3>
+        <button v-if="part==='skin'||look[part]!==0" class="secondary" @click="download"><Download :size="16" aria-hidden="true"/>Скачать PNG</button>
+      </div>
+      <div class="gallery" role="group" :aria-label="parts[part][0]">
         <button v-for="({label,choice},i) in choices" :key="i" :class="{picked:choice===look[part]}" :title="label" :aria-pressed="choice===look[part]" @click="look[part]=choice">
-          <Check v-if="choice===look[part]" class="mark" :size="15" :stroke-width="3"/>
-          <Ban v-if="part!=='skin'&&choice===0" class="blank" :size="38"/>
+          <Check v-if="choice===look[part]" class="mark" :size="15" aria-hidden="true"/>
+          <Ban v-if="part!=='skin'&&choice===0" class="blank" :size="38" aria-hidden="true"/>
           <Preview v-else :part="part" :look="{...look,[part]:choice}"/>
           <span class="truncate w-full">{{label}}</span>
         </button>
       </div>
-      <div v-if="part==='skin'" class="options">
-        <button :class="{active:!look.thin}" @click="look.thin=false">Обычные руки</button>
-        <button :class="{active:look.thin}" @click="look.thin=true">Тонкие руки</button>
+      <div v-if="part==='skin'" class="options" role="group" aria-label="Модель рук">
+        <button :class="{active:!look.thin}" :aria-pressed="!look.thin" @click="look.thin=false">Обычные руки</button>
+        <button :class="{active:look.thin}" :aria-pressed="look.thin" @click="look.thin=true">Тонкие руки</button>
       </div>
       <p v-else class="hint">{{part==='cape'?'Плащ виден, когда элитры сняты.':'Текстура применяется к надетым элитрам. Сам предмет нужно получить в игре.'}}</p>
       <div>
         <label class="upload" :class="{over}" @dragover.prevent="over=true" @dragleave="over=false" @drop.prevent="load($event.dataTransfer?.files[0])">
-          <Upload :size="24"/><span>Выберите PNG или перетащите сюда<span class="hint">64 × {{height}} пикселей, до 1 МБ</span></span>
+          <Upload :size="20" aria-hidden="true"/><span>Выберите PNG или перетащите сюда<span class="hint">64 × {{height}} пикселей, до 1 МБ</span></span>
           <input type="file" accept=".png,image/png" aria-label="Загрузить PNG" @change="select">
         </label>
         <span class="error" role="alert">{{error}}</span>
       </div>
       <div class="actions">
-        <button class="link mr-auto text-sm" @click="look[part]=0;if(part==='skin')look.thin=false"><Undo2 :size="16"/>Сбросить</button>
+        <button class="subtle mr-auto" @click="look[part]=0;if(part==='skin')look.thin=false"><Undo2 :size="16" aria-hidden="true"/>Сбросить</button>
         <button class="secondary" @click="look={...user.look}">Отмена</button>
-        <button class="primary" data-action="save" :disabled="reading||!!site.lookError" @click="save"><Check :size="18"/>{{pending?'Сохраняем…':'Сохранить'}}</button>
+        <button class="primary" data-action="save" :disabled="reading||!!site.lookError" @click="save">{{pending?'Сохраняем…':'Сохранить'}}</button>
       </div>
       </fieldset>
     </section>

@@ -47,9 +47,11 @@ export function security(s:Store,route:Routes,mint:(id:string,kind:string,second
     CREATE TABLE IF NOT EXISTS security_pending(userId TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,secret TEXT NOT NULL,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS security_challenges(hash TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS securityChallengeExpiry ON security_challenges(expires);
-    CREATE TABLE IF NOT EXISTS security_sessions(hash TEXT PRIMARY KEY REFERENCES sessions(hash) ON DELETE CASCADE,createdAt INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS security_sessions(hash TEXT PRIMARY KEY REFERENCES sessions(hash) ON DELETE CASCADE,createdAt INTEGER NOT NULL,userAgent TEXT);
     CREATE TABLE IF NOT EXISTS security_password_recovery(userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,codeHash TEXT NOT NULL,PRIMARY KEY(userId,codeHash));
     CREATE TABLE IF NOT EXISTS security_password_limits(emailHash TEXT PRIMARY KEY,failures INTEGER NOT NULL,windowStarted INTEGER NOT NULL,blockedUntil INTEGER NOT NULL);`)
+  const sessionColumns=s.all<{name:string}>("PRAGMA table_info(security_sessions)").map(column=>column.name)
+  if(!sessionColumns.includes('userAgent'))s.db.exec('ALTER TABLE security_sessions ADD COLUMN userAgent TEXT')
   const configKey=s.config.serverKey
   function userTotp(id:string){return s.one<{secret:string,enabled:number}>('SELECT secret,enabled FROM security_totp WHERE userId=?',id)}
   function challenge(req:Request){
@@ -126,7 +128,8 @@ export function security(s:Store,route:Routes,mint:(id:string,kind:string,second
         const consumed=s.run('DELETE FROM security_challenges WHERE hash=?',fresh.hash)
         check(consumed.changes,'Проверка входа уже завершена.',401)
         const issued=mint(fresh.userId,'web',7*86400)
-        s.run('INSERT INTO security_sessions(hash,createdAt) VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET createdAt=excluded.createdAt',hash(issued),Date.now())
+        const userAgent=req.headers.get('user-agent')?.slice(0,512)??null
+        s.run('INSERT INTO security_sessions(hash,createdAt,userAgent) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET createdAt=excluded.createdAt,userAgent=excluded.userAgent',hash(issued),Date.now(),userAgent)
         return issued
       })
     }catch(error){
@@ -148,15 +151,18 @@ export function security(s:Store,route:Routes,mint:(id:string,kind:string,second
     revokePasswordRecovery,
     checkPasswordRecovery,
     resetPassword,
-    recordSession(raw:string){s.run('INSERT INTO security_sessions(hash,createdAt) VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET createdAt=excluded.createdAt',hash(raw),Date.now())},
+    recordSession(raw:string,userAgent:string|null=null){
+      const boundedUserAgent=userAgent?.slice(0,512)??null
+      s.run('INSERT INTO security_sessions(hash,createdAt,userAgent) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET createdAt=excluded.createdAt,userAgent=excluded.userAgent',hash(raw),Date.now(),boundedUserAgent)
+    },
     routes(){
       route('POST','/api/mfa/verify',async req=>finishChallenge(req,String((await json(req)).code??'')))
       route('GET','/api/security',req=>{
         const current=session(s,req,'web'),setting=userTotp(current.userId)
-        const devices=s.all<{hash:string,kind:string,expires:number,createdAt:number|null}>('SELECT sessions.hash,sessions.kind,sessions.expires,security_sessions.createdAt FROM sessions LEFT JOIN security_sessions ON security_sessions.hash=sessions.hash WHERE sessions.userId=? AND sessions.expires>? ORDER BY security_sessions.createdAt DESC',current.userId,Date.now())
+        const devices=s.all<{hash:string,kind:string,expires:number,createdAt:number|null,userAgent:string|null}>('SELECT sessions.hash,sessions.kind,sessions.expires,security_sessions.createdAt,security_sessions.userAgent FROM sessions LEFT JOIN security_sessions ON security_sessions.hash=sessions.hash WHERE sessions.userId=? AND sessions.expires>? ORDER BY security_sessions.createdAt DESC',current.userId,Date.now())
         return {enabled:!!setting?.enabled,recoveryCount:s.one<{total:number}>('SELECT count(*) AS total FROM security_recovery WHERE userId=?',current.userId)?.total??0,
           passwordRecoveryCount:s.one<{total:number}>('SELECT count(*) AS total FROM security_password_recovery WHERE userId=?',current.userId)?.total??0,
-          sessions:devices.map(item=>({id:item.hash,current:item.hash===current.hash,kind:item.kind,expires:item.expires,createdAt:item.createdAt}))}
+          sessions:devices.map(item=>({id:item.hash,current:item.hash===current.hash,kind:item.kind,expires:item.expires,createdAt:item.createdAt,userAgent:item.userAgent}))}
       })
       route('POST','/api/security/totp/setup',req=>{
         const current=session(s,req,'web');check(configKey,'Настройка защиты недоступна без ключа сервера.',503);check(!userTotp(current.userId)?.enabled,'Сначала отключите текущую двухфакторную защиту.',409)

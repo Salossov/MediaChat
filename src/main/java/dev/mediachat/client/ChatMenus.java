@@ -1,27 +1,43 @@
 package dev.mediachat.client;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import dev.mediachat.client.ChatPlayerPicker.PlayerOption;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.neoforged.fml.loading.FMLPaths;
 import org.lwjgl.glfw.GLFW;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
+import static dev.mediachat.client.ChatPlayerPicker.*;
 import static dev.mediachat.client.InventoryStyle.*;
 
 final class ChatMenus {
-    private static final int WIDTH = 242, HEIGHT = 192;
+    private static final int MAX_WIDTH = 272;
+    private static final int MIN_WIDTH = 240;
+    private static final int MAX_HEIGHT = 220;
+    private static final int MIN_HEIGHT = 192;
+    private static final Path SCALE_FILE = FMLPaths.CONFIGDIR.get().resolve("mediachat-chat.json");
     private static final List<ItemStack> ICONS = List.of(
             new ItemStack(Items.CRAFTING_TABLE), new ItemStack(Items.DIAMOND_PICKAXE),
             new ItemStack(Items.CAMPFIRE), new ItemStack(Items.CHERRY_SAPLING),
@@ -29,8 +45,6 @@ final class ChatMenus {
             new ItemStack(Items.SPYGLASS), new ItemStack(Items.RED_BED), new ItemStack(Items.AMETHYST_SHARD));
     private static final ItemStack BOOK = new ItemStack(Items.WRITABLE_BOOK);
     private static final ItemStack PLAYERS = new ItemStack(Items.PLAYER_HEAD);
-    private static final ItemStack SETTINGS = new ItemStack(Items.COMPARATOR);
-    private static final ItemStack MEDIA = new ItemStack(Items.PAINTING);
 
     enum Setting {
         COLORS("Цветные имена"), AVATARS("Аватары"), REACTIONS("Реакции"),
@@ -41,10 +55,13 @@ final class ChatMenus {
         Setting(String label) { this.label = label; }
     }
 
-    private static final List<Setting> STYLE_OPTIONS = List.of(Setting.COLORS, Setting.AVATARS,
+    static final List<Setting> STYLE_OPTIONS = List.of(Setting.COLORS, Setting.AVATARS,
             Setting.REACTIONS, Setting.SPACED);
-    private static final List<Setting> MEDIA_OPTIONS = List.of(Setting.SERVER, Setting.GROUP,
+    static final List<Setting> MEDIA_OPTIONS = List.of(Setting.SERVER, Setting.GROUP,
             Setting.PERSONAL, Setting.CUSTOM, Setting.LARGE);
+    static final int CHAT_SCALE_MIN = 75, CHAT_SCALE_MAX = 150;
+    static final int STICKER_SCALE_MIN = 50, STICKER_SCALE_MAX = 200;
+    static final int SCALE_STEP = 25;
 
     enum Access {
         INVITE("По приглашению"), REQUEST("По заявке"), OPEN("Свободный");
@@ -79,62 +96,124 @@ final class ChatMenus {
     }
 
     private final List<Hit> hits = new ArrayList<>();
-    private final Set<Integer> selected = new LinkedHashSet<>();
-    private String[] players;
-    private String[] playerIds;
+    private final Map<String, PlayerOption> selected = new LinkedHashMap<>();
     private final Runnable close;
     private final Consumer<Group> saveGroup;
-    private EnumSet<Setting> settings = EnumSet.of(Setting.COLORS, Setting.REACTIONS, Setting.SERVER,
+    private final ChatPlayerPicker playerPicker;
+    private EnumSet<Setting> settings = EnumSet.of(Setting.COLORS, Setting.AVATARS, Setting.REACTIONS, Setting.SERVER,
             Setting.GROUP, Setting.PERSONAL);
-    private EnumSet<Setting> draft;
-    private EditBox name, search;
+    private int chatScale = 100, stickerScale = 200;
+    private EditBox name;
     private Access access;
-    private boolean fullHistory, editing, options, second, isOwner;
+    private boolean fullHistory, editing, second, isOwner;
     private MemberTab memberTab = MemberTab.MEMBERS;
     private List<Member> members = List.of();
     private List<JoinRequest> requests = List.of();
     private ManageActions manageActions;
-    private int icon, x, y, mouseX, mouseY, listScroll;
+    private int icon, x, y, w = MAX_WIDTH, h = MAX_HEIGHT, mouseX, mouseY, listScroll;
     private Font font;
 
-    ChatMenus(String[] players, Runnable close, Consumer<Group> saveGroup) {
-        this.players = players;
-        this.playerIds = new String[players.length];
+    ChatMenus(Runnable close,
+              Consumer<Group> saveGroup,
+              Function<String, CompletableFuture<JsonObject>> searchPlayers,
+              BooleanSupplier sessionCurrent,
+              Consumer<Throwable> searchErrorHandler) {
         this.close = close;
         this.saveGroup = saveGroup;
+        this.playerPicker = new ChatPlayerPicker(true, searchPlayers, sessionCurrent, searchErrorHandler, this::toggleSelected);
+        try {
+            if (Files.isRegularFile(SCALE_FILE)) {
+                var saved = JsonParser.parseString(Files.readString(SCALE_FILE)).getAsJsonObject();
+                if (saved.has("chatScale")) chatScale = Mth.clamp(saved.get("chatScale").getAsInt(), CHAT_SCALE_MIN, CHAT_SCALE_MAX);
+                if (saved.has("stickerScale")) stickerScale = Mth.clamp(saved.get("stickerScale").getAsInt(), STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+            }
+        } catch (IOException | RuntimeException error) {
+            LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось прочитать масштаб чата MediaChat.", error);
+        }
     }
 
-    void setPlayers(String[] names, String[] ids) {
-        players = names.clone();
-        playerIds = ids.clone();
+    private void toggleSelected(PlayerOption player) {
+        if (player == null || player.id().isEmpty()) return;
+        if (selected.remove(player.id()) == null) {
+            selected.put(player.id(), player);
+        }
     }
 
     List<String> selectedPlayerIds() {
-        return selected.stream().filter(index -> index >= 0 && index < playerIds.length)
-                .map(index -> playerIds[index]).toList();
+        return List.copyOf(selected.keySet());
+    }
+
+    void cancelPendingSearch() {
+        playerPicker.cancel();
     }
 
     boolean enabled(Setting setting) {
-        return (draft != null ? draft : settings).contains(setting);
+        return settings.contains(setting);
+    }
+
+    EnumSet<Setting> copySettings() {
+        return settings.clone();
+    }
+
+    float chatScale() { return chatScale / 100f; }
+
+    float stickerScale() { return stickerScale / 100f; }
+
+    int chatScalePercent() { return chatScale; }
+
+    int stickerScalePercent() { return stickerScale; }
+
+    int stickerSize(int base) {
+        return Math.max(1, Math.round(base * stickerScale()));
     }
 
     void allowCustom() { settings.add(Setting.CUSTOM); }
 
-    void openSettings(Font font) {
-        this.font = font;
-        options = true;
-        second = false;
-        draft = settings.clone();
-        hits.clear();
+    void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale) {
+        settings = nextSettings.isEmpty() ? EnumSet.noneOf(Setting.class) : EnumSet.copyOf(nextSettings);
+        int clampedChat = Mth.clamp(nextChatScale, CHAT_SCALE_MIN, CHAT_SCALE_MAX);
+        int clampedSticker = Mth.clamp(nextStickerScale, STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+        if (chatScale != clampedChat || stickerScale != clampedSticker) {
+            chatScale = clampedChat;
+            stickerScale = clampedSticker;
+            JsonObject saved = new JsonObject();
+            saved.addProperty("chatScale", chatScale);
+            saved.addProperty("stickerScale", stickerScale);
+            try {
+                Files.createDirectories(SCALE_FILE.getParent());
+                Files.writeString(SCALE_FILE, saved.toString());
+            } catch (IOException error) {
+                LoggerFactory.getLogger(ChatMenus.class).warn("Не удалось сохранить масштаб чата MediaChat.", error);
+            }
+        }
     }
 
-    private EditBox field(String hint, int limit) {
-        EditBox field = new EditBox(font, 0, 0, WIDTH - 28, 12, Component.literal(hint));
-        field.setMaxLength(limit);
+    private EditBox createNameField() {
+        EditBox field = new EditBox(font, 0, 0, w - 28, 12, Component.literal("Название"));
+        field.setMaxLength(48);
         field.setBordered(false);
+        field.setCanLoseFocus(true);
         field.setFocused(true);
-        field.setCanLoseFocus(false);
         return field;
+    }
+
+    private boolean isPickerVisible() {
+        return second && (!editing || (isOwner && memberTab == MemberTab.INVITE));
+    }
+
+    private void syncFocus() {
+        boolean nameEditable = !second && (!editing || isOwner);
+        boolean pickerActive = isPickerVisible();
+        if (name != null) name.setFocused(nameEditable);
+        playerPicker.setFocused(pickerActive);
+        if (pickerActive && !playerPicker.isOpen() && font != null) {
+            playerPicker.open(font, "@ник", currentMemberIds(), selected.keySet());
+        }
+    }
+
+    private Set<String> currentMemberIds() {
+        if (members.isEmpty()) return Set.of();
+        return members.stream().map(Member::userId).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     void openGroup(Font font, Group group) {
@@ -145,23 +224,23 @@ final class ChatMenus {
         members = List.of();
         requests = List.of();
         memberTab = MemberTab.MEMBERS;
-        options = second = false;
+        second = false;
         listScroll = 0;
-        name = field("Название", 48);
-        search = field("Поиск игрока", 24);
+        name = createNameField();
         selected.clear();
         icon = editing ? group.icon : 0;
         access = editing ? group.access : Access.INVITE;
         fullHistory = !editing || group.fullHistory;
         if (editing) {
             name.setValue(group.title);
-            selected.addAll(group.players);
         }
+        playerPicker.open(font, "@ник", Set.of(), selected.keySet());
+        syncFocus();
         hits.clear();
     }
 
     void openManageGroup(Font font, Group group, boolean owner, List<Member> currentMembers,
-                         List<JoinRequest> pendingRequests, ManageActions actions) {
+                         List<JoinRequest> pendingRequests, Set<String> memberIds, ManageActions actions) {
         this.font = font;
         editing = true;
         isOwner = owner;
@@ -169,309 +248,362 @@ final class ChatMenus {
         requests = List.copyOf(pendingRequests);
         manageActions = actions;
         memberTab = owner && !pendingRequests.isEmpty() ? MemberTab.REQUESTS : MemberTab.MEMBERS;
-        options = false;
+        second = false;
         listScroll = 0;
-        name = field("Название", 48);
-        search = field("Поиск игрока", 24);
+        name = createNameField();
         selected.clear();
         icon = group.icon;
         access = group.access;
         fullHistory = group.fullHistory;
         name.setValue(group.title);
+        playerPicker.open(font, "@ник", memberIds, selected.keySet());
+        syncFocus();
         hits.clear();
     }
 
-    void updateManageData(List<Member> currentMembers, List<JoinRequest> pendingRequests,
-                          String[] inviteNames, String[] inviteIds) {
+    void updateManageData(List<Member> currentMembers, List<JoinRequest> pendingRequests, Set<String> memberIds) {
         members = List.copyOf(currentMembers);
         requests = List.copyOf(pendingRequests);
-        setPlayers(inviteNames, inviteIds);
-        selected.clear();
-        listScroll = 0;
+        selected.keySet().removeIf(memberIds::contains);
+        playerPicker.setExcludedIds(memberIds);
     }
 
     void scroll(double vertical) {
-        if (options || !second) return;
+        if (isPickerVisible()) {
+            playerPicker.mouseScrolled(mouseX, mouseY, vertical);
+            return;
+        }
+        if (!second) return;
         listScroll = Math.max(0, listScroll - (int) Math.signum(vertical));
     }
 
     void cancel() {
-        draft = null;
+        playerPicker.cancel();
         hits.clear();
         close.run();
     }
 
     private void confirm() {
-        if (options) {
-            settings = draft;
-        } else if (editing && !isOwner) {
+        if (editing && !isOwner) {
             cancel();
             return;
-        } else {
-            if (name.getValue().isBlank()) return;
-            saveGroup.accept(new Group(name.getValue().strip(), icon, access, fullHistory, selected));
         }
+        if (name.getValue().isBlank()) return;
+        saveGroup.accept(new Group(name.getValue().strip(), icon, access, fullHistory, Set.of()));
         cancel();
     }
 
-    private boolean target(int left, int top, int w, int h, Runnable action) {
-        Hit hit = new Hit(left, top, w, h, action);
+    private void switchTab(boolean toMembers) {
+        second = toMembers;
+        listScroll = 0;
+        syncFocus();
+    }
+
+    private void switchMemberTab(MemberTab tab) {
+        memberTab = tab;
+        listScroll = 0;
+        syncFocus();
+    }
+
+    private boolean target(int left, int top, int bw, int bh, Runnable action) {
+        Hit hit = new Hit(left, top, bw, bh, action);
         hits.add(hit);
         return hit.contains(mouseX, mouseY);
     }
 
-    private void action(GuiGraphics g, int left, int top, int w, String label, int color, Runnable run) {
-        button(g, left, top, w, 19, target(left, top, w, 19, run));
-        g.drawCenteredString(font, label, left + w / 2, top + 6, color);
+    private void action(GuiGraphics g, int left, int top, int bw, String label, int color, boolean accent, Runnable run) {
+        boolean hover = target(left, top, bw, 18, run);
+        drawGlassButton(g, font, left, top, bw, 18, label, color, hover, true, accent);
     }
 
-    private void smallAction(GuiGraphics g, int left, int top, int w, int h, String label, int color, Runnable run) {
-        button(g, left, top, w, h, target(left, top, w, h, run));
-        g.drawCenteredString(font, label, left + w / 2, top + (h - 8) / 2, color);
+    private void smallAction(GuiGraphics g, int left, int top, int bw, int bh, String label, int color, boolean accent, Runnable run) {
+        boolean hover = target(left, top, bw, bh, run);
+        drawGlassButton(g, font, left, top, bw, bh, label, color, hover, true, accent);
     }
 
     void draw(GuiGraphics g, int width, int height, int right, int bottom, int mx, int my, float tick) {
-        boolean beside = right + WIDTH + 8 <= width;
-        x = beside ? right + 4 : (width - WIDTH) / 2;
-        y = beside ? Mth.clamp(bottom - HEIGHT, 3, height - HEIGHT - 3) : (height - HEIGHT) / 2;
+        w = Mth.clamp(width - 8, MIN_WIDTH, MAX_WIDTH);
+        h = Mth.clamp(height - 6, MIN_HEIGHT, MAX_HEIGHT);
+        boolean beside = right + w + 8 <= width;
+        x = beside ? right + 4 : (width - w) / 2;
+        y = beside ? Mth.clamp(bottom - h, 3, height - h - 3) : (height - h) / 2;
         mouseX = mx;
         mouseY = my;
         hits.clear();
-        if (!beside) g.fill(0, 0, width, height, 0x90000000);
-        frame(g, x, y + 21, WIDTH, HEIGHT - 21);
-        tab(g, false, options ? "Оформление" : editing ? "Группа" : "Новая группа", options ? SETTINGS : BOOK);
-        String secondLabel = options ? "Медиа"
-                : editing && isOwner && !requests.isEmpty() ? "Люди (" + requests.size() + ")" : "Участники";
-        tab(g, true, secondLabel, options ? MEDIA : PLAYERS);
-        action(g, x + WIDTH - 21, y + 2, 20, "×", -1, this::cancel);
-        if (options) drawSettings(g);
-        else if (second) drawMembers(g, tick);
+
+        if (isPickerVisible()) playerPicker.tick();
+
+        if (!beside) g.fill(0, 0, width, height, MODAL_SCRIM);
+        drawModalFrame(g, x, y, w, h);
+
+        int tabY = y + 5;
+        int tab1W = Math.min(104, (w - 38) / 2);
+        int tab2W = Math.min(118, w - tab1W - 38);
+        drawTab(g, false, x + 7, tabY, tab1W, editing ? "Группа" : "Новая группа", BOOK);
+        String secondLabel = editing && isOwner && !requests.isEmpty() ? "Люди (" + requests.size() + ")" : "Участники";
+        drawTab(g, true, x + 10 + tab1W, tabY, tab2W, secondLabel, PLAYERS);
+
+        boolean closeHover = target(x + w - 23, tabY + 1, 17, 17, this::cancel);
+        closeButton(g, x + w - 23, tabY + 1, 17, closeHover);
+
+        g.hLine(x + 6, x + w - 7, y + 26, 0x669da7b7);
+
+        if (second) drawMembers(g, tick);
         else drawGroup(g, tick);
-        g.hLine(x + 8, x + WIDTH - 9, y + 159, 0xff777777);
-        g.hLine(x + 8, x + WIDTH - 9, y + 160, -1);
-        action(g, x + 8, y + 165, 88, editing && !isOwner ? "Закрыть" : "Отмена", -1, this::cancel);
-        String label = options ? "Готово" : editing ? (isOwner ? "Сохранить" : "Готово") : "Создать группу";
-        if (!options && isOwner && name.getValue().isBlank()) {
-            g.blitSprite(ResourceLocation.withDefaultNamespace("widget/button_disabled"), x + 99, y + 165, 135, 19);
-            g.drawCenteredString(font, label, x + 166, y + 171, 0xaaaaaa);
-        } else action(g, x + 99, y + 165, 135, label, -1, this::confirm);
+
+        int footerLineY = y + h - 29;
+        g.hLine(x + 6, x + w - 7, footerLineY, 0x669da7b7);
+        int footerY = y + h - 24;
+        int cancelW = 84;
+        int confirmX = x + 7 + cancelW + 5;
+        int confirmW = x + w - 7 - confirmX;
+        action(g, x + 7, footerY, cancelW, editing && !isOwner ? "Закрыть" : "Отмена", TEXT_WHITE, false, this::cancel);
+        String label = editing ? (isOwner ? "Сохранить" : "Готово") : "Создать группу";
+        boolean canConfirm = !(isOwner && name.getValue().isBlank());
+        if (!canConfirm) {
+            drawGlassButton(g, font, confirmX, footerY, confirmW, 18, label, TEXT_WHITE, false, false, true);
+        } else {
+            action(g, confirmX, footerY, confirmW, label, TEXT_WHITE, true, this::confirm);
+        }
     }
 
-    private void tab(GuiGraphics g, boolean other, String label, ItemStack item) {
-        int left = x + (other ? 108 : 0);
-        boolean hover = target(left, y, 108, 23, () -> {
-            second = other;
-            listScroll = 0;
-        });
-        tabBackground(g, left, y, 109, second == other, !other, hover);
-        g.renderItem(item, left + 6, y + 4);
-        g.drawString(font, font.plainSubstrByWidth(label, 78), left + 26, y + 9, second == other ? TEXT : -1, second != other);
+    private void drawTab(GuiGraphics g, boolean other, int left, int top, int tabW, String label, ItemStack item) {
+        boolean active = second == other;
+        boolean hover = target(left, top, tabW, 19, () -> switchTab(other));
+        int fill = active ? 0xe8355059 : hover ? 0xd8354252 : 0xc81d242e;
+        int border = active ? 0xbb7be088 : hover ? 0xb0a9b9ca : 0x668b99ab;
+        g.fill(left + 1, top + 1, left + tabW - 1, top + 18, fill);
+        g.renderOutline(left, top, tabW, 19, border);
+        g.renderItem(item, left + 3, top + 1);
+        g.drawString(font, font.plainSubstrByWidth(label, tabW - 24), left + 21, top + 6, active ? TEXT_WHITE : TEXT_MUTED, false);
     }
 
-    private void drawField(GuiGraphics g, EditBox field, int top, String hint, float tick) {
-        slot(g, x + 8, top, WIDTH - 16, 18, 0xff101010);
-        field.setPosition(x + 13, top + 5);
-        field.setSuggestion(field.getValue().isEmpty() ? " " + hint : null);
-        field.render(g, mouseX, mouseY, tick);
+    private void drawNameField(GuiGraphics g, int top, float tick) {
+        int fx = x + 8, fw = w - 16;
+        glassSlot(g, fx, top, fw, 18, FIELD_FILL);
+        if (name.isFocused()) g.renderOutline(fx, top, fw, 18, 0xaa7be088);
+        name.setPosition(fx + 5, top + 5);
+        name.setWidth(fw - 10);
+        name.setSuggestion(name.getValue().isEmpty() ? "Название группы" : null);
+        name.render(g, mouseX, mouseY, tick);
     }
 
     private void drawGroup(GuiGraphics g, float tick) {
+        int contentTop = y + 32;
         if (editing) {
-            g.drawString(font, "Название", x + 9, y + 30, TEXT, false);
+            g.drawString(font, "Название", x + 9, contentTop, TEXT_MUTED, false);
             String total = "Участников: " + members.size();
-            g.drawString(font, total, x + WIDTH - 9 - font.width(total), y + 30, TEXT, false);
+            g.drawString(font, total, x + w - 9 - font.width(total), contentTop, TEXT_MUTED, false);
             if (isOwner) {
-                drawField(g, name, y + 41, "Название группы", tick);
+                drawNameField(g, contentTop + 12, tick);
             } else {
-                slot(g, x + 8, y + 41, WIDTH - 16, 18, 0xff3a3a3a);
-                g.drawString(font, font.plainSubstrByWidth(name.getValue(), WIDTH - 26), x + 13, y + 46, -1, false);
+                glassSlot(g, x + 8, contentTop + 12, w - 16, 18, 0xd0232b36);
+                g.drawString(font, font.plainSubstrByWidth(name.getValue(), w - 26), x + 13, contentTop + 17, TEXT_WHITE, false);
             }
-            g.drawString(font, "Вступление", x + 9, y + 73, TEXT, false);
+            int row1Y = contentTop + 40;
+            int btnX = x + 86;
+            int btnW = w - 94;
+            g.drawString(font, "Вступление", x + 9, row1Y + 5, TEXT_MUTED, false);
             if (isOwner) {
-                action(g, x + 90, y + 67, 144, access.label, -1,
+                action(g, btnX, row1Y, btnW, access.label, TEXT_WHITE, false,
                         () -> access = Access.values()[(access.ordinal() + 1) % Access.values().length]);
             } else {
-                slot(g, x + 90, y + 67, 144, 19, 0xff3a3a3a);
-                g.drawCenteredString(font, access.label, x + 162, y + 73, -1);
+                glassSlot(g, btnX, row1Y, btnW, 18, 0xd0232b36);
+                g.drawCenteredString(font, access.label, btnX + btnW / 2, row1Y + 5, TEXT_WHITE);
             }
-            g.drawString(font, "История", x + 9, y + 99, TEXT, false);
+            int row2Y = row1Y + 25;
+            g.drawString(font, "История", x + 9, row2Y + 5, TEXT_MUTED, false);
             String histLabel = fullHistory ? "Вся переписка" : "С момента вступления";
             if (isOwner) {
-                action(g, x + 90, y + 93, 144, histLabel, -1, () -> fullHistory = !fullHistory);
+                action(g, btnX, row2Y, btnW, histLabel, TEXT_WHITE, false, () -> fullHistory = !fullHistory);
             } else {
-                slot(g, x + 90, y + 93, 144, 19, 0xff3a3a3a);
-                g.drawCenteredString(font, histLabel, x + 162, y + 99, -1);
+                glassSlot(g, btnX, row2Y, btnW, 18, 0xd0232b36);
+                g.drawCenteredString(font, histLabel, btnX + btnW / 2, row2Y + 5, TEXT_WHITE);
             }
             if (manageActions != null) {
-                action(g, x + 8, y + 128, WIDTH - 16, "Выйти из группы", 0xffffaaaa, () -> {
+                action(g, x + 8, row2Y + 33, w - 16, "Выйти из группы", 0xffffaaaa, false, () -> {
                     manageActions.leave().run();
                     cancel();
                 });
             }
             return;
         }
-        g.drawString(font, "Название", x + 9, y + 30, TEXT, false);
+        g.drawString(font, "Название", x + 9, contentTop, TEXT_MUTED, false);
         String total = "Игроков: " + (selected.size() + 1);
-        g.drawString(font, total, x + WIDTH - 9 - font.width(total), y + 30, TEXT, false);
-        drawField(g, name, y + 41, "Название группы", tick);
-        g.drawString(font, "Значок группы", x + 9, y + 65, TEXT, false);
+        g.drawString(font, total, x + w - 9 - font.width(total), contentTop, TEXT_GOLD, false);
+        drawNameField(g, contentTop + 12, tick);
+
+        int iconLabelY = contentTop + 36;
+        g.drawString(font, "Значок группы", x + 9, iconLabelY, TEXT_MUTED, false);
+        int iconRowY = iconLabelY + 12;
+        int cellSize = 24;
+        int totalIconsW = ICONS.size() * cellSize + (ICONS.size() - 1) * 2;
+        int startX = x + Math.max(8, (w - totalIconsW) / 2);
+        int step = (w - 16) / ICONS.size();
         for (int i = 0; i < ICONS.size(); i++) {
-            int index = i, left = x + 9 + i * 25;
-            boolean hover = target(left, y + 77, 24, 24, () -> icon = index);
-            slot(g, left, y + 77, 24, 24, icon == i ? 0xff555555 : 0xff8b8b8b);
-            if (icon == i) g.renderOutline(left + 1, y + 78, 22, 22, 0xffffe586);
-            g.renderItem(ICONS.get(i), left + 4, y + 81);
-            if (hover) g.fill(left + 1, y + 78, left + 23, y + 100, 0x55ffffff);
+            int index = i;
+            int left = totalIconsW <= w - 16 ? startX + i * (cellSize + 2) : x + 8 + i * step;
+            int size = Math.min(cellSize, Math.max(20, step - 1));
+            boolean hover = target(left, iconRowY, size, size, () -> icon = index);
+            glassSlot(g, left, iconRowY, size, size, icon == i ? 0xe8355059 : hover ? 0xd8354252 : 0xc81e2631);
+            if (icon == i) g.renderOutline(left, iconRowY, size, size, 0xffffcf76);
+            g.renderItem(ICONS.get(i), left + (size - 16) / 2, iconRowY + (size - 16) / 2);
         }
-        g.drawString(font, "Вступление", x + 9, y + 113, TEXT, false);
-        action(g, x + 90, y + 107, 144, access.label, -1,
+
+        int btnX = x + 86;
+        int btnW = w - 94;
+        int row1Y = iconRowY + 32;
+        g.drawString(font, "Вступление", x + 9, row1Y + 5, TEXT_MUTED, false);
+        action(g, btnX, row1Y, btnW, access.label, TEXT_WHITE, false,
                 () -> access = Access.values()[(access.ordinal() + 1) % Access.values().length]);
-        g.drawString(font, "История", x + 9, y + 137, TEXT, false);
-        action(g, x + 90, y + 131, 144, fullHistory ? "Вся переписка" : "С момента вступления",
-                -1, () -> fullHistory = !fullHistory);
+        int row2Y = row1Y + 24;
+        g.drawString(font, "История", x + 9, row2Y + 5, TEXT_MUTED, false);
+        action(g, btnX, row2Y, btnW, fullHistory ? "Вся переписка" : "С момента вступления",
+                TEXT_WHITE, false, () -> fullHistory = !fullHistory);
     }
 
     private void drawMembers(GuiGraphics g, float tick) {
+        int contentBottom = y + h - 32;
         if (!editing) {
-            drawInvitePicker(g, y + 29, y + 66, 3, tick, false);
+            drawLivePickerSection(g, y + 31, contentBottom, tick, false);
             return;
         }
-        int barY = y + 27;
+        int barY = y + 30;
         if (isOwner) {
-            smallAction(g, x + 8, barY, 74, 17, "Состав (" + members.size() + ")",
-                    memberTab == MemberTab.MEMBERS ? 0xffff55 : -1, () -> {
-                        memberTab = MemberTab.MEMBERS;
-                        listScroll = 0;
-                    });
-            smallAction(g, x + 84, barY, 74, 17, "Заявки (" + requests.size() + ")",
-                    memberTab == MemberTab.REQUESTS ? 0xffff55 : -1, () -> {
-                        memberTab = MemberTab.REQUESTS;
-                        listScroll = 0;
-                    });
-            smallAction(g, x + 160, barY, 74, 17, "Пригласить",
-                    memberTab == MemberTab.INVITE ? 0xffff55 : -1, () -> {
-                        memberTab = MemberTab.INVITE;
-                        listScroll = 0;
-                    });
+            int gap = 3;
+            int bw = (w - 16 - gap * 2) / 3;
+            smallAction(g, x + 8, barY, bw, 17, "Состав (" + members.size() + ")",
+                    memberTab == MemberTab.MEMBERS ? TEXT_GOLD : TEXT_WHITE,
+                    memberTab == MemberTab.MEMBERS, () -> switchMemberTab(MemberTab.MEMBERS));
+            smallAction(g, x + 8 + bw + gap, barY, bw, 17, "Заявки (" + requests.size() + ")",
+                    memberTab == MemberTab.REQUESTS ? TEXT_GOLD : TEXT_WHITE,
+                    memberTab == MemberTab.REQUESTS, () -> switchMemberTab(MemberTab.REQUESTS));
+            int lastX = x + 8 + (bw + gap) * 2;
+            smallAction(g, lastX, barY, x + w - 8 - lastX, 17, "Пригласить",
+                    memberTab == MemberTab.INVITE ? TEXT_GOLD : TEXT_WHITE,
+                    memberTab == MemberTab.INVITE, () -> switchMemberTab(MemberTab.INVITE));
         } else {
-            g.drawString(font, "Участники: " + members.size(), x + 9, barY + 5, TEXT, false);
+            g.drawString(font, "Участники: " + members.size(), x + 9, barY + 4, TEXT_MUTED, false);
         }
+        int bodyY = y + 51;
         if (memberTab == MemberTab.REQUESTS && isOwner) {
-            drawRequestsList(g, y + 48);
+            drawRequestsList(g, bodyY, contentBottom);
         } else if (memberTab == MemberTab.INVITE && isOwner) {
-            drawInvitePicker(g, y + 48, y + 83, 2, tick, true);
+            drawLivePickerSection(g, bodyY, contentBottom, tick, true);
         } else {
-            drawCurrentMembers(g, y + 48);
+            drawCurrentMembers(g, bodyY, contentBottom);
         }
     }
 
-    private void drawCurrentMembers(GuiGraphics g, int startY) {
-        int maxRows = 4;
+    private void drawCurrentMembers(GuiGraphics g, int startY, int contentBottom) {
+        int rowStep = 26;
+        int maxRows = Math.max(1, (contentBottom - startY) / rowStep);
         int limit = Math.max(0, members.size() - maxRows);
         listScroll = Mth.clamp(listScroll, 0, limit);
         if (members.isEmpty()) {
-            g.drawString(font, "Нет участников", x + 9, startY + 6, TEXT, false);
+            glassSlot(g, x + 8, startY, w - 16, Math.max(28, contentBottom - startY), 0xd8131921);
+            g.drawCenteredString(font, "Нет участников", x + w / 2, startY + 14, TEXT_MUTED);
             return;
         }
         int row = startY;
         for (int i = listScroll; i < Math.min(members.size(), listScroll + maxRows); i++) {
             Member member = members.get(i);
-            slot(g, x + 8, row, WIDTH - 16, 24, 0xff444444);
+            glassSlot(g, x + 8, row, w - 16, 24, ROW_FILL);
             String label = member.owner() ? member.name() + " (владелец)" : member.name();
-            int maxW = WIDTH - (isOwner && !member.owner() ? 78 : 28);
-            g.drawString(font, font.plainSubstrByWidth(label, maxW), x + 14, row + 8, member.owner() ? 0xffff99 : -1, false);
+            int maxW = w - (isOwner && !member.owner() ? 78 : 28);
+            g.drawString(font, font.plainSubstrByWidth(label, maxW), x + 14, row + 8, member.owner() ? TEXT_GOLD : TEXT_WHITE, false);
             if (isOwner && !member.owner() && manageActions != null) {
                 String uid = member.userId();
-                smallAction(g, x + WIDTH - 60, row + 3, 50, 18, "Убрать", 0xffffaaaa,
+                smallAction(g, x + w - 60, row + 3, 50, 18, "Убрать", 0xffffaaaa, false,
                         () -> manageActions.remove().accept(uid));
             }
-            row += 26;
+            row += rowStep;
         }
     }
 
-    private void drawRequestsList(GuiGraphics g, int startY) {
-        int maxRows = 4;
+    private void drawRequestsList(GuiGraphics g, int startY, int contentBottom) {
+        int rowStep = 26;
+        int maxRows = Math.max(1, (contentBottom - startY) / rowStep);
         int limit = Math.max(0, requests.size() - maxRows);
         listScroll = Mth.clamp(listScroll, 0, limit);
         if (requests.isEmpty()) {
-            g.drawString(font, "Новых заявок нет", x + 9, startY + 6, TEXT, false);
+            glassSlot(g, x + 8, startY, w - 16, Math.max(28, contentBottom - startY), 0xd8131921);
+            g.drawCenteredString(font, "Новых заявок нет", x + w / 2, startY + 14, TEXT_MUTED);
             return;
         }
         int row = startY;
         for (int i = listScroll; i < Math.min(requests.size(), listScroll + maxRows); i++) {
             JoinRequest req = requests.get(i);
-            slot(g, x + 8, row, WIDTH - 16, 24, 0xff444444);
-            g.drawString(font, font.plainSubstrByWidth(req.name(), WIDTH - 122), x + 14, row + 8, -1, false);
+            glassSlot(g, x + 8, row, w - 16, 24, ROW_FILL);
+            g.drawString(font, font.plainSubstrByWidth(req.name(), w - 122), x + 14, row + 8, TEXT_WHITE, false);
             if (manageActions != null) {
                 String uid = req.userId();
-                smallAction(g, x + WIDTH - 104, row + 3, 54, 18, "Принять", 0xffa5ff88,
+                smallAction(g, x + w - 104, row + 3, 54, 18, "Принять", ONLINE_COLOR, true,
                         () -> manageActions.approve().accept(uid));
-                smallAction(g, x + WIDTH - 48, row + 3, 38, 18, "Откл.", 0xffffaaaa,
+                smallAction(g, x + w - 48, row + 3, 38, 18, "Откл.", 0xffffaaaa, false,
                         () -> manageActions.reject().accept(uid));
             }
-            row += 26;
+            row += rowStep;
         }
     }
 
-    private void drawInvitePicker(GuiGraphics g, int searchY, int listY, int maxRows, float tick, boolean showInviteBtn) {
-        drawField(g, search, searchY, "Поиск игрока", tick);
-        g.drawString(font, "Выбрано: " + selected.size(), x + 9, searchY + 23, TEXT, false);
+    private void drawLivePickerSection(GuiGraphics g, int searchY, int contentBottom, float tick, boolean showInviteBtn) {
+        playerPicker.setSelectedIds(selected.keySet());
+        playerPicker.drawSearchField(g, font, x + 8, searchY, w - 16, 18, mouseX, mouseY, tick, "@ник");
+
+        int metaY = searchY + 22;
+        String countText = "Выбрано: " + selected.size();
+        g.drawString(font, countText, x + 9, metaY + 3, selected.isEmpty() ? TEXT_MUTED : ONLINE_COLOR, false);
+
+        int rightCursor = x + w - 8;
         if (showInviteBtn && !selected.isEmpty() && manageActions != null) {
-            smallAction(g, x + WIDTH - 94, searchY + 19, 86, 15, "Пригласить (" + selected.size() + ")", 0xffa5ff88,
-                    () -> manageActions.invite().accept(selectedPlayerIds()));
+            String inviteLabel = "Пригласить (" + selected.size() + ")";
+            int btnW = Math.max(84, font.width(inviteLabel) + 12);
+            smallAction(g, rightCursor - btnW, metaY - 1, btnW, 15, inviteLabel,
+                    TEXT_WHITE, true, () -> manageActions.invite().accept(selectedPlayerIds()));
+            rightCursor -= btnW + 4;
+        } else if (!selected.isEmpty()) {
+            int clearW = 54;
+            smallAction(g, rightCursor - clearW, metaY - 1, clearW, 15, "Сбросить", TEXT_MUTED, false, selected::clear);
+            rightCursor -= clearW + 4;
         }
-        String query = search.getValue().strip().toLowerCase(Locale.ROOT);
-        List<Integer> matches = new ArrayList<>();
-        for (int i = 0; i < players.length; i++) {
-            if (players[i].toLowerCase(Locale.ROOT).contains(query)) matches.add(i);
+
+        String status = playerPicker.statusSummary();
+        if (!status.isEmpty() && status.endsWith("...")) {
+            int leftEdge = x + 14 + font.width(countText);
+            int maxStatusW = Math.max(0, rightCursor - leftEdge);
+            if (maxStatusW >= 32) {
+                String clipped = font.plainSubstrByWidth(status, maxStatusW);
+                g.drawString(font, clipped, rightCursor - font.width(clipped), metaY + 3, TEXT_MUTED, false);
+            }
         }
-        int limit = Math.max(0, matches.size() - maxRows);
-        listScroll = Mth.clamp(listScroll, 0, limit);
-        if (matches.isEmpty()) {
-            g.drawString(font, "Игрок не найден", x + 9, listY + 5, TEXT, false);
+
+        int listY = searchY + 39;
+        int summaryReserve = (!showInviteBtn && !selected.isEmpty() && contentBottom - listY >= 110) ? 13 : 0;
+        int availableH = Math.max(ROW_HEIGHT, contentBottom - listY - summaryReserve);
+        int maxRows = Mth.clamp((availableH + ROW_GAP) / ROW_STEP, 1, 4);
+        playerPicker.drawList(g, font, Minecraft.getInstance(), x + 8, listY, w - 16, maxRows, mouseX, mouseY);
+
+        if (summaryReserve > 0) {
+            int sy = listY + maxRows * ROW_STEP + 2;
+            String names = selected.values().stream()
+                    .map(PlayerOption::displayName)
+                    .collect(java.util.stream.Collectors.joining(", "));
+            g.drawString(font, font.plainSubstrByWidth("Выбраны: " + names, w - 18), x + 9, sy, TEXT_MUTED, false);
+        }
+    }
+
+    void click(double mx, double my, int button) {
+        if (button != 0) return;
+        if (!second && (!editing || isOwner) && name.mouseClicked(mx, my, 0)) {
+            name.setFocused(true);
+            playerPicker.setFocused(false);
             return;
         }
-        int row = listY;
-        int rowH = showInviteBtn ? 24 : 28;
-        for (int k = listScroll; k < Math.min(matches.size(), listScroll + maxRows); k++) {
-            int id = matches.get(k);
-            boolean checked = selected.contains(id);
-            boolean hover = target(x + 8, row, WIDTH - 16, rowH, () -> {
-                if (!selected.add(id)) selected.remove(id);
-            });
-            button(g, x + 8, row, WIDTH - 16, rowH, hover);
-            if (!showInviteBtn) {
-                slot(g, x + 13, row + 4, 20, 20, 0xff444444);
-                sprite(g, "avatar" + (id % 3), x + 15, row + 6, 16, 16);
-                g.drawString(font, font.plainSubstrByWidth(players[id], WIDTH - 80), x + 39, row + 10, checked ? 0xffff55 : -1);
-                slot(g, x + WIDTH - 31, row + 6, 16, 16, 0xff363636);
-                if (checked) g.drawCenteredString(font, "✔", x + WIDTH - 23, row + 10, 0xff98ff74);
-            } else {
-                g.drawString(font, font.plainSubstrByWidth(players[id], WIDTH - 54), x + 14, row + 8, checked ? 0xffff55 : -1);
-                slot(g, x + WIDTH - 31, row + 4, 16, 16, 0xff363636);
-                if (checked) g.drawCenteredString(font, "✔", x + WIDTH - 23, row + 8, 0xff98ff74);
-            }
-            row += rowH + 1;
+        if (isPickerVisible() && playerPicker.mouseClicked(mx, my, 0)) {
+            if (name != null) name.setFocused(false);
+            return;
         }
-    }
-
-    private void drawSettings(GuiGraphics g) {
-        int top = y + 31;
-        for (Setting setting : second ? MEDIA_OPTIONS : STYLE_OPTIONS) {
-            boolean on = draft.contains(setting);
-            g.drawString(font, setting.label, x + 9, top + 6, TEXT, false);
-            action(g, x + WIDTH - 70, top, 62, on ? "Вкл" : "Выкл",
-                    on ? 0xffa5ff88 : 0xfff0f0f0, () -> {
-                        if (!draft.add(setting)) draft.remove(setting);
-                    });
-            top += 25;
-        }
-        if (!second) g.drawString(font, "Предпросмотр в чате", x + 9, top + 6, TEXT, false);
-    }
-
-    void click(double mx, double my) {
-        if (!options && !second && (!editing || isOwner) && name.mouseClicked(mx, my, 0)) return;
-        if (!options && second && (!editing || (isOwner && memberTab == MemberTab.INVITE)) && search.mouseClicked(mx, my, 0)) return;
         for (Hit hit : hits) {
             if (hit.contains(mx, my)) {
                 hit.action.run();
@@ -480,20 +612,46 @@ final class ChatMenus {
         }
     }
 
+    boolean mouseDragged(double mx, double my) {
+        return isPickerVisible() && playerPicker.mouseDragged(mx, my);
+    }
+
+    void mouseReleased() {
+        playerPicker.mouseReleased();
+    }
+
     boolean key(int key, int scan, int mods) {
+        if (key == GLFW.GLFW_KEY_TAB) {
+            if (!editing || isOwner) {
+                switchTab(!second);
+                return true;
+            }
+        }
+        if (isPickerVisible()) {
+            if ((key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) && (mods & GLFW.GLFW_MOD_CONTROL) != 0) {
+                if (!editing) {
+                    confirm();
+                    return true;
+                }
+                if (!selected.isEmpty() && manageActions != null) {
+                    manageActions.invite().accept(selectedPlayerIds());
+                    return true;
+                }
+            }
+            return playerPicker.keyPressed(key, scan, mods);
+        }
         if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
-            if (!options && !second && !editing) second = true;
+            if (!second && !editing) switchTab(true);
             else confirm();
             return true;
         }
-        if (!options && !second && (!editing || isOwner)) return name.keyPressed(key, scan, mods);
-        if (!options && second && (!editing || (isOwner && memberTab == MemberTab.INVITE))) return search.keyPressed(key, scan, mods);
+        if (!second && (!editing || isOwner)) return name.keyPressed(key, scan, mods);
         return false;
     }
 
     boolean type(char c, int mods) {
-        if (!options && !second && (!editing || isOwner)) return name.charTyped(c, mods);
-        if (!options && second && (!editing || (isOwner && memberTab == MemberTab.INVITE))) return search.charTyped(c, mods);
+        if (!second && (!editing || isOwner)) return name.charTyped(c, mods);
+        if (isPickerVisible()) return playerPicker.charTyped(c, mods);
         return false;
     }
 }

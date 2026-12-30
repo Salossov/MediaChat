@@ -197,7 +197,9 @@ public final class GameMixedLogin {
         static ResolvedProfile parse(JsonObject result) {
             UUID id = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("id")));
             UUID profileId = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("profileId")));
-            String name = GameApi.string(result.get("name"));
+            String name = result.has("minecraftName") && !result.get("minecraftName").isJsonNull()
+                    ? GameApi.string(result.get("minecraftName"))
+                    : GameApi.string(result.get("name"));
             if (!GamePolicy.isValidGameProfileName(name)) {
                 throw new IllegalArgumentException("Invalid Minecraft profile name");
             }

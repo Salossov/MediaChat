@@ -4,6 +4,8 @@ import com.google.gson.JsonObject;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import io.netty.util.AttributeKey;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -33,6 +35,7 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.configuration.ICustomConfigurationTask;
 import net.neoforged.neoforge.network.event.RegisterConfigurationTasksEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
+import net.neoforged.neoforge.server.permission.PermissionAPI;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,6 +56,8 @@ public final class GameAccess {
     private static final String CHAT_MODERATE = "chat.moderate";
     private static final Component CHAT_DENIED = Component.literal("MediaChat: требуется право chat.send.");
     private static final Component TIMED_OUT = Component.literal("MediaChat: время проверки истекло.");
+    private static MinecraftServer catalogueServer;
+    private static long nextCatalogueAttempt = System.nanoTime();
 
     private GameAccess() {
     }
@@ -60,6 +65,8 @@ public final class GameAccess {
     @SubscribeEvent
     public static void onServerStopping(ServerStoppingEvent event) {
         drainPendingArchives(event.getServer(), false);
+        if (catalogueServer == event.getServer()) catalogueServer = null;
+        nextCatalogueAttempt = System.nanoTime();
     }
 
     static void configure(RegisterConfigurationTasksEvent event) {
@@ -210,6 +217,14 @@ public final class GameAccess {
         drainPendingArchives(server, true);
         if (server.getTickCount() % 20 != 0) return;
         long now = System.nanoTime();
+        if (MinecraftPermissions.active() && catalogueServer != server && now - nextCatalogueAttempt >= 0) {
+            nextCatalogueAttempt = now + TimeUnit.SECONDS.toNanos(30);
+            GameApi.post("/api/game/permissions/nodes", MinecraftPermissions.catalogue(), SERVER_KEY)
+                    .whenComplete((result, error) -> server.execute(() -> {
+                        if (error == null) catalogueServer = server;
+                        else LOGGER.warn("MediaChat: каталог прав NeoForge пока не отправлен.", error);
+                    }));
+        }
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             Session session = session(player);
             if (session == null || session.refreshing || now - session.nextRefresh < 0) continue;
@@ -229,7 +244,9 @@ public final class GameAccess {
                                 return;
                             }
                             String previousName = session.account.displayName();
+                            boolean commandPermissionsChanged = !session.account.minecraftPermissions().equals(account.minecraftPermissions());
                             session.update(account, System.nanoTime());
+                            if (commandPermissionsChanged && MinecraftPermissions.active()) server.getCommands().sendCommands(player);
                             if (!previousName.equals(account.displayName())
                                     && server.getPlayerList().getPlayer(player.getUUID()) == player) {
                                 player.refreshDisplayName();
@@ -296,6 +313,10 @@ public final class GameAccess {
             player.sendSystemMessage(Component.literal("MediaChat: нет актуального сеанса."));
             return 0;
         }
+        if (MinecraftPermissions.active() && !PermissionAPI.getPermission(player, MinecraftPermissions.CHECK_COMMAND)) {
+            player.sendSystemMessage(Component.literal("MediaChat: требуется право mediachat.command.check."));
+            return 0;
+        }
         long now = System.nanoTime();
         if (session.checking || now - session.nextCheck < 0) return 0;
         session.checking = true;
@@ -341,6 +362,13 @@ public final class GameAccess {
         return player.connection.getConnection().channel().attr(SESSION).get();
     }
 
+    static Boolean minecraftPermission(ServerPlayer player, String node) {
+        if (!isEnabled(player.server)) return null;
+        Session session = player.connection == null ? null : session(player);
+        if (session == null || !session.isFresh()) return false;
+        return session.account.minecraftPermissions().get(node);
+    }
+
     private static boolean blocksChat(ServerPlayer player) {
         if (!isEnabled(player.server)) return false;
         Session session = session(player);
@@ -369,8 +397,8 @@ public final class GameAccess {
 
     private static final class Session {
         final String connectionId;
-        Account account;
-        long expires;
+        volatile Account account;
+        volatile long expires;
         long nextRefresh;
         long nextCheck;
         boolean refreshing;
@@ -394,12 +422,26 @@ public final class GameAccess {
         }
     }
 
-    private record Account(UUID id, String displayName, Set<String> permissions, Set<String> roleIds) {
+    private record Account(UUID id, String displayName, Set<String> permissions, Set<String> roleIds,
+                           Map<String, Boolean> minecraftPermissions) {
         static Account parse(JsonObject result) {
             UUID uuid = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("id")));
             String displayName = GamePolicy.sanitizeDisplayName(GameApi.string(result.get("name")));
             return new Account(uuid, displayName,
-                    readStrings(result, "permissions"), readStrings(result, "roleIds"));
+                    readStrings(result, "permissions"), readStrings(result, "roleIds"), readMinecraftPermissions(result));
+        }
+
+        private static Map<String, Boolean> readMinecraftPermissions(JsonObject result) {
+            var permissions = result.getAsJsonObject("minecraftPermissions");
+            if (permissions == null) return Map.of();
+            Map<String, Boolean> decisions = new HashMap<>();
+            permissions.entrySet().forEach(entry -> {
+                var value = entry.getValue();
+                if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean()) {
+                    decisions.put(entry.getKey(), value.getAsBoolean());
+                }
+            });
+            return Map.copyOf(decisions);
         }
 
         private static Set<String> readStrings(JsonObject result, String field) {

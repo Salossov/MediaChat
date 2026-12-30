@@ -15,24 +15,45 @@ internal sealed class GameRunningException : Exception
 
 internal static class GameProcess
 {
+    private static void Probe(string folder)
+    {
+        var root = Paths.Local(folder);
+        foreach (var relative in new[] { ".mediachat-running", @"logs\latest.log" })
+        {
+            var path = Paths.Local(Path.Combine(root, relative), false);
+            if (!Paths.Exists(path)) continue;
+            try { using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+    }
+
     internal static string Check(string folder)
     {
         try
         {
-            var root = Paths.Local(folder);
-            foreach (var relative in new[] { ".mediachat-running", @"logs\latest.log" })
-            {
-                var path = Paths.Local(Path.Combine(root, relative), false);
-                if (!Paths.Exists(path)) continue;
-                using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            }
+            Probe(folder);
             return null;
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        catch (Exception ex) when (ProbeFailure(ex))
         {
             return "Папка сборки занята или недоступна. Закройте игру. Установка отложена.";
         }
     }
+
+    internal static bool IsRunning(string folder)
+    {
+        try { Probe(folder); }
+        catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020) || ex.HResult == unchecked((int)0x80070021))
+        {
+            return true;
+        }
+        catch (Exception ex) when (ProbeFailure(ex)) { }
+        return false;
+    }
+
+    private static bool ProbeFailure(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
 }
 
 internal sealed class Installer
@@ -58,7 +79,6 @@ internal sealed class Installer
     private static readonly Regex EncodedTraversal = new(@"%2f|%5c|%2e",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly string[] ConfigExtensions = { ".cfg", ".json", ".properties", ".toml", ".txt", ".yaml", ".yml" };
-
     private static bool ValidName(string name) =>
         name != null && name.Length <= 200 && name != "." && name != ".." &&
         !name.StartsWith(".", StringComparison.Ordinal) &&
@@ -121,30 +141,68 @@ internal sealed class Installer
     {
         if (string.IsNullOrWhiteSpace(pack?.version) || pack.version.Length > 128 ||
             pack.version.Any(char.IsControl) || pack.mods == null || pack.files?.Length > 2048 ||
-            pack.mods.Length + (pack.files?.Length ?? 0) > 2048)
+            pack.mods.Length + (pack.files?.Length ?? 0) + (pack.optionalGroups ?? Array.Empty<OptionalModGroup>()).Sum(g => g?.mods?.Length ?? 0) > 2048 ||
+            (pack.optionalGroups?.Length ?? 0) > 256)
             throw new InvalidDataException("Сервер вернул некорректное описание набора.");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var optionalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var groupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
         foreach (var entry in pack.mods.Select(mod => (Mod: mod, IsMod: true))
             .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false))))
         {
-            var mod = entry.Mod;
-            if (mod == null || !ValidName(mod.name) ||
-                mod.size <= 0 || mod.size > 512L * 1024 * 1024 || (total += mod.size) > 4L * 1024 * 1024 * 1024 ||
-                !Regex.IsMatch(mod.sha256 ?? "", @"\A[a-fA-F0-9]{64}\z"))
-                throw new InvalidDataException("Неверное имя, ссылка, размер или SHA-256 в наборе.");
-            var path = RelativePath(mod, entry.IsMod);
-            if (!paths.Add(path)) throw new InvalidDataException("Повторяющийся путь в наборе.");
-            if (!string.Equals(mod.url, "/api/pack/files/" + mod.sha256.ToLowerInvariant(), StringComparison.Ordinal))
-                throw new InvalidDataException("Некорректная ссылка на зеркало MediaChat.");
-            if (mod.modrinthUrl != null && !ValidModrinthUrl(mod.modrinthUrl))
-                throw new InvalidDataException("Некорректная ссылка CDN Modrinth.");
+            ValidateEntry(entry.Mod, entry.IsMod, paths, ref total);
         }
+        foreach (var group in pack.optionalGroups ?? Array.Empty<OptionalModGroup>())
+        {
+            if (group == null || !OptionalMods.ValidGroupId(group.id) || !groupIds.Add(group.id) ||
+                string.IsNullOrWhiteSpace(group.name) || group.name.Length > 120 || group.name.Any(char.IsControl) ||
+                group.mods == null || group.mods.Length == 0)
+                throw new InvalidDataException("Некорректная группа дополнительных модов.");
+            foreach (var mod in group.mods)
+            {
+                ValidateEntry(mod, true, paths, ref total);
+                if (!OptionalMods.ValidGroupId(mod.id) || !optionalIds.Add(mod.id) || (mod.requires?.Length ?? 0) > 128)
+                    throw new InvalidDataException("Некорректный или повторяющийся идентификатор дополнительного мода.");
+            }
+        }
+        foreach (var mod in (pack.optionalGroups ?? Array.Empty<OptionalModGroup>()).SelectMany(g => g.mods))
+        {
+            foreach (var required in mod.requires ?? Array.Empty<string>())
+                if (!OptionalMods.ValidGroupId(required) || !optionalIds.Contains(required))
+                    throw new InvalidDataException("Зависимость дополнительного мода отсутствует в наборе.");
+        }
+    }
+
+    private static void ValidateEntry(Mod mod, bool isMod, HashSet<string> paths, ref long total)
+    {
+        if (mod == null || !ValidName(mod.name) ||
+            mod.size <= 0 || mod.size > 512L * 1024 * 1024 || (total += mod.size) > 4L * 1024 * 1024 * 1024 ||
+            !Regex.IsMatch(mod.sha256 ?? "", @"\A[a-fA-F0-9]{64}\z"))
+            throw new InvalidDataException("Неверное имя, ссылка, размер или SHA-256 в наборе.");
+        var path = RelativePath(mod, isMod);
+        if (!paths.Add(path)) throw new InvalidDataException("Повторяющийся путь в наборе.");
+        if (!string.Equals(mod.url, "/api/pack/files/" + mod.sha256.ToLowerInvariant(), StringComparison.Ordinal))
+            throw new InvalidDataException("Некорректная ссылка на зеркало MediaChat.");
+        if (mod.modrinthUrl != null && !ValidModrinthUrl(mod.modrinthUrl))
+            throw new InvalidDataException("Некорректная ссылка CDN Modrinth.");
     }
 
     private static IEnumerable<(Mod Mod, bool IsMod)> Entries(Pack pack) =>
         pack.mods.Select(mod => (Mod: mod, IsMod: true))
             .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false)));
+
+    private static bool HasEntries(Pack pack) => pack.mods.Length != 0 || (pack.files?.Length ?? 0) != 0;
+
+    internal static bool IsLivePackPath(string relative)
+    {
+        if (relative == null || (!relative.StartsWith("resourcepacks/", StringComparison.Ordinal) &&
+            !relative.StartsWith("shaderpacks/", StringComparison.Ordinal)))
+            return false;
+        var name = relative.Substring(relative.LastIndexOf('/') + 1);
+        try { return RelativePath(new Mod { name = name, path = relative }, false) == relative; }
+        catch (InvalidDataException) { return false; }
+    }
 
     private sealed class Change
     {
@@ -177,22 +235,30 @@ internal sealed class Installer
         if (reason != null) throw new GameRunningException(reason);
     }
 
-    internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct)
+    internal static bool HasPendingChanges(string folder, Pack pack, IReadOnlyDictionary<string, string> managed,
+        bool livePacksOnly = false)
     {
         Validate(pack);
-        folder = Paths.Local(folder);
-        EnsureGameClosed(folder);
-        var entries = Entries(pack).ToArray();
-        if (entries.Length == 0) return "Набор пуст. Файлы оставлены без изменений.";
-        var managed = storage.Managed(folder);
+        if (!HasEntries(pack)) return false;
+        var plan = Plan(Paths.Local(folder), pack, managed, livePacksOnly, CancellationToken.None);
+        return plan.Changes.Count != 0 || !Same(plan.Ledger, managed);
+    }
+
+    private static (Dictionary<string, string> Ledger, List<Change> Changes, int Preserved) Plan(string folder,
+        Pack pack, IReadOnlyDictionary<string, string> managed, bool livePacksOnly, CancellationToken ct)
+    {
         var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var changes = new List<Change>();
         int preserved = 0;
-        foreach (var entry in entries)
+        if (livePacksOnly)
+            foreach (var old in managed)
+                if (!IsLivePackPath(old.Key)) next.Add(old.Key, old.Value);
+        foreach (var entry in Entries(pack))
         {
             ct.ThrowIfCancellationRequested();
             var mod = entry.Mod;
             var relative = RelativePath(mod, entry.IsMod);
+            if (livePacksOnly && (!IsLivePackPath(relative) || next.ContainsKey(relative))) continue;
             var target = Target(folder, relative);
             var before = Current(target);
             bool tracked = managed.TryGetValue(relative, out var saved);
@@ -225,6 +291,7 @@ internal sealed class Installer
         }
         foreach (var old in managed)
         {
+            ct.ThrowIfCancellationRequested();
             if (next.ContainsKey(old.Key)) continue;
             if (old.Value == DeletedByUser)
             {
@@ -241,14 +308,30 @@ internal sealed class Installer
             if (current == old.Value)
                 changes.Add(new Change { Path = target, Before = old.Value });
         }
+        return (next, changes, preserved);
+    }
+
+    internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct,
+        bool livePacksOnly = false)
+    {
+        Validate(pack);
+        folder = Paths.Local(folder);
+        if (!livePacksOnly) EnsureGameClosed(folder);
+        if (!HasEntries(pack)) return "Набор пуст. Файлы оставлены без изменений.";
+        var managed = storage.Managed(folder);
+        var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct);
         if (changes.Count == 0 && Same(next, managed))
-            return preserved == 0 ? "Установлена актуальная версия " + pack.version + "." :
-                $"Установлена версия {pack.version}. Сохранено личных или удаленных файлов: {preserved}.";
+        {
+            var status = livePacksOnly ? "Ресурспаки и шейдерпаки актуальны." :
+                preserved == 0 ? $"Установлена актуальная версия {pack.version}." : $"Установлена версия {pack.version}.";
+            return status + PreservedFiles(preserved);
+        }
 
         try
         {
             foreach (var change in changes.Where(c => c.Mod != null))
             {
+                ct.ThrowIfCancellationRequested();
                 var parent = Path.GetDirectoryName(change.Path);
                 Paths.Local(parent, false);
                 Directory.CreateDirectory(parent);
@@ -263,14 +346,16 @@ internal sealed class Installer
                 VerifyStaged(temp, change.Expected);
             }
             ct.ThrowIfCancellationRequested();
-            EnsureGameClosed(folder);
+            if (!livePacksOnly) EnsureGameClosed(folder);
             Paths.Local(folder);
             foreach (var change in changes) Check(change);
             foreach (var change in changes)
             {
+                ct.ThrowIfCancellationRequested();
                 Paths.Local(Path.GetDirectoryName(change.Path));
                 Check(change);
                 if (change.Mod != null) VerifyStaged(change.Staged, change.Expected);
+                if (!livePacksOnly) EnsureGameClosed(folder);
                 if (change.Before == null) File.Move(change.Staged, change.Path);
                 else
                 {
@@ -282,7 +367,8 @@ internal sealed class Installer
                 if (change.Backup != null && Current(change.Backup) != change.Before)
                     throw new IOException("Файл был изменен во время обновления.");
             }
-            storage.Commit(folder, next);
+            if (livePacksOnly) storage.CommitLivePacks(folder, next, IsLivePackPath);
+            else storage.Commit(folder, next);
         }
         catch (Exception original)
         {
@@ -312,9 +398,19 @@ internal sealed class Installer
         }
         foreach (var change in changes)
             if (change.Mod != null && change.Backup != null) Clean(change.Backup);
-        return $"Установлена версия {pack.version}. Обновлено файлов: {changes.Count(c => c.Mod != null)}. " +
+        var result = livePacksOnly ? "Ресурспаки и шейдерпаки проверены." : $"Установлена версия {pack.version}.";
+        return $"{result} Обновлено файлов: {changes.Count(c => c.Mod != null)}. " +
             $"Отключено устаревших: {changes.Count(c => c.Mod == null)}." +
-            (preserved > 0 ? $" Сохранено личных или удаленных файлов: {preserved}." : "");
+            PreservedFiles(preserved);
+    }
+
+    private static string PreservedFiles(int count) => count > 0 ? $" Сохранено личных или удаленных файлов: {count}." : "";
+
+    internal static bool HasInstalledPack(string folder, IReadOnlyDictionary<string, string> managed)
+    {
+        folder = Paths.Local(folder);
+        var files = managed.Where(file => file.Value != DeletedByUser).Select(file => Target(folder, file.Key)).ToArray();
+        return files.Length > 0 && files.All(path => Paths.Exists(path) && File.Exists(path));
     }
 
     private static string Target(string folder, string relative)
@@ -327,7 +423,7 @@ internal sealed class Installer
         return target;
     }
 
-    private static bool Same(Dictionary<string, string> left, Dictionary<string, string> right) =>
+    private static bool Same(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right) =>
         left.Count == right.Count && left.All(p => right.TryGetValue(p.Key, out var value) && value == p.Value);
 
     private static void Clean(string path)

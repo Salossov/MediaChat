@@ -4,12 +4,12 @@ import { Wardrobe, type Look, type Custom, type Part } from './model'
 import { ApiError, errorText, get, lookImage, post, type DeviceRequest, type SavedLook, type SiteConfig, type User } from './api'
 
 export const sections = { profile:'Профиль', converter:'Редактор' }
-export const onlineSections = { profile:sections.profile, community:'Сообщество', files:'Диск', converter:sections.converter, packs:'Наборы', admin:'Администрирование' }
-export const pages = { ...onlineSections, wardrobe:'Гардероб', security:'Безопасность', register:'Регистрация', login:'Вход', converter:'Видеоредактор' }
+export const onlineSections = { profile:sections.profile, community:'Сообщество', messenger:'Чаты', files:'Диск', converter:sections.converter, packs:'Наборы', admin:'Администрирование' }
+export const pages = { ...onlineSections, overview:'Обзор', download:'Скачать для Windows', wardrobe:'Гардероб', security:'Настройки', register:'Регистрация', login:'Вход', converter:'Видеоредактор' }
 export type Page = keyof typeof pages
 export const initialLook = (): Look => ({ skin:0, cape:1, wings:2, thin:false })
 export function player(name:string,email:string,linked:boolean,id:string=crypto.randomUUID()){
-  return { name,email,linked,id,closed:false,look:initialLook(),
+  return { name,email,linked,id,isOwner:false,closed:false,look:initialLook(),
     files:{ skin:[],cape:[],wings:[] } as Record<Part,Custom[]> }
 }
 export const useSite = defineStore('site',()=>{
@@ -21,7 +21,7 @@ export const useSite = defineStore('site',()=>{
   const config=ref<SiteConfig|null>(null)
   const loading=ref(online)
   const startupError=ref(''),callbackError=ref(''),configError=ref('')
-  const microsoftRegistration=ref(false),offerLicense=ref(false)
+  const microsoftRegistration=ref(false)
   const deviceCode=ref(''),device=ref<DeviceRequest|null>(null),deviceError=ref(''),deviceLoading=ref(false)
   const lookError=ref(''),lookLoading=ref(false)
   const day=ref(false)
@@ -36,7 +36,7 @@ export const useSite = defineStore('site',()=>{
     toast.value=text
     timer=window.setTimeout(()=>toast.value='',3400)
   }
-  function open(user:ReturnType<typeof player>,target:Page='profile'){
+  function open(user:ReturnType<typeof player>,target:Page='overview'){
     account.value=user
     page.value=target
   }
@@ -146,7 +146,7 @@ export const useSite = defineStore('site',()=>{
   async function openOnline(profile:User){
     const next=player(profile.name,profile.email,profile.linked,profile.id)
     next.look={skin:0,cape:0,wings:0,thin:profile.look.thin}
-    open(next)
+    open(next,new URL(location.href).searchParams.get('page')==='download'?'download':'overview')
     user.value=profile
     await Promise.all([restoreLook(),loadDevice()])
   }
@@ -182,7 +182,6 @@ export const useSite = defineStore('site',()=>{
       history.replaceState(null,'',url)
       microsoftRegistration.value=false
     }
-    offerLicense.value=!profile.linked
     await openOnline(profile)
   }
   async function signOut(){
@@ -190,7 +189,6 @@ export const useSite = defineStore('site',()=>{
     catch(error){if(!(error instanceof ApiError)||error.status!==401)throw error}
     user.value=null
     account.value=accounts.value[0]
-    offerLicense.value=false
     device.value=null
     deviceError.value=''
     deviceLoading.value=false
@@ -200,7 +198,7 @@ export const useSite = defineStore('site',()=>{
   }
   return {
     online,accounts,account,page,day,toast,note,open,conflict,user,config,loading,startupError,callbackError,configError,
-    microsoftRegistration,offerLicense,deviceCode,device,deviceError,deviceLoading,lookError,lookLoading,can,updateUser,
+    microsoftRegistration,deviceCode,device,deviceError,deviceLoading,lookError,lookLoading,can,updateUser,
     restoreLook,saveLook,dismissDevice,loadDevice,approveDevice,loadConfig,loadSession,init,microsoft,authenticate,signOut
   }
 })

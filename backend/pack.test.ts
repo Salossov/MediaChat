@@ -4,6 +4,7 @@ import {mkdtempSync,mkdirSync,rmSync,writeFileSync,openSync,ftruncateSync,closeS
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {deflateRawSync} from 'node:zlib'
+import sharp from 'sharp'
 import {hash,Problem,Store,type Params,type Routes} from './core'
 import {pack} from './pack'
 import {readArchiveFiles} from './pack-zip'
@@ -110,12 +111,53 @@ async function call(method:string,path:string,req=request(),params:Params={}){
   return await handler(req,params)
 }
 
-async function problem(run:()=>unknown,status:number){
+async function problem(run:()=>unknown,status:number,message?:string){
   try{await run();throw new Error('Expected request to fail')}
   catch(error){
     expect(error).toBeInstanceOf(Problem)
     expect((error as Problem).status).toBe(status)
+    if(message)expect((error as Problem).message).toContain(message)
   }
+}
+
+const groupsPath='/api/pack/admin/optional-groups'
+type OptionalGroup={id:string,name:string,modIds:string[]}
+type OptionalDraft={revision:number,items:Array<{id:string,path:string,sha256:string}>,optionalGroups:OptionalGroup[]}
+type ManifestMod={id:string,name:string,sha256:string,requires?:string[],optionalGroup?:{id:string,name:string},title?:string,version?:string,iconUrl?:string,modrinthProjectId?:string}
+type OptionalManifest={version:string,mods:ManifestMod[],files:Array<{path:string}>,optionalGroups:Array<{id:string,name:string,mods:ManifestMod[]}>}
+const adminJson=(path:string,body:unknown)=>call('POST',path,ownerPost(path,JSON.stringify(body),{'content-type':'application/json'}))
+const setGroups=(revision:number,groups:OptionalGroup[])=>adminJson(groupsPath,{revision,groups}) as Promise<OptionalDraft>
+const release=(version:string)=>adminJson('/api/pack/admin/publish',{version})
+const optionalManifest=()=>call('GET','/api/pack',new Request('http://localhost/api/pack?optional=1',{
+  headers:{authorization:'Bearer '+desktop},
+})) as Promise<OptionalManifest>
+
+async function addItem(path:string,content:string|Uint8Array<ArrayBuffer>){
+  const form=new FormData()
+  form.set('file',new File([content],path.split('/').pop()!))
+  form.set('path',path)
+  return await call('POST','/api/pack/admin/item',ownerPost('/api/pack/admin/item',form)) as OptionalDraft
+}
+
+function neoJar(id:string,dependencies:Array<{id:string,type?:string,side?:string}>=[],extra:ZipFixtureEntry[]=[],metadata=''){
+  const required=dependencies.map(dep=>[
+    '[[dependencies.'+id+']]',
+    'modId = "'+dep.id+'"',
+    dep.type?'type = "'+dep.type+'"':'',
+    dep.side?'side = "'+dep.side+'"':'',
+  ].join('\n')).join('\n')
+  const content='modLoader = "javafml"\nloaderVersion = "[1,)"\nlicense = "MIT"\n[[mods]]\nmodId = "'+id+'"\n'+metadata+'\n'+required
+  return buildZip([{name:'META-INF/neoforge.mods.toml',content,dataDescriptor:true},...extra])
+}
+
+function jarJar(path:string,jar?:Uint8Array):ZipFixtureEntry[]{
+  const content=JSON.stringify({jars:[{
+    identifier:{group:'example.test',artifact:'library'},
+    version:{range:'[1,)',artifactVersion:'1'},
+    path,isObfuscated:false,
+  }]})
+  const metadata={name:'META-INF/jarjar/metadata.json',content}
+  return jar?[metadata,{name:path,content:jar,method:0}]:[metadata]
 }
 
 beforeEach(()=>{
@@ -204,7 +246,7 @@ describe('pack routes',()=>{
 
   it('lets only the server owner manage and publish a build snapshot',async()=>{
     await problem(()=>call('GET','/api/pack/admin',webRequest()),403)
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const form=new FormData()
     form.set('file',new File(['new mod'],'Extra.jar'))
     form.set('path','mods/Extra.jar')
@@ -219,7 +261,7 @@ describe('pack routes',()=>{
   })
 
   it('imports only approved files from a ZIP and keeps config separate from mods',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const archive=new Bun.Archive({
       'mods/Imported.jar':new TextEncoder().encode('jar bytes'),
       'config/example.toml':new TextEncoder().encode('safe=true'),
@@ -235,7 +277,7 @@ describe('pack routes',()=>{
   })
 
   it('imports a real deflated PKZIP with single top-level wrapper folder and data descriptors',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const zip=buildZip([
       {name:'__MACOSX/._mods',content:'junk'},
       {name:'MyPack-1.0/mods/Sodium.jar',content:'sodium jar bytes',method:8,dataDescriptor:true},
@@ -258,7 +300,7 @@ describe('pack routes',()=>{
   })
 
   it('does not strip mods/ when it is the only folder in a real ZIP',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const zip=buildZip([
       {name:'mods/OnlyA.jar',content:'jar-a',method:8},
       {name:'mods/OnlyB.jar',content:'jar-b',method:0},
@@ -295,7 +337,7 @@ describe('pack routes',()=>{
   })
 
   it('imports mrpack skipping server-only, enforcing hashes, and preferring client-overrides over overrides',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const clientBytes=new TextEncoder().encode('client-mod-jar')
     const clientUrl='https://cdn.modrinth.com/data/projC/versions/verC/client.jar'
     mockFetch(async(input:RequestInfo|URL)=>{
@@ -353,7 +395,7 @@ describe('pack routes',()=>{
   })
 
   it('rejects mrpack entries missing mandatory hashes',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const noSha512=buildZip([{
       name:'modrinth.index.json',
       content:JSON.stringify({
@@ -392,7 +434,7 @@ describe('pack routes',()=>{
   })
 
   it('checks all draft mods by SHA512, binds exact Modrinth matches, picks primary jar, clears stale updates, and preserves parallel edits',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
 
     const localMatchedBytes=new TextEncoder().encode('local-matched-v1')
     const localMatchedSha512=sha(localMatchedBytes,'sha512')
@@ -542,7 +584,7 @@ describe('pack routes',()=>{
   })
 
   it('returns 409 when updating an item that changed during download',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const v1=new TextEncoder().encode('v1-mod')
     const v2=new TextEncoder().encode('v2-mod')
     const form=new FormData()
@@ -572,15 +614,17 @@ describe('pack routes',()=>{
   })
 
   it('updates an item cleanly when unchanged during download and clears updateAvailable',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const v1=new TextEncoder().encode('v1-mod-clean')
     const v2=new TextEncoder().encode('v2-mod-clean')
     const v2Url='https://cdn.modrinth.com/data/p/versions/v2/Mod.jar'
     const form=new FormData()
     form.set('file',new File([v1],'Mod.jar'))
     form.set('path','mods/Mod.jar')
-    const draft=await call('POST','/api/pack/admin/item',ownerPost('/api/pack/admin/item',form)) as {items:Array<{id:string}>}
+    const draft=await call('POST','/api/pack/admin/item',ownerPost('/api/pack/admin/item',form)) as OptionalDraft
     const id=draft.items[0].id
+    const group={id:crypto.randomUUID(),name:'Extras',modIds:[id]}
+    await setGroups(draft.revision,[group])
     const stateFile=join(store.config.dir,'pack-build','state.json')
     const seeded=JSON.parse(await Bun.file(stateFile).text()) as {items:Array<Record<string,unknown>>}
     seeded.items[0].projectId='p'
@@ -590,16 +634,18 @@ describe('pack routes',()=>{
     mockFetch(async()=>new Response(v2,{status:200,headers:{'content-length':String(v2.byteLength)}}))
     const updated=await call('POST','/api/pack/admin/item/:id/update',ownerPost('/api/pack/admin/item/'+id+'/update',''),{id}) as {
       items:Array<{id:string,sha512:string,versionId?:string,sourceUrl?:string,updateAvailable?:unknown}>
+      optionalGroups:OptionalGroup[]
     }
     const item=updated.items.find(entry=>entry.id===id)!
     expect(item.sha512).toBe(sha(v2,'sha512'))
     expect(item.versionId).toBe('v2')
     expect(item.sourceUrl).toBe(v2Url)
     expect(item.updateAvailable).toBeUndefined()
+    expect(updated.optionalGroups).toEqual([group])
   })
 
   it('serves all published file kinds from the mirror with proper content types and Range support',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const fixtures=[
       {path:'mods/Extra.jar',content:'extra-jar-data',mime:'application/java-archive'},
       {path:'config/sub/settings.toml',content:'enabled=true',mime:'application/octet-stream'},
@@ -649,7 +695,7 @@ describe('pack routes',()=>{
   })
 
   it('filters Modrinth search results to compatible 1.21.1 neoforge primary jars',async()=>{
-    store.run('INSERT INTO membership(userId,roleId) VALUES(?,?)','web-user','owner')
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     const validSha=sha('primary-jar','sha512')
     const validUrl='https://cdn.modrinth.com/data/p1/versions/vNew/mod-2.0.jar'
     mockFetch(async(input:RequestInfo|URL)=>{
@@ -698,5 +744,163 @@ describe('pack routes',()=>{
       hits:Array<{projectId:string,versions:Array<{versionId:string,version:string,sha512:string,downloadUrl:string}>}>
     }
     expect(search.hits[0].versions).toEqual([{versionId:'vNew',version:'2.0',sha512:validSha,downloadUrl:validUrl}])
+  })
+})
+
+describe('optional pack mods',()=>{
+  it('validates group edits and keeps membership live through draft changes',async()=>{
+    const group={id:crypto.randomUUID(),name:'Performance',modIds:[] as string[]}
+    await problem(()=>setGroups(0,[group]),403)
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    const initial=await call('GET','/api/pack/admin',webRequest()) as OptionalDraft
+    expect(initial.optionalGroups).toEqual([])
+    expect(await optionalManifest()).toMatchObject({files:[],optionalGroups:[]})
+    const upload=await addItem('mods/Visual.jar','jar')
+    const draft=await addItem('config/Visual.toml','enabled=true')
+    group.modIds=[upload.items[0].id]
+
+    await problem(()=>setGroups(draft.revision,[{...group,id:'bad'}]),400)
+    await problem(()=>setGroups(draft.revision,[group,{...group,id:group.id.toUpperCase(),name:'Other',modIds:[]}]),400)
+    await problem(()=>setGroups(draft.revision,[group,{id:crypto.randomUUID(),name:' performance ',modIds:[]}]),400)
+    await problem(()=>setGroups(draft.revision,[group,{...group,id:crypto.randomUUID(),name:'Other'}]),400)
+    await problem(()=>setGroups(draft.revision,[{...group,modIds:[draft.items[1].id]}]),400)
+    await problem(()=>setGroups(draft.revision,[{...group,modIds:[crypto.randomUUID()]}]),400)
+    const saved=await setGroups(draft.revision,[group])
+    expect(saved.optionalGroups).toEqual([group])
+    expect(saved.revision).toBe(draft.revision+1)
+    await problem(()=>setGroups(draft.revision,[]),409)
+
+    const changed=await addItem('mods/visual.jar','replacement')
+    const replacedId=changed.items.find(item=>item.path==='mods/visual.jar')!.id
+    expect(replacedId).toBe(group.modIds[0])
+    expect(changed.optionalGroups[0].modIds).toEqual([replacedId])
+    const deletePath='/api/pack/admin/item/'+replacedId
+    const deleted=await call('DELETE','/api/pack/admin/item/:id',new Request('http://localhost'+deletePath,{
+      method:'DELETE',headers:{cookie:'mc_session='+web},
+    }),{id:replacedId}) as OptionalDraft
+    expect(deleted.optionalGroups).toEqual([{...group,modIds:[]}])
+    const again=await addItem('mods/visual.jar','draft jar')
+    const againId=again.items.find(item=>item.path==='mods/visual.jar')!.id
+    await setGroups(again.revision,[{...group,modIds:[againId]}])
+    const form=new FormData()
+    form.set('file',new File([buildZip([{name:'mods/visual.jar',content:'imported'}])],'pack.zip'))
+    form.set('mode','replace')
+    const imported=await call('POST','/api/pack/admin/import',ownerPost('/api/pack/admin/import',form)) as OptionalDraft
+    expect(imported.optionalGroups).toEqual([{...group,modIds:[]}])
+    await release('no-assigned-groups')
+    expect((await optionalManifest()).mods.map(item=>item.name)).toEqual(['MediaChat.jar','visual.jar'])
+  })
+
+  it('publishes direct dependencies across and within groups, and rolls back frozen metadata',async()=>{
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    await addItem('mods/Old.jar','legacy arbitrary content')
+    await release('legacy')
+    expect((await optionalManifest()).optionalGroups).toEqual([])
+    const oldDraft=await call('GET','/api/pack/admin',webRequest()) as OptionalDraft
+    const oldId=oldDraft.items[0].id
+    await call('DELETE','/api/pack/admin/item/:id',new Request('http://localhost/api/pack/admin/item/'+oldId,{
+      method:'DELETE',headers:{cookie:'mc_session='+web},
+    }),{id:oldId})
+
+    writeFileSync(join(store.config.mods,'MediaChat.jar'),neoJar('mediachat',[{id:'minecraft'}]))
+    const largeDirectory=Array.from({length:2200},(_,i)=>({name:'data/library/resource-'+i+'.txt',content:'data',method:0 as const}))
+    await addItem('mods/Base.jar',neoJar('base_mod',[{id:'neoforge'},{id:'mediachat'}],largeDirectory))
+    const logo=await sharp({create:{width:96,height:32,channels:4,background:'#369eca'}}).png().toBuffer()
+    const feature=neoJar('feature_mod',[
+      {id:'base_mod',side:'BOTH'},{id:'server_mod',side:'SERVER'},{id:'maybe_mod',type:'optional'},
+      {id:'nested_mod',side:'CLIENT'},{id:'visual_dep',side:'CLIENT'},
+    ],[
+      {name:'META-INF/MANIFEST.MF',content:'Manifest-Version: 1.0\r\nImplementation-Version: 4.2.1\r\n\r\n'},
+      {name:'assets/feature/logo.png',content:logo},
+    ],'displayName="Fancy Visuals"\nversion="${file.jarVersion}"\nlogoFile="assets/feature/logo.png"')
+    mockFetch(async()=>new Response(feature as Uint8Array<ArrayBuffer>))
+    await adminJson('/api/pack/admin/item',{
+      path:'mods/Feature.jar',url:'https://cdn.modrinth.com/data/FancyV1/versions/V421/Feature.jar',sha512:sha(feature,'sha512'),
+    })
+    await addItem('mods/Support.jar',neoJar('support_mod',[],jarJar('META-INF/jarjar/dep.jar',
+      neoJar('nested_mod',[{id:'feature_mod'}]),
+    ),'displayName="Support Library"\nversion="1.7"\nlogoFile="../logo.png"'))
+    await addItem('mods/Visual.jar',neoJar('visual_dep',[{id:'feature_mod'}]))
+    const draft=await addItem('config/Example.toml','enabled=true')
+    const id=(path:string)=>draft.items.find(item=>item.path===path)!.id
+    const featureId=id('mods/Feature.jar'),supportId=id('mods/Support.jar'),visualId=id('mods/Visual.jar')
+    const featureGroup={id:crypto.randomUUID(),name:'Visuals',modIds:[featureId,visualId]}
+    const supportGroup={id:crypto.randomUUID(),name:'Support',modIds:[supportId]}
+    const emptyGroup={id:crypto.randomUUID(),name:'Empty',modIds:[]}
+    await setGroups(draft.revision,[featureGroup,supportGroup,emptyGroup])
+    await release('optional-first')
+    const first=await optionalManifest()
+    expect(first.mods.map(item=>item.name)).toEqual(['MediaChat.jar','Base.jar'])
+    expect(first.files.map(item=>item.path)).toEqual(['config/Example.toml'])
+    expect(first.optionalGroups.map(group=>[group.id,group.name])).toEqual([[featureGroup.id,'Visuals'],[supportGroup.id,'Support']])
+    expect(first.optionalGroups.flatMap(group=>group.mods.map(item=>[item.id,item.requires]))).toEqual([
+      [featureId,[supportId,visualId]],[visualId,[featureId]],[supportId,[featureId]],
+    ])
+    const legacy=await call('GET','/api/pack') as Omit<OptionalManifest,'optionalGroups'>
+    expect(Object.keys(legacy).sort()).toEqual(['files','mods','version'])
+    expect(legacy.mods.map(item=>item.name)).toEqual(['MediaChat.jar','Base.jar','Feature.jar','Support.jar','Visual.jar'])
+    expect(legacy.mods.every(item=>!('optionalGroup' in item)&&!('requires' in item))).toBe(true)
+    const optionalItem=first.optionalGroups[0].mods[0]
+    expect(optionalItem).toMatchObject({name:'Feature.jar',title:'Fancy Visuals',version:'4.2.1',
+      iconUrl:'/api/pack/icons/'+optionalItem.sha256,modrinthProjectId:'FancyV1'})
+    expect(legacy.mods.find(item=>item.id===featureId)?.title).toBeUndefined()
+    const optionalIcon=await call('GET','/api/pack/icons/:digest',request(),{digest:optionalItem.sha256}) as Response
+    expect(optionalIcon.headers.get('content-type')).toBe('image/png')
+    const iconMeta=await sharp(Buffer.from(await optionalIcon.arrayBuffer())).metadata()
+    expect(iconMeta.width).toBe(64)
+    await problem(()=>call('GET','/api/pack/icons/:digest',webRequest(),{digest:optionalItem.sha256}),403)
+    const support=first.optionalGroups[1].mods[0]
+    expect(support).toMatchObject({title:'Support Library',version:'1.7'})
+    expect(support.iconUrl).toBeUndefined()
+    await problem(()=>call('GET','/api/pack/icons/:digest',request(),{digest:support.sha256}),404)
+    const response=await call('GET','/api/pack/files/:digest',request(),{digest:optionalItem.sha256}) as Response
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(feature)
+    const stored=JSON.parse(store.one<{manifest:string}>('SELECT manifest FROM pack_releases WHERE version=?','optional-first')!.manifest) as ManifestMod[]
+    expect(Array.isArray(stored)).toBe(true)
+    expect(stored.find((item:ManifestMod)=>item.id===featureId)).toMatchObject({
+      optionalGroup:{id:featureGroup.id,name:'Visuals'},requires:[supportId,visualId],
+    })
+
+    const current=await call('GET','/api/pack/admin',webRequest()) as OptionalDraft
+    await setGroups(current.revision,[{...featureGroup,name:'Renamed'},supportGroup])
+    await release('optional-renamed')
+    expect((await optionalManifest()).optionalGroups[0].name).toBe('Renamed')
+    const rollback=await adminJson('/api/pack/admin/rollback',{version:'optional-first'}) as OptionalDraft
+    expect(rollback.optionalGroups[0].name).toBe('Renamed')
+    expect(await optionalManifest()).toEqual(first)
+    await adminJson('/api/pack/admin/rollback',{version:'legacy'})
+    const restored=await optionalManifest()
+    expect(restored.optionalGroups).toEqual([])
+    expect(restored.mods.map(item=>item.name)).toEqual(['MediaChat.jar','Old.jar'])
+    await problem(()=>call('GET','/api/pack/files/:digest',request(),{digest:optionalItem.sha256}),404)
+    await problem(()=>call('GET','/api/pack/icons/:digest',request(),{digest:optionalItem.sha256}),404)
+    stored.find(item=>item.id===featureId)!.requires=[crypto.randomUUID()]
+    store.run('UPDATE pack_releases SET manifest=? WHERE version=?',JSON.stringify(stored),'optional-first')
+    await problem(()=>adminJson('/api/pack/admin/rollback',{version:'optional-first'}),503)
+    expect((await optionalManifest()).version).toBe('legacy')
+  })
+
+  it('blocks required-to-optional links, missing client dependencies, and unreadable metadata',async()=>{
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    writeFileSync(join(store.config.mods,'MediaChat.jar'),neoJar('mediachat'))
+    await addItem('mods/Base.jar',neoJar('base_mod',[{id:'opt_mod',side:'CLIENT'}]))
+    let draft=await addItem('mods/Opt.jar',neoJar('opt_mod',[{id:'missing_lib'}]))
+    const id=crypto.randomUUID()
+    await setGroups(draft.revision,[{id,name:'Extras',modIds:[draft.items[1].id]}])
+    await problem(()=>release('invalid'),422,'mods/Base.jar (мод base_mod) требует opt_mod')
+    await addItem('mods/Base.jar',neoJar('base_mod'))
+    await problem(()=>release('invalid'),422,'mods/Opt.jar (мод opt_mod) требует missing_lib')
+    await addItem('mods/Opt.jar',neoJar('opt_mod',[],jarJar('META-INF/jarjar/missing.jar')))
+    await problem(()=>release('invalid'),422,'META-INF/jarjar/missing.jar')
+    await addItem('mods/Opt.jar',buildZip([{name:'META-INF/neoforge.mods.toml',content:'[[mods]]\nmodId=',method:0}]))
+    await problem(()=>release('invalid'),422,'mods/Opt.jar')
+    const inflated='[[mods]]\nmodId="opt_mod"\n#'+'.'.repeat(1024**2)
+    await addItem('mods/Opt.jar',buildZip([{name:'META-INF/neoforge.mods.toml',content:inflated,fakeUncompressedSize:256}]))
+    await problem(()=>release('invalid'),422,'mods/Opt.jar')
+    draft=await addItem('mods/Opt.jar',neoJar('opt_mod'))
+    await addItem('mods/BrokenBase.jar','bad zip')
+    await problem(()=>release('invalid'),422,'mods/BrokenBase.jar')
+    expect(draft.optionalGroups[0].modIds).toEqual([draft.items.find(item=>item.path==='mods/Opt.jar')!.id])
+    expect(store.one<{total:number}>('SELECT count(*) AS total FROM pack_releases')!.total).toBe(0)
   })
 })

@@ -1,10 +1,58 @@
-import {actor,check,json,now,permit,Store,str,uuid,type Routes} from './core'
-import {blocked,notify} from './community'
+import {avatarUrl,check,json,now,permit,session,Store,str,uuid,type Routes} from './core'
+import {blocked,blockedIds,notify} from './community'
 import {chatMedia} from './chat-media'
 import {canAccessServerChannel,publishChatEvent,resolveServerPresence} from './events'
+import {MAX_HEARTBEAT_STALE_MS,staleMs} from './servers'
 
 type Channel={id:string,kind:'server'|'global'|'group'|'dm',title:string,ownerId:string|null,access:string,fullHistory:number,createdAt:string}
-type ChatMessage={id:string,channelId:string,senderId:string,senderName:string,clientId:string,text:string,media:string|null,createdAt:string,reactions?:Array<{emoji:string,count:number,me:number}>}
+type ChatMessage={id:string,channelId:string,senderId:string,senderName:string,senderMinecraftName:string,senderHandle:string,clientId:string,text:string,media:string|null,createdAt:string}
+type ChatMessageRow=Omit<ChatMessage,'senderHandle'>&{senderHandle:string|null,hasAvatar:number,avatarRevision:number,hasSkin:number,skinRevision:number,profileId:string|null}
+type PlayerCandidateRow={id:string,name:string,handle:string}
+type PlayerSearchRow={id:string,name:string,minecraftName:string|null,handle:string,hasAvatar:number,avatarRevision:number,hasSkin:number,skinRevision:number,profileId:string|null}
+type PlayerPresenceInfo={online:true,serverName?:string}
+const PLAYER_SEARCH_LIMIT=20
+
+function loadActivePlayerPresence(s:Store,atMs=Date.now()):Map<string,PlayerPresenceInfo>{
+  const result=new Map<string,PlayerPresenceInfo>()
+  if(!resolveServerPresence(s,'',atMs).managed)return result
+  const cutoff=Math.floor(atMs)-MAX_HEARTBEAT_STALE_MS
+  const rows=s.all<{
+    userId:string,serverName:string,publicVisible:number|boolean,
+    heartbeatIntervalSec:number,serverLastHeartbeat:number|string|bigint,lastSeen:number|string|bigint
+  }>(
+    `SELECT p.userId,g.name AS serverName,g.publicVisible,
+            g.heartbeatIntervalSec,g.lastHeartbeat AS serverLastHeartbeat,p.lastSeen
+     FROM server_presence p
+     JOIN game_servers g ON g.id=p.serverId
+     WHERE p.online=1 AND g.enabled=1 AND g.lastHeartbeat>=? AND p.lastSeen>=?
+     ORDER BY p.userId,g.id`,
+    cutoff,cutoff
+  )
+  const byUser=new Map<string,Array<{serverName:string,publicVisible:boolean}>>()
+  for(const row of rows){
+    const limit=staleMs(Number(row.heartbeatIntervalSec))
+    const serverHb=Number(row.serverLastHeartbeat)
+    const lastSeen=Number(row.lastSeen)
+    if(!(serverHb>0&&atMs-serverHb<=limit&&atMs-lastSeen<=limit))continue
+    let list=byUser.get(row.userId)
+    if(!list){list=[];byUser.set(row.userId,list)}
+    list.push({serverName:row.serverName,publicVisible:Number(row.publicVisible)===1})
+  }
+  for(const [userId,active] of byUser){
+    if(active.length===1&&active[0].publicVisible&&active[0].serverName.trim().length>0){
+      result.set(userId,{online:true,serverName:active[0].serverName})
+    }else{
+      result.set(userId,{online:true})
+    }
+  }
+  return result
+}
+const messageFields=`m.id,m.channelId,m.senderId,u.name senderName,
+  coalesce(u.minecraftName,u.name) senderMinecraftName,
+  (SELECT h.handle FROM account_handles h WHERE h.userId=m.senderId) senderHandle,
+  m.clientId,m.text,m.media,m.createdAt,
+  u.avatar IS NOT NULL hasAvatar,u.avatarRevision,u.skin IS NOT NULL hasSkin,u.revision skinRevision,
+  (SELECT i.profileId FROM identities i WHERE i.userId=m.senderId) profileId`
 const CHANNELS=[['server','server','Сервер'],['global','global','Общий']] as const
 const channelId=(raw:unknown)=>str(raw,100)
 const clientId=(raw:unknown)=>str(raw,80)
@@ -42,8 +90,17 @@ export function chat(s:Store,route:Routes){
     s.run('INSERT INTO chat_channels(id,kind,title,createdAt) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING',id,kind,title,now())
   }
 
+  const messageView=({hasAvatar,avatarRevision,hasSkin,skinRevision,profileId,senderHandle,...message}:ChatMessageRow)=>({
+    ...message,
+    senderHandle:senderHandle??s.accountHandle(message.senderId,message.senderName),
+    senderAvatarUrl:avatarUrl(message.senderId,hasAvatar,avatarRevision),
+    senderSkinUrl:hasSkin?'/api/looks/'+encodeURIComponent(message.senderId)+'/skin?v='+skinRevision:null,
+    senderProfileId:profileId
+  })
   const current=(req:Request)=>{
-    const user=actor(s,req,undefined,'game')
+    const active=session(s,req)
+    check(active.kind==='web'||active.kind==='game','Этот сеанс не подходит для операции.',403)
+    const user=s.gameUser(active.userId)
     permit(user,'game.join')
     return user
   }
@@ -112,11 +169,11 @@ export function chat(s:Store,route:Routes){
     const channel=s.one<Channel>('SELECT * FROM chat_channels WHERE id=?',id)
     const joined=channel?.kind==='group'&&!channel.fullHistory&&userId
       ?s.one<{joinedAt:string}>('SELECT joinedAt FROM chat_members WHERE channelId=? AND userId=?',id,userId)?.joinedAt:null
-    return s.all<ChatMessage>(`SELECT m.id,m.channelId,m.senderId,u.name senderName,m.clientId,m.text,m.media,m.createdAt
+    return s.all<ChatMessageRow>(`SELECT ${messageFields}
       FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.channelId=? ${after?'AND m.createdAt>?':''}
       ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...(after?[id,after,limit]:[id,limit]))
       .filter(message=>!joined||message.createdAt>=joined).reverse().map(message=>({
-        ...message,reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+        ...messageView(message),reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
           sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,userId,message.id):[]
       }))
   }
@@ -154,17 +211,128 @@ export function chat(s:Store,route:Routes){
       }
       return {channel:c,messages:messageRows(c.id,60,undefined,me.id)}
     })
-    return {user:{id:me.id,name:me.name},serverStatus,activeServerId:presence.managed?presence.serverId:null,channels:result}
+    return {user:{id:me.id,name:me.name,minecraftName:me.minecraftName,handle:me.handle,avatarUrl:me.avatarUrl,look:{skin:me.look.skin}},
+      serverStatus,activeServerId:presence.managed?presence.serverId:null,channels:result}
   }
   route('GET','/api/chat',req=>snapshot(req))
   route('POST','/api/chat/snapshot',req=>snapshot(req))
 
-  const players=(req:Request)=>{
-    const me=current(req);permit(me,'game.join')
-    return {players:s.all<{id:string,name:string}>('SELECT id,name FROM users WHERE id<>? ORDER BY name',me.id)
-      .filter(player=>s.user(player.id).permissions.includes('game.join'))}
+  const normalizeHandleQuery=(raw:unknown)=>{
+    const value=str(raw,128)
+    const normalized=(value.startsWith('@')?value.slice(1):value).toLowerCase()
+    check(normalized.length>0&&!/\s/.test(normalized),'Некорректный @handle.')
+    return normalized
   }
-  route('GET','/api/chat/players',req=>players(req))
+  const normalizePrefixQuery=(raw:unknown)=>{
+    const value=str(raw,128,0)
+    check(!/\s/.test(value),'Некорректный @handle.')
+    return (value.startsWith('@')?value.slice(1):value).toLowerCase()
+  }
+  const players=async(req:Request,includeAvatars=false)=>{
+    const me=current(req)
+    const queryHandle=new URL(req.url).searchParams.get('handle')
+    let rawHandle:unknown=queryHandle===null?undefined:queryHandle
+    let rawQuery:unknown=undefined
+    if(rawHandle===undefined&&req.method==='POST'&&req.headers.get('content-type')?.split(';')[0]==='application/json'&&req.body){
+      const contentLength=req.headers.get('content-length')
+      if(contentLength===null||Number(contentLength)>0){
+        const b=await json(req)
+        if(b.handle!==undefined&&b.handle!==null)rawHandle=b.handle
+        else if(b.query!==undefined&&b.query!==null)rawQuery=b.query
+      }
+    }
+    if(rawHandle===undefined&&rawQuery!==undefined){
+      const prefix=normalizePrefixQuery(rawQuery)
+      const prefixLen=Array.from(prefix).length
+      const presenceMap=loadActivePlayerPresence(s)
+      const blockedSet=blockedIds(s,me.id)
+      const rawCandidates=prefixLen===0
+        ?s.all<PlayerCandidateRow>(
+          `SELECT u.id,u.name,h.handle
+           FROM users u JOIN account_handles h ON h.userId=u.id
+           WHERE u.id<>? ORDER BY lower(h.handle),u.id`,me.id)
+        :s.all<PlayerCandidateRow>(
+          `SELECT u.id,u.name,h.handle
+           FROM users u JOIN account_handles h ON h.userId=u.id
+           WHERE u.id<>? AND substr(lower(h.handle),1,?)=?
+           ORDER BY lower(h.handle),u.id`,me.id,prefixLen,prefix)
+      const ordered=rawCandidates.filter(player=>!blockedSet.has(player.id))
+      ordered.sort((a,b)=>{
+        const ha=a.handle.toLowerCase(),hb=b.handle.toLowerCase()
+        const aExact=prefixLen>0&&ha===prefix?1:0
+        const bExact=prefixLen>0&&hb===prefix?1:0
+        if(aExact!==bExact)return bExact-aExact
+        const aOnline=presenceMap.has(a.id)?1:0
+        const bOnline=presenceMap.has(b.id)?1:0
+        if(aOnline!==bOnline)return bOnline-aOnline
+        if(ha<hb)return -1
+        if(ha>hb)return 1
+        if(a.name<b.name)return -1
+        if(a.name>b.name)return 1
+        return a.id<b.id?-1:a.id>b.id?1:0
+      })
+      const roles=s.roles()
+      const selected:PlayerCandidateRow[]=[]
+      for(const candidate of ordered){
+        if(s.user(candidate.id,roles,'game').permissions.includes('game.join')){
+          selected.push(candidate)
+          if(selected.length>=PLAYER_SEARCH_LIMIT)break
+        }
+      }
+      if(selected.length===0)return {players:[]}
+      const placeholders=selected.map(()=>'?').join(',')
+      const details=s.all<PlayerSearchRow>(
+        `SELECT u.id,u.name,u.minecraftName,h.handle,
+                u.avatar IS NOT NULL hasAvatar,u.avatarRevision,
+                u.skin IS NOT NULL hasSkin,u.revision skinRevision,
+                (SELECT i.profileId FROM identities i WHERE i.userId=u.id) profileId
+         FROM users u JOIN account_handles h ON h.userId=u.id
+         WHERE u.id IN (${placeholders})`,
+        ...selected.map(player=>player.id)
+      )
+      const detailMap=new Map(details.map(row=>[row.id,row]))
+      const playersList=selected.flatMap(candidate=>{
+        const player=detailMap.get(candidate.id)
+        if(!player)return []
+        const presence=presenceMap.get(player.id)
+        const item:{
+          id:string,name:string,handle:string,minecraftName:string,
+          avatarUrl:string|null,skinUrl:string|null,profileId:string|null,
+          online:boolean,serverName?:string
+        }={
+          id:player.id,
+          name:player.name,
+          handle:player.handle,
+          minecraftName:player.minecraftName??player.name,
+          avatarUrl:avatarUrl(player.id,player.hasAvatar,player.avatarRevision),
+          skinUrl:player.hasSkin?'/api/looks/'+encodeURIComponent(player.id)+'/skin?v='+player.skinRevision:null,
+          profileId:player.profileId,
+          online:Boolean(presence?.online),
+        }
+        if(presence?.serverName!==undefined)item.serverName=presence.serverName
+        return [item]
+      })
+      return {players:playersList}
+    }
+    const handleFilter=rawHandle===undefined?null:normalizeHandleQuery(rawHandle)
+    const rows=handleFilter===null
+      ?s.all<{id:string,name:string,minecraftName?:string|null,handle?:string|null,skin:number|boolean,revision:number}>(
+        'SELECT id,name,skin IS NOT NULL skin,revision FROM users WHERE id<>? ORDER BY name',me.id)
+      :s.all<{id:string,name:string,minecraftName:string|null,handle:string,skin:number|boolean,revision:number}>(
+        `SELECT u.id,u.name,u.minecraftName,h.handle,u.skin IS NOT NULL skin,u.revision
+         FROM users u JOIN account_handles h ON h.userId=u.id
+         WHERE u.id<>? AND lower(h.handle)=? ORDER BY u.name`,me.id,handleFilter)
+    const eligible=rows.filter(player=>s.user(player.id).permissions.includes('game.join'))
+    return {players:eligible.map(({id,name,minecraftName,handle,skin,revision})=>{
+      const base=handleFilter===null
+        ?{id,name}
+        :{id,name,minecraftName:minecraftName??name,handle:handle??s.accountHandle(id,name)}
+      return includeAvatars
+        ?{...base,avatarUrl:skin?'/api/looks/'+encodeURIComponent(id)+'/skin?v='+revision:null}
+        :base
+    })}
+  }
+  route('GET','/api/chat/players',req=>players(req,true))
   route('POST','/api/chat/players',req=>players(req))
 
   route('POST','/api/chat/history',async(req)=>{
@@ -184,13 +352,13 @@ export function chat(s:Store,route:Routes){
       params.push(cursor.createdAt,cursor.createdAt,cursor.id)
     }
     params.push(61)
-    const rows=s.all<ChatMessage>(`SELECT m.id,m.channelId,m.senderId,u.name senderName,m.clientId,m.text,m.media,m.createdAt
+    const rows=s.all<ChatMessageRow>(`SELECT ${messageFields}
       FROM chat_messages m JOIN users u ON u.id=m.senderId ${where}
       ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...params)
     const hasMore=rows.length>60
     const page=(hasMore?rows.slice(0,60):rows).reverse()
     const messages=page.map(message=>({
-      ...message,reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+      ...messageView(message),reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
         sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,me.id,message.id)
     }))
     return {messages,hasMore,nextBefore:hasMore&&messages.length>0?messages[0].id:null}
@@ -206,7 +374,7 @@ export function chat(s:Store,route:Routes){
     check(!text.startsWith('/'),'Команды остаются в игровом чате.')
     const key=clientId(b.clientId)
     const {message,insertedChanges,notifyLabel}=s.atomic(()=>{
-      const existing=s.one<ChatMessage>(`SELECT m.id,m.channelId,m.senderId,u.name senderName,m.clientId,m.text,m.media,m.createdAt
+      const existing=s.one<ChatMessageRow>(`SELECT ${messageFields}
         FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.senderId=? AND m.clientId=?`,me.id,key)
       if(existing){
         check(existing.channelId===id,'Идентификатор отправки уже использован для другого чата.',409)
@@ -217,7 +385,7 @@ export function chat(s:Store,route:Routes){
       const inserted=s.run(`INSERT INTO chat_messages(id,channelId,senderId,clientId,text,media,createdAt) VALUES(?,?,?,?,?,?,?)`,
         messageId,id,me.id,key,text,resolved.json,now())
       if(resolved.mediaId)mediaApi.bindAttachment(resolved.mediaId,messageId,me.id,id)
-      const saved=s.one<ChatMessage>(`SELECT m.id,m.channelId,m.senderId,u.name senderName,m.clientId,m.text,m.media,m.createdAt
+      const saved=s.one<ChatMessageRow>(`SELECT ${messageFields}
         FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=?`,messageId)
       check(saved,'Не удалось сохранить сообщение.',500)
       return {message:saved,insertedChanges:inserted.changes,notifyLabel:resolved.label||'Вложение'}
@@ -232,7 +400,8 @@ export function chat(s:Store,route:Routes){
     if(insertedChanges&&text){
       const names=[...text.matchAll(/@([A-Za-z0-9_]{3,16})/g)].map(match=>match[1].toLowerCase())
       for(const name of new Set(names)){
-        const mentioned=s.one<{id:string}>('SELECT id FROM users WHERE lower(name)=?',name)
+        const mentioned=s.one<{id:string}>(`SELECT userId id FROM account_handles WHERE handle=?
+          UNION ALL SELECT id FROM users WHERE lower(name)=? AND NOT EXISTS(SELECT 1 FROM account_handles WHERE handle=?) LIMIT 1`,name,name,name)
         const eligible=mentioned&&s.user(mentioned.id).permissions.includes('game.join')
         let allowed=Boolean(eligible&&mentioned&&mentioned.id!==me.id)
         if(allowed&&(channel.kind==='group'||channel.kind==='dm')){
@@ -247,7 +416,7 @@ export function chat(s:Store,route:Routes){
         if(allowed)notify(s,mentioned!.id,'chat.mention',me.name+' упоминает вас: '+text.slice(0,160))
       }
     }
-    return {message}
+    return {message:messageView(message)}
   })
 
   route('POST','/api/chat/group',async(req)=>{
@@ -497,9 +666,11 @@ export function chat(s:Store,route:Routes){
     const row=s.one<{channelId:string}>('SELECT channelId FROM chat_messages WHERE id=?',messageId)
     check(row,'Сообщение не найдено.',404)
     const channel=getChannel(me.id,row.channelId)
-    const exists=s.one('SELECT 1 FROM chat_reactions WHERE messageId=? AND userId=? AND emoji=?',messageId,me.id,emoji)
-    if(exists)s.run('DELETE FROM chat_reactions WHERE messageId=? AND userId=? AND emoji=?',messageId,me.id,emoji)
-    else s.run('INSERT INTO chat_reactions(messageId,userId,emoji,createdAt) VALUES(?,?,?,?)',messageId,me.id,emoji,now())
+    s.atomic(()=>{
+      s.run('UPDATE chat_messages SET text=text WHERE id=?',messageId)
+      const removed=s.run('DELETE FROM chat_reactions WHERE messageId=? AND userId=? AND emoji=?',messageId,me.id,emoji)
+      if(!removed.changes)s.run('INSERT INTO chat_reactions(messageId,userId,emoji,createdAt) VALUES(?,?,?,?)',messageId,me.id,emoji,now())
+    })
     publishChatEvent(s,row.channelId,channel.kind,'reaction')
     return {reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
       sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,me.id,messageId)}

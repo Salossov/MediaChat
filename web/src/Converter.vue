@@ -1,11 +1,24 @@
 <script setup lang="ts">
 import { computed, ref, reactive, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move } from 'lucide-vue-next'
+import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move, Lock, Unlock, ChevronDown } from 'lucide-vue-next'
 import './editor.css'
 import Timeline from './Timeline.vue'
 import FrameTools from './FrameTools.vue'
 import { useSite } from './store'
 import { errorText, uploadFile } from './api'
+import {
+  ASPECT_PRESETS,
+  EMOTE_LIMITS,
+  adjustLinkedDimension,
+  fitAspectWithin,
+  fitWithin,
+  presetAspectRatio,
+  previewBoxSize,
+  resolveKindSwitch,
+  validateDimensions,
+  type AspectPreset,
+  type EmoteKind,
+} from './mediaDimensions'
 declare global { var mediaWorkerSource: string }
 import type { Media, Reply, Options, Request } from './media'
 
@@ -15,13 +28,39 @@ const site = useSite()
 
 type Output = { url: string, filename: string, blob: Blob, count: number }
 type PlayCacheKey = { start: number, seconds: number, fps: number }
+type SectionKey = 'type' | 'frame' | 'dimensions' | 'playback' | 'export'
 
 const formats = ['webp', 'avif', 'png'] as const
 const kinds = { sticker: ['Стикер', Sticker], emoji: ['Эмодзи', Smile] } as const
-const kind = ref<keyof typeof kinds>('sticker')
-const sizes = computed(() => kind.value === 'sticker' ? [128, 256, 512] : [64, 96, 128])
+const kind = ref<EmoteKind>('sticker')
+const limits = computed(() => EMOTE_LIMITS[kind.value])
+const sizes = computed(() => limits.value.presets)
 const original = { zoom: 1, rotation: 0, flip: false, panX: 0, panY: 0, fill: false }
-const opts = reactive<Required<Options>>({ ...original, size: 256, format: 'webp', animated: false, start: 0, seconds: 2, fps: 12, quality: 82 })
+const opts = reactive<Required<Options>>({
+  ...original,
+  size: 256,
+  width: 256,
+  height: 256,
+  format: 'webp',
+  animated: false,
+  start: 0,
+  seconds: 2,
+  fps: 12,
+  quality: 82,
+})
+const sizeCustomized = ref(false)
+const aspectPreset = ref<AspectPreset>('1:1')
+const lockAspect = ref(true)
+const draftWidth = ref('256')
+const draftHeight = ref('256')
+const sizeNotice = ref('')
+const sections = reactive<Record<SectionKey, boolean>>({
+  type: true,
+  frame: true,
+  dimensions: true,
+  playback: true,
+  export: true,
+})
 
 const input = ref<HTMLInputElement>()
 const canvas = ref<HTMLCanvasElement>()
@@ -48,7 +87,12 @@ const maxStart = computed(() => Math.max(0, Math.floor((duration.value - .1) * 1
 const maxLength = computed(() => Math.max(.1, Math.min(5, Math.floor((duration.value - opts.start) * 100) / 100)))
 const animated = computed(() => opts.animated && duration.value > 0)
 const count = computed(() => animated.value ? Math.max(1, Math.round(opts.fps * opts.seconds)) : 1)
-const tooBig = computed(() => count.value * opts.size ** 2 > 16777216)
+const dimCheck = computed(() => validateDimensions(opts.width, opts.height, kind.value, count.value))
+const tooBig = computed(() => !dimCheck.value.valid)
+const previewDims = computed(() => previewBoxSize(opts.width, opts.height, 384))
+const isPresetSize = (n: number) => opts.width === n && opts.height === n
+const boardStyle = computed(() => file.value ? { aspectRatio: `${previewDims.value.width} / ${previewDims.value.height}` } : undefined)
+const outputMeta = computed(() => `${opts.width} × ${opts.height} px · ${count.value} ${count.value === 1 ? 'кадр' : count.value < 5 ? 'кадра' : 'кадров'}`)
 
 let worker: Worker | undefined
 let bitmap: ImageBitmap | undefined
@@ -145,32 +189,106 @@ onUnmounted(() => {
   reset()
 })
 
+function syncDraftDims() {
+  draftWidth.value = String(opts.width)
+  draftHeight.value = String(opts.height)
+  opts.size = Math.max(opts.width, opts.height)
+}
+
+function setOutputSize(width: number, height: number, customized: boolean, notice = '') {
+  opts.width = width
+  opts.height = height
+  sizeCustomized.value = customized
+  sizeNotice.value = notice
+  syncDraftDims()
+  clear()
+  void nextTick(() => {
+    pan(opts.panX, opts.panY)
+    paint()
+  })
+}
+
+function selectPresetSize(n: number) {
+  if (locked.value) return
+  aspectPreset.value = '1:1'
+  setOutputSize(n, n, false)
+}
+
+function applyAspectPreset(preset: AspectPreset) {
+  if (locked.value) return
+  aspectPreset.value = preset
+  lockAspect.value = true
+  const ratio = presetAspectRatio(preset, info.value?.width, info.value?.height)
+  if (!ratio) {
+    sizeNotice.value = preset === 'source' ? 'Загрузите файл, чтобы взять пропорции исходника.' : ''
+    return
+  }
+  const targetMax = Math.max(opts.width, opts.height, limits.value.defaultSize)
+  const fitted = fitAspectWithin(ratio, Math.min(targetMax, limits.value.max), limits.value.max)
+  setOutputSize(fitted.width, fitted.height, true)
+}
+
+function fitToSource() {
+  if (locked.value || !info.value) return
+  const fitted = fitWithin(info.value.width, info.value.height, limits.value.max)
+  aspectPreset.value = 'source'
+  setOutputSize(fitted.width, fitted.height, true)
+}
+
+function toggleAspectLock() {
+  lockAspect.value = !lockAspect.value
+  if (lockAspect.value && opts.width !== opts.height) {
+    aspectPreset.value = 'source'
+  }
+}
+
+function commitDimension(axis: 'width' | 'height') {
+  const rawText = axis === 'width' ? draftWidth.value : draftHeight.value
+  const parsed = Number(rawText)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    sizeNotice.value = `Введите целое число от 1 до ${limits.value.max} px.`
+    syncDraftDims()
+    return
+  }
+  const ratio = lockAspect.value && aspectPreset.value !== 'source'
+    ? presetAspectRatio(aspectPreset.value, info.value?.width, info.value?.height)
+    : undefined
+  const next = adjustLinkedDimension(axis, parsed, opts.width, opts.height, kind.value, lockAspect.value, ratio)
+  const label = kind.value === 'emoji' ? 'эмодзи' : 'стикера'
+  const notice = next.clamped ? `Размер ограничен лимитом для ${label}: до ${limits.value.max} × ${limits.value.max} px.` : ''
+  setOutputSize(next.width, next.height, true, notice)
+}
+
 function paint(frame?: ImageBitmap, naturalAspect = false) {
   const target = frame || activeFrame || bitmap
   const useNatural = frame ? naturalAspect : (activeFrame ? activeNaturalAspect : false)
   if (!target || !canvas.value || !info.value) return
   const { width: w, height: h } = info.value
-  const n = canvas.value.width
+  const cw = canvas.value.width
+  const ch = canvas.value.height
   const ctx = canvas.value.getContext('2d')!
-  ctx.clearRect(0, 0, n, n)
+  ctx.clearRect(0, 0, cw, ch)
   ctx.save()
-  ctx.translate(n * (.5 + opts.panX), n * (.5 + opts.panY))
+  ctx.translate(cw * (.5 + opts.panX), ch * (.5 + opts.panY))
   ctx.scale(opts.flip ? -1 : 1, 1)
   ctx.rotate(opts.rotation * Math.PI / 180)
+  const factor = (opts.fill ? Math.max(cw / w, ch / h) : Math.min(cw / w, ch / h)) * opts.zoom
   if (useNatural) {
-    const factor = (opts.fill ? Math.max(n / w, n / h) : Math.min(n / w, n / h)) * opts.zoom
     const dw = w * factor
     const dh = h * factor
     ctx.drawImage(target, -dw / 2, -dh / 2, dw, dh)
   } else {
-    const side = n * opts.zoom * (opts.fill ? Math.max(w, h) / Math.min(w, h) : 1)
+    const side = Math.max(w, h) * factor
     ctx.drawImage(target, -side / 2, -side / 2, side, side)
   }
   ctx.restore()
   if (mini.value) {
     const small = mini.value.getContext('2d')!
     small.clearRect(0, 0, 96, 96)
-    small.drawImage(canvas.value, 0, 0, 96, 96)
+    const scale = Math.min(96 / cw, 96 / ch)
+    const mw = cw * scale
+    const mh = ch * scale
+    small.drawImage(canvas.value, (96 - mw) / 2, (96 - mh) / 2, mw, mh)
   }
 }
 
@@ -201,15 +319,15 @@ function setZoom(percent: number) {
 
 function pan(x: number, y: number) {
   if (!info.value || locked.value || result.value) return
+  const cw = canvas.value?.width || previewDims.value.width
+  const ch = canvas.value?.height || previewDims.value.height
   const { width, height } = info.value
   const w = opts.rotation % 180 ? height : width, h = opts.rotation % 180 ? width : height
-  const scale = opts.zoom / (opts.fill ? Math.min(w, h) : Math.max(w, h))
-  const limit = (v: number, side: number) => {
-    const max = Math.abs(side * scale - 1) / 2
-    return Math.max(-max, Math.min(max, v))
-  }
-  opts.panX = limit(x, w)
-  opts.panY = limit(y, h)
+  const factor = (opts.fill ? Math.max(cw / w, ch / h) : Math.min(cw / w, ch / h)) * opts.zoom
+  const maxX = Math.max(0, (w * factor / cw - 1) / 2)
+  const maxY = Math.max(0, (h * factor / ch - 1) / 2)
+  opts.panX = clamp(x, -maxX, maxX)
+  opts.panY = clamp(y, -maxY, maxY)
 }
 
 let drag = { x: 0, y: 0 }
@@ -220,8 +338,8 @@ function startDrag(e: PointerEvent) {
 }
 function move(e: PointerEvent) {
   if (!canvas.value?.hasPointerCapture(e.pointerId)) return
-  const side = canvas.value.clientWidth
-  pan(opts.panX + (e.clientX - drag.x) / side, opts.panY + (e.clientY - drag.y) / side)
+  const rect = canvas.value.getBoundingClientRect()
+  pan(opts.panX + (e.clientX - drag.x) / Math.max(1, rect.width), opts.panY + (e.clientY - drag.y) / Math.max(1, rect.height))
   drag = { x: e.clientX, y: e.clientY }
 }
 
@@ -244,7 +362,14 @@ watch([opts, kind], () => {
   paint()
 }, { flush: 'post' })
 
-watch(kind, () => { opts.size = sizes.value[1] })
+watch(kind, (nextKind) => {
+  const next = resolveKindSwitch(opts.width, opts.height, nextKind, sizeCustomized.value)
+  const label = nextKind === 'emoji' ? 'эмодзи' : 'стикера'
+  const notice = next.clamped
+    ? `Размер уменьшен до ${next.width} × ${next.height} px (лимит для ${label} — ${EMOTE_LIMITS[nextKind].max} px).`
+    : ''
+  setOutputSize(next.width, next.height, sizeCustomized.value, notice)
+})
 watch(maxLength, max => { opts.seconds = Math.min(opts.seconds, max) })
 watch(() => opts.animated, (isAnim) => {
   if (!isAnim) {
@@ -555,20 +680,19 @@ async function saveCopy() {
         <button v-else class="secondary" :disabled="saving" @click="input?.click()"><RefreshCw :size="15" />Заменить</button>
       </div>
       <div class="artboard" :class="{ over, blank: !file }" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="load($event.dataTransfer?.files[0])">
-        <div class="board">
+        <div class="board" :style="boardStyle">
           <button v-if="!file" class="drop" @click="input?.click()">
-            <span class="sample-stack" aria-hidden="true"><i></i><i></i><ImagePlus :size="36" /></span>
-            <strong>Выберите фото или видео</strong>
+            <ImagePlus :size="28" aria-hidden="true" />
+            <strong>Выбрать фото или видео</strong>
             <span>Перетащите файл или вставьте из буфера</span>
-            <span class="primary">Выбрать файл</span>
-            <small>PNG, APNG, WebP, AVIF, JPEG<br>MP4, MKV, AVI до 64 МиБ</small>
+            <small>PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI · до 64 МиБ</small>
           </button>
           <template v-else>
             <canvas
               v-show="!result"
               ref="canvas"
-              width="384"
-              height="384"
+              :width="previewDims.width"
+              :height="previewDims.height"
               tabindex="0"
               aria-label="Положение кадра. Перемещайте мышью или стрелками"
               @wheel.prevent="setZoom(opts.zoom * 100 - Math.sign($event.deltaY) * 5)"
@@ -626,64 +750,130 @@ async function saveCopy() {
     </Timeline>
 
     <fieldset class="settings inspector" :disabled="locked">
-      <div class="tabs">
-        <button v-for="([label, icon], k) in kinds" :key="k" :class="{ active: kind === k }" :aria-pressed="kind === k" @click="kind = k">
-          <component :is="icon" :size="19" />{{ label }}
+      <section class="editor-group">
+        <button type="button" class="editor-group-head" :aria-expanded="sections.type" @click="sections.type = !sections.type">
+          <span>Тип</span><ChevronDown :size="15" :class="{ folded: !sections.type }" />
         </button>
-      </div>
-      <div v-show="info" class="chat-sample" :class="{ emoji: kind === 'emoji' }">
-        <div>
-          <span>&lt;{{ site.user?.name || 'Игрок' }}&gt;</span> {{ kind === 'emoji' ? 'Класс!' : '' }}
-          <canvas v-show="!result" ref="mini" width="96" height="96" aria-label="Вид в чате" />
-          <img v-if="result" :src="result.url" alt="Результат в чате">
+        <div v-show="sections.type" class="editor-group-body">
+          <div class="tabs" role="group" aria-label="Тип изображения">
+            <button v-for="([label, icon], k) in kinds" :key="k" :class="{ active: kind === k }" :aria-pressed="kind === k" @click="kind = k">
+              <component :is="icon" :size="19" />{{ label }}
+            </button>
+          </div>
+          <div v-show="info" class="chat-sample" :class="{ emoji: kind === 'emoji' }">
+            <div>
+              <span>&lt;{{ site.user?.name || 'Игрок' }}&gt;</span> {{ kind === 'emoji' ? 'Класс!' : '' }}
+              <canvas v-show="!result" ref="mini" width="96" height="96" aria-label="Вид в чате" />
+              <img v-if="result" :src="result.url" alt="Результат в чате">
+            </div>
+            <small>В чате</small>
+          </div>
         </div>
-        <small>В чате</small>
-      </div>
-      <div class="setrow">
-        <strong>Кадр</strong>
-        <div class="options">
-          <button :class="{ active: !opts.fill }" :aria-pressed="!opts.fill" @click="opts.fill = false; opts.panX = opts.panY = 0">Вписать</button>
-          <button :class="{ active: opts.fill }" :aria-pressed="opts.fill" @click="opts.fill = true; opts.panX = opts.panY = 0">Обрезать</button>
+      </section>
+
+      <section class="editor-group">
+        <button type="button" class="editor-group-head" :aria-expanded="sections.frame" @click="sections.frame = !sections.frame">
+          <span>Кадр и пропорции</span><ChevronDown :size="15" :class="{ folded: !sections.frame }" />
+        </button>
+        <div v-show="sections.frame" class="editor-group-body">
+          <div class="setrow">
+            <strong>Кадр</strong>
+            <div class="options">
+              <button :class="{ active: !opts.fill }" :aria-pressed="!opts.fill" @click="opts.fill = false; opts.panX = opts.panY = 0">Вписать</button>
+              <button :class="{ active: opts.fill }" :aria-pressed="opts.fill" @click="opts.fill = true; opts.panX = opts.panY = 0">Обрезать</button>
+            </div>
+          </div>
+          <div class="stack-row">
+            <div class="spread">
+              <small>Пропорции</small>
+              <button type="button" class="inline-toggle" :aria-pressed="lockAspect" :title="lockAspect ? 'Свободные пропорции' : 'Сохранять пропорции'" @click="toggleAspectLock">
+                <Lock v-if="lockAspect" :size="13" /><Unlock v-else :size="13" />{{ lockAspect ? 'Фикс. пропорций' : 'Свободно' }}
+              </button>
+            </div>
+            <div class="options aspect-presets" role="group" aria-label="Пресеты пропорций">
+              <button v-for="p in ASPECT_PRESETS" :key="p" type="button" :class="{ active: aspectPreset === p }" :aria-pressed="aspectPreset === p" @click="applyAspectPreset(p)">
+                {{ p === 'source' ? 'Src' : p }}
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
-      <template v-if="duration">
-        <div class="spread animline">
-          <strong class="row"><Film :size="18" />Анимация</strong>
-          <button role="switch" aria-label="Анимация" :aria-checked="opts.animated" @click="opts.animated = !opts.animated"></button>
+      </section>
+
+      <section class="editor-group">
+        <button type="button" class="editor-group-head" :aria-expanded="sections.dimensions" @click="sections.dimensions = !sections.dimensions">
+          <span>Размеры</span><small class="group-meta">{{ opts.width }} × {{ opts.height }}</small><ChevronDown :size="15" :class="{ folded: !sections.dimensions }" />
+        </button>
+        <div v-show="sections.dimensions" class="editor-group-body">
+          <div class="setrow">
+            <strong>Размер</strong>
+            <div class="options">
+              <button v-for="n in sizes" :key="n" :aria-pressed="isPresetSize(n)" :class="{ active: isPresetSize(n) }" @click="selectPresetSize(n)">{{ n }} px</button>
+            </div>
+          </div>
+          <div class="custom-dims">
+            <label class="dim-field">
+              <span>W</span>
+              <input v-model="draftWidth" type="number" inputmode="numeric" min="1" :max="limits.max" step="1" aria-label="Ширина, px"
+                @change="commitDimension('width')" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()">
+            </label>
+            <label class="dim-field">
+              <span>H</span>
+              <input v-model="draftHeight" type="number" inputmode="numeric" min="1" :max="limits.max" step="1" aria-label="Высота, px"
+                @change="commitDimension('height')" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()">
+            </label>
+            <button v-if="info" type="button" class="secondary dim-fit" title="Подогнать под пропорции исходника" @click="fitToSource">Src</button>
+          </div>
+          <small class="limit-hint">Лимит для {{ kind === 'emoji' ? 'эмодзи' : 'стикера' }}: до {{ limits.max }} × {{ limits.max }} px</small>
+          <small v-if="sizeNotice" class="size-notice" role="status">{{ sizeNotice }}</small>
         </div>
-        <label class="setrow">
-          <strong>Начало</strong>
-          <span class="range"><input v-model.number="opts.start" aria-label="Начало" type="range" min="0" :max="maxStart" step=".01" @change="requestScrub(opts.start, true)">{{ opts.start.toFixed(2) }} с</span>
-        </label>
-        <template v-if="animated">
+      </section>
+
+      <section v-if="duration" class="editor-group">
+        <button type="button" class="editor-group-head" :aria-expanded="sections.playback" @click="sections.playback = !sections.playback">
+          <span class="row"><Film :size="16" />Анимация</span><ChevronDown :size="15" :class="{ folded: !sections.playback }" />
+        </button>
+        <div v-show="sections.playback" class="editor-group-body">
+          <div class="spread">
+            <strong>Включить анимацию</strong>
+            <button role="switch" aria-label="Анимация" :aria-checked="opts.animated" @click="opts.animated = !opts.animated"></button>
+          </div>
           <label class="setrow">
-            <strong>Длительность</strong>
-            <span class="range"><input v-model.number="opts.seconds" aria-label="Длительность" type="range" min=".1" :max="maxLength" step=".01">{{ opts.seconds.toFixed(2) }} с</span>
+            <strong>Начало</strong>
+            <span class="range"><input v-model.number="opts.start" aria-label="Начало" type="range" min="0" :max="maxStart" step=".01" @change="requestScrub(opts.start, true)">{{ opts.start.toFixed(2) }} с</span>
           </label>
-          <label class="setrow">
-            <strong>Частота</strong>
-            <span class="range"><input v-model.number="opts.fps" aria-label="Частота" type="range" min="6" max="24">{{ opts.fps }} к/с</span>
+          <template v-if="animated">
+            <label class="setrow">
+              <strong>Длительность</strong>
+              <span class="range"><input v-model.number="opts.seconds" aria-label="Длительность" type="range" min=".1" :max="maxLength" step=".01">{{ opts.seconds.toFixed(2) }} с</span>
+            </label>
+            <label class="setrow">
+              <strong>Частота</strong>
+              <span class="range"><input v-model.number="opts.fps" aria-label="Частота" type="range" min="6" max="24">{{ opts.fps }} к/с</span>
+            </label>
+            <small v-if="opts.format === 'avif'">Анимированный AVIF заменяет прозрачность темным фоном. WebP и APNG сохранят прозрачность.</small>
+          </template>
+        </div>
+      </section>
+
+      <section class="editor-group">
+        <button type="button" class="editor-group-head" :aria-expanded="sections.export" @click="sections.export = !sections.export">
+          <span>Экспорт</span><small class="group-meta">{{ outputMeta }}</small><ChevronDown :size="15" :class="{ folded: !sections.export }" />
+        </button>
+        <div v-show="sections.export" class="editor-group-body">
+          <div class="setrow export-format">
+            <strong>Формат</strong>
+            <div class="options">
+              <button v-for="f in formats" :key="f" :aria-pressed="opts.format === f" :class="{ active: opts.format === f }" @click="opts.format = f">{{ f === 'png' && count > 1 ? 'APNG' : f === 'webp' ? 'WebP' : f.toUpperCase() }}</button>
+            </div>
+          </div>
+          <label v-if="opts.format !== 'png'" class="setrow">
+            <strong>Качество</strong>
+            <span class="range"><input v-model.number="opts.quality" aria-label="Качество" type="range" min="1" max="100">{{ opts.quality }}%</span>
           </label>
-          <small v-if="opts.format === 'avif'">Анимированный AVIF заменяет прозрачность темным фоном. WebP и APNG сохранят прозрачность.</small>
-        </template>
-      </template>
-      <div class="setrow export-format">
-        <strong>Формат</strong>
-        <div class="options">
-          <button v-for="f in formats" :key="f" :aria-pressed="opts.format === f" :class="{ active: opts.format === f }" @click="opts.format = f">{{ f === 'png' && count > 1 ? 'APNG' : f === 'webp' ? 'WebP' : f.toUpperCase() }}</button>
         </div>
-      </div>
-      <div class="setrow">
-        <strong>Размер</strong>
-        <div class="options">
-          <button v-for="n in sizes" :key="n" :aria-pressed="opts.size === n" :class="{ active: opts.size === n }" @click="opts.size = n">{{ n }} px</button>
-        </div>
-      </div>
-      <label v-if="opts.format !== 'png'" class="setrow">
-        <strong>Качество</strong>
-        <span class="range"><input v-model.number="opts.quality" aria-label="Качество" type="range" min="1" max="100">{{ opts.quality }}%</span>
-      </label>
-      <small v-if="tooBig" class="error">Уменьшите размер, частоту или длительность. Кадры занимают больше 64 МБ.</small>
+      </section>
+
+      <small v-if="tooBig" class="error">{{ dimCheck.error }}</small>
       <div v-if="result" class="exported">
         <a class="primary savefile" :href="result.url" :download="result.filename"><Download :size="18" />Скачать {{ result.filename.split('.').pop()?.toUpperCase() }} · {{ bytes(result.blob.size) }}</a>
         <button v-if="saved" class="secondary" data-action="open-copy" @click="site.page = 'files'"><FolderOpen :size="18" />Показать копию на диске</button>

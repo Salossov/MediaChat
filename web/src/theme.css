@@ -8,17 +8,17 @@ h1,h2,h3,.brand,.shell .ts-title{font-family:"Instrument Sans","Segoe UI Variabl
 .brand svg path:first-child{fill:#4caa90}
 .brand svg path:nth-child(2){fill:var(--accent)}
 .brand svg path:last-child{fill:#142925}
-.shell{max-width:1460px;padding-inline:clamp(20px,3vw,40px)}
+.shell{max-width:none;padding-inline:clamp(20px,3vw,40px)}
 .shell .top{min-height:74px;border-color:var(--line)}
 .shell .brand{font-size:23px}
 .shell .top nav{gap:clamp(18px,2.4vw,36px)}
 .shell .top nav button{font-size:15px;font-weight:500;letter-spacing:normal}
-.shell nav button.active{color:var(--accent)}
+.shell .top > nav button.active{color:var(--accent)}
 .shell main{min-width:0;padding:28px 0 16px}
-.shell:not([data-view=files],[data-view=converter]) main{width:min(100%,1100px);margin-inline:auto}
 .shell .ts-title,.profile-heading h1{font-size:30px;font-weight:620;letter-spacing:-.03em}
 .shell .ts-title{margin-bottom:20px}
 .shell .identity{padding-left:12px}
+.shell .identity .community-bell-count{display:grid;overflow:visible}
 .shell footer{padding:18px 0 22px}
 .profile-heading{margin-bottom:24px}
 .profile-tabs{min-width:min(100%,420px)}
@@ -79,3 +79,8 @@ dialog{background:var(--well);border-color:#44514f}
   .auth .landscape::after{background:linear-gradient(0deg,#101416 28%,#101416ed 62%,#10141630)}
 }
 @media(max-width:365px){.shell .top nav button{font-size:12px}}
+
+/* Keep both ends of the navigation reachable when it overflows. */
+.shell .top nav{min-width:0;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.shell .top nav button{flex:0 0 auto;white-space:nowrap}
+@media(max-width:959px){.shell .top nav{justify-content:flex-start}}

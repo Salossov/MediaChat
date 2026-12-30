@@ -66,6 +66,7 @@ final class GameSession {
         token = null;
         trustedConnection = null;
         WaterMediaBridge.clear();
+        net.minecraft.client.Minecraft.getInstance().execute(ChatImageCache::ensureSession);
         if (old != null) GameApi.post("/api/logout", new JsonObject(), old);
     }
 

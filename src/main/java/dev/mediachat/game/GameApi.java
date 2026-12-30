@@ -5,9 +5,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
@@ -61,6 +63,19 @@ public final class GameApi {
 
     public static CompletableFuture<JsonObject> get(String path, String bearer) {
         return request(path, null, bearer);
+    }
+
+    static CompletableFuture<WebSocket> openMetricsSocket(String bearer, WebSocket.Listener listener) {
+        try {
+            URI origin = origin();
+            URI endpoint = new URI("https".equalsIgnoreCase(origin.getScheme()) ? "wss" : "ws",
+                    null, origin.getHost(), origin.getPort(), "/api/metrics/socket", null, null);
+            return HTTP.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer " + bearer)
+                    .buildAsync(endpoint, listener);
+        } catch (RuntimeException | URISyntaxException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     public static String string(JsonElement value) {

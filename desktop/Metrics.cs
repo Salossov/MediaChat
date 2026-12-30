@@ -175,6 +175,7 @@ internal sealed class MetricsClient : IDisposable
 {
     private readonly HttpClient http;
     private readonly Uri origin;
+    internal Uri Origin => origin;
 
     internal MetricsClient(string apiOrigin, HttpMessageHandler handler = null)
     {
@@ -186,7 +187,7 @@ internal sealed class MetricsClient : IDisposable
         http = new HttpClient(handler ?? new HttpClientHandler
         {
             AllowAutoRedirect = false, UseCookies = false, UseProxy = !uri.IsLoopback
-        }) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(10) };
+        }) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 8192 };
     }
 
     internal async Task<MetricsConfig> Configuration(string token, CancellationToken ct)

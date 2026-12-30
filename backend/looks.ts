@@ -68,12 +68,29 @@ function selfLook(s:Store,userId:string):LookEntry{
 
 function gameViewer(s:Store,req:Request){
   const game=session(s,req,'game')
-  const viewer=s.user(game.userId)
+  const viewer=s.gameUser(game.userId)
   permit(viewer,'game.join')
   return viewer
 }
 
 export function looks(s:Store,route:Routes){
+  route('GET','/api/looks/:id/avatar',(req,{id})=>{
+    const current=session(s,req)
+    if(current.kind==='game')permit(s.gameUser(current.userId),'game.join')
+    const row=s.one<{data:Uint8Array<ArrayBuffer>|null}>('SELECT avatar data FROM users WHERE id=?',id)
+    check(row?.data,'Аватар не найден.',404)
+    return new Response(row.data,{
+      headers:{
+        'Content-Type':'image/png',
+        'Content-Length':String(row.data.byteLength),
+        'Cache-Control':'private, no-store',
+        'X-Content-Type-Options':'nosniff',
+        'Content-Security-Policy':"default-src 'none'; sandbox",
+        'Referrer-Policy':'no-referrer',
+        'X-Frame-Options':'DENY'
+      }
+    })
+  })
   route('POST','/api/game/looks',async req=>{
     const viewer=gameViewer(s,req)
     const body=await json(req,MAX_LOOK_REQUEST_BYTES)

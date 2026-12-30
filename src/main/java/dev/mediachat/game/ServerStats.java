@@ -35,8 +35,8 @@ import org.slf4j.LoggerFactory;
 public final class ServerStats {
     private static final Logger LOGGER = LoggerFactory.getLogger(ServerStats.class);
     private static final String SERVER_KEY = System.getenv("MEDIA_CHAT_SERVER_KEY");
-    private static final String SERVER_ID = normalizeServerId(System.getenv().getOrDefault("MEDIA_CHAT_SERVER_ID", "main"));
     private static final Pattern VALID_SERVER_ID = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,47}$");
+    private static final String SERVER_ID = normalizeServerId(System.getenv().getOrDefault("MEDIA_CHAT_SERVER_ID", "main"));
     private static final long MIN_HEARTBEAT_GAP_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final long FLUSH_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(15);
     private static final long DISTANCE_SAMPLE_NANOS = TimeUnit.SECONDS.toNanos(1);

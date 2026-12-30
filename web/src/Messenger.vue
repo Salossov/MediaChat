@@ -1,0 +1,1734 @@
+<script setup lang="ts">
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
+import {
+  ArrowDown,
+  ChevronLeft,
+  Globe,
+  ImagePlus,
+  Link2,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Server,
+  Settings2,
+  Smile,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-vue-next'
+import './messenger.css'
+import { errorText } from './api'
+import { useSite } from './store'
+import {
+  chatImageUrl,
+  chatPackItemUrl,
+  type ChatChannel,
+  type ChatGroupAccess,
+  type ChatInlineEmojiSpan,
+  type ChatPack,
+  type ChatPackItem,
+  type ChatPlayer,
+  type ChatSendInlineEmojiSpan,
+  type ChatSendMedia,
+  type MessengerMessage,
+} from './messengerApi'
+import { useMessenger } from './messengerState'
+import MessengerAvatar from './MessengerAvatar.vue'
+import MessengerAttachment from './MessengerAttachment.vue'
+import MessengerDialogs from './MessengerDialogs.vue'
+
+type StagedAttachment =
+  | { kind: 'image'; mediaId: string; name: string; size: number; url: string }
+  | { kind: 'link'; url: string; name?: string }
+  | { kind: 'pack_sticker'; packId: string; itemId: string; label: string; packName: string; url: string }
+
+interface InlineToken {
+  token: string
+  packId: string
+  itemId: string
+  packName: string
+  itemName: string
+}
+
+interface TextSegment {
+  kind: 'text' | 'mention' | 'emoji'
+  value: string
+  key: string
+  url?: string
+  label?: string
+}
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const MAX_INLINE_EMOJIS = 24
+const MENTION_TOKEN_RE = /@([A-Za-z0-9_]{3,16})/g
+
+const QUICK_REACTIONS = [
+  { code: ':heart:', glyph: '♥', label: 'Сердце' },
+  { code: ':smile:', glyph: '😊', label: 'Улыбка' },
+  { code: ':laugh:', glyph: '😄', label: 'Смех' },
+  { code: ':surprised:', glyph: '😮', label: 'Удивление' },
+  { code: ':sad:', glyph: '😢', label: 'Грусть' },
+  { code: ':angry:', glyph: '😠', label: 'Злость' },
+  { code: ':thumbs_up:', glyph: '👍', label: 'Нравится' },
+  { code: ':fire:', glyph: '🔥', label: 'Огонь' },
+] as const
+
+const REACTION_ALIAS_GLYPHS: Readonly<Record<string, string>> = {
+  ':thumbsup:': '👍',
+  ':plus_one:': '👍',
+  ':thumbs_down:': '👎',
+  ':thumbsdown:': '👎',
+  ':sparkles:': '✨',
+  ':check:': '✓',
+  ':white_check_mark:': '✓',
+  ':heavy_check_mark:': '✓',
+  ':eyes:': '👀',
+  ':wow:': '😮',
+  ':star:': '⭐',
+  ':clap:': '👏',
+  ':ok:': '👌',
+  ':cry:': '😭',
+  ':sob:': '😭',
+  ':joy:': '😂',
+  ':love:': '😍',
+  ':thinking:': '🤔',
+  ':wave:': '👋',
+  ':party:': '🎉',
+  ':rocket:': '🚀',
+  ':skull:': '💀',
+  ':slightly_smiling_face:': '🙂',
+}
+
+const REACTION_GLYPHS = new Map<string, string>([
+  ...Object.entries(REACTION_ALIAS_GLYPHS),
+  ...QUICK_REACTIONS.map(r => [r.code, r.glyph] as const),
+])
+const REACTION_LABELS = new Map<string, string>(QUICK_REACTIONS.map(r => [r.code, r.label]))
+
+const site = useSite()
+const messenger = useMessenger()
+const dialogs = ref<InstanceType<typeof MessengerDialogs>>()
+
+const canSend = computed(() => site.can('chat.send'))
+const canCreateGroup = computed(() => site.can('groups.create'))
+const canUsePacks = computed(() => site.can('packs.view'))
+
+const mobileView = ref<'list' | 'chat'>('list')
+const channelQuery = ref('')
+const composerError = ref('')
+const uploading = ref(false)
+const fileInput = ref<HTMLInputElement>()
+const composerInput = ref<HTMLTextAreaElement>()
+const scroller = ref<HTMLElement>()
+const streamContent = ref<HTMLElement>()
+const stickToBottom = ref(true)
+const showScrollBottom = ref(false)
+let loadingOlderActive = false
+let streamObserver: ResizeObserver | null = null
+let pinRafId = 0
+
+// Per-channel staged attachments and inline emoji tokens
+const stagedByChannel = ref<Record<string, StagedAttachment | null>>({})
+const inlineTokensByChannel = ref<Record<string, InlineToken[]>>({})
+
+// Active popovers
+const reactionPickerFor = ref<string | null>(null)
+const packPopoverOpen = ref(false)
+const packTab = ref<'sticker' | 'emoji'>('sticker')
+
+// @-mention autocomplete
+const mentionOpen = ref(false)
+const mentionQuery = ref('')
+const mentionRange = ref<{ start: number; end: number } | null>(null)
+const mentionIndex = ref(0)
+const mentionResults = ref<ChatPlayer[]>([])
+const mentionLoading = ref(false)
+let mentionTimer = 0
+let mentionRequestId = 0
+
+// Cached player index for DM online/avatar display
+const knownPlayers = ref<Map<string, ChatPlayer>>(new Map())
+
+const currentDraft = computed(() => {
+  const id = messenger.activeChannelId.value
+  return id ? (messenger.drafts.value[id] ?? '') : ''
+})
+
+const currentStaged = computed(() => {
+  const id = messenger.activeChannelId.value
+  return id ? (stagedByChannel.value[id] ?? null) : null
+})
+
+const isSlashCommand = computed(() => currentDraft.value.startsWith('/'))
+
+const activeGroupDetails = computed(() => {
+  const details = messenger.groupDetails.value
+  const active = messenger.activeChannel.value
+  if (!details || !active || active.kind !== 'group') return null
+  return details.channel.id === active.id ? details : null
+})
+
+const serverBlocked = computed(() =>
+  messenger.activeChannel.value?.kind === 'server' &&
+  (messenger.serverStatus.value === 'absent' || messenger.serverStatus.value === 'ambiguous')
+)
+
+const serverStatusText = computed(() => {
+  if (messenger.serverStatus.value === 'ambiguous') {
+    return 'Обнаружено несколько активных серверов. Локальный чат временно недоступен.'
+  }
+  if (messenger.serverStatus.value === 'absent') {
+    return 'Локальный серверный чат доступен только когда вы находитесь на игровом сервере.'
+  }
+  return ''
+})
+
+const composerDisabled = computed(() =>
+  !messenger.activeChannel.value || !canSend.value || serverBlocked.value
+)
+
+const canSubmit = computed(() => {
+  if (composerDisabled.value || messenger.sending.value || uploading.value) return false
+  if (isSlashCommand.value) return false
+  return currentDraft.value.trim().length > 0 || Boolean(currentStaged.value)
+})
+
+const connectionMeta = computed(() => {
+  switch (messenger.connection.value) {
+    case 'live': return { label: 'В сети', cls: 'is-live' }
+    case 'connecting': return { label: 'Подключение…', cls: '' }
+    case 'fallback': return { label: 'Автообновление', cls: 'is-reconnecting' }
+    case 'error': return { label: 'Ошибка связи', cls: 'is-error' }
+    default: return { label: 'Офлайн', cls: '' }
+  }
+})
+
+// Channels split into categories
+const filteredChannels = computed(() => {
+  const term = channelQuery.value.trim().toLocaleLowerCase('ru')
+  const list = messenger.channels.value
+  if (!term) return list
+  return list.filter(c => c.title.toLocaleLowerCase('ru').includes(term))
+})
+
+const systemChannels = computed(() =>
+  [...filteredChannels.value.filter(c => c.kind === 'global' || c.kind === 'server')]
+    .sort((a, b) => (a.kind === 'global' ? -1 : b.kind === 'global' ? 1 : 0))
+)
+const groupChannels = computed(() => filteredChannels.value.filter(c => c.kind === 'group'))
+const dmChannels = computed(() => filteredChannels.value.filter(c => c.kind === 'dm'))
+
+const visiblePacks = computed<ChatPack[]>(() =>
+  messenger.packs.value.filter(p => p.kind === packTab.value && p.visible && p.items.some(item => !item.hidden))
+)
+
+const collectablePacks = computed<ChatPack[]>(() =>
+  messenger.packs.value.filter(p => p.kind === packTab.value && !p.visible && !p.official)
+)
+
+// Helper for DM peer info (presence + avatar)
+function dmPeerInfo(channel: ChatChannel): ChatPlayer | null {
+  if (channel.kind !== 'dm') return null
+  const meId = messenger.user.value?.id ?? site.user?.id ?? ''
+  const parts = channel.id.split(':')
+  const peerId = parts.length === 3 ? (parts[1] === meId ? parts[2] : parts[1]) : ''
+  if (peerId && knownPlayers.value.has(peerId)) return knownPlayers.value.get(peerId) ?? null
+  const msgs = messenger.messagesByChannel.value[channel.id] ?? []
+  const peerMsg = [...msgs].reverse().find(m => m.senderId && m.senderId !== meId)
+  if (peerMsg) {
+    return {
+      id: peerMsg.senderId,
+      name: peerMsg.senderName,
+      minecraftName: peerMsg.senderMinecraftName,
+      handle: peerMsg.senderHandle,
+      avatarUrl: peerMsg.senderAvatarUrl,
+      skinUrl: peerMsg.senderSkinUrl,
+    }
+  }
+  return null
+}
+
+function channelLastMessage(channelId: string): MessengerMessage | null {
+  const list = messenger.messagesByChannel.value[channelId]
+  return list && list.length > 0 ? list[list.length - 1] : null
+}
+
+function channelPreview(channelId: string): string {
+  const msg = channelLastMessage(channelId)
+  if (!msg) return 'Нет сообщений'
+  if (msg.status === 'failed') return 'Не отправлено'
+  if (msg.text.trim()) return msg.text.replace(/\s+/g, ' ').trim()
+  const media = msg.parsedMedia ?? msg.pendingMedia
+  if (!media) return 'Сообщение'
+  if (media.kind === 'image') return 'Изображение'
+  if (media.kind === 'link') return 'Ссылка'
+  if (media.kind === 'sticker' || media.kind === 'pack_sticker') return 'Стикер'
+  if (media.kind === 'pack_emoji' || media.kind === 'inline_emoji') return 'Эмодзи'
+  return 'Вложение'
+}
+
+function formatShortTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const now = new Date()
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+  }
+  return date.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' })
+}
+
+function formatDayLabel(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const today = new Date()
+  const yesterday = new Date(today)
+  yesterday.setDate(today.getDate() - 1)
+  if (date.toDateString() === today.toDateString()) return 'Сегодня'
+  if (date.toDateString() === yesterday.toDateString()) return 'Вчера'
+  return date.toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+function dayKey(iso: string): string {
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? '' : date.toDateString()
+}
+
+function isGrouped(index: number): boolean {
+  if (index <= 0) return false
+  const prev = messenger.messages.value[index - 1]
+  const curr = messenger.messages.value[index]
+  if (!prev || !curr) return false
+  if (curr.status !== 'sent' || prev.status !== 'sent') return false
+  if (prev.senderId !== curr.senderId) return false
+  if (dayKey(prev.createdAt) !== dayKey(curr.createdAt)) return false
+  const delta = Date.parse(curr.createdAt) - Date.parse(prev.createdAt)
+  return Number.isFinite(delta) && delta >= 0 && delta < 5 * 60 * 1000
+}
+
+function showDayDivider(index: number): boolean {
+  const curr = messenger.messages.value[index]
+  if (!curr) return false
+  if (index === 0) return true
+  const prev = messenger.messages.value[index - 1]
+  return !prev || dayKey(prev.createdAt) !== dayKey(curr.createdAt)
+}
+
+function isOwnMessage(msg: MessengerMessage): boolean {
+  const meId = messenger.user.value?.id ?? site.user?.id
+  return Boolean(meId && msg.senderId === meId)
+}
+
+function isOutgoingMessage(msg: MessengerMessage): boolean {
+  const kind = messenger.activeChannel.value?.kind
+  return (kind === 'dm' || kind === 'group') && isOwnMessage(msg)
+}
+
+function isMentioningMe(msg: MessengerMessage): boolean {
+  if (!msg.text || isOwnMessage(msg)) return false
+  const handle = (messenger.user.value?.handle ?? site.user?.handle ?? '').toLowerCase()
+  const name = (messenger.user.value?.name ?? site.user?.name ?? '').toLowerCase()
+  const matches = msg.text.matchAll(MENTION_TOKEN_RE)
+  for (const m of matches) {
+    const token = m[1].toLowerCase()
+    if ((handle && token === handle) || (name && token === name)) return true
+  }
+  return false
+}
+
+function splitMentions(text: string, keyPrefix: string): TextSegment[] {
+  const out: TextSegment[] = []
+  let last = 0
+  for (const match of text.matchAll(MENTION_TOKEN_RE)) {
+    const start = match.index ?? 0
+    if (start > last) {
+      out.push({ kind: 'text', value: text.slice(last, start), key: `${keyPrefix}-t-${last}` })
+    }
+    out.push({ kind: 'mention', value: match[0], key: `${keyPrefix}-m-${start}` })
+    last = start + match[0].length
+  }
+  if (last < text.length) {
+    out.push({ kind: 'text', value: text.slice(last), key: `${keyPrefix}-t-${last}` })
+  }
+  return out
+}
+
+function messageSegments(msg: MessengerMessage): TextSegment[] {
+  const text = msg.text
+  if (!text) return []
+  const media = msg.parsedMedia
+  const spans: ChatInlineEmojiSpan[] | undefined =
+    media?.kind === 'inline_emoji'
+      ? media.inline
+      : (media?.kind === 'image' ? media.inline : undefined)
+  if (!spans || !spans.length) return splitMentions(text, msg.key)
+  const ordered = [...spans].sort((a, b) => a.start - b.start)
+  const segments: TextSegment[] = []
+  let cursor = 0
+  for (const span of ordered) {
+    if (span.start < cursor || span.end > text.length || span.end <= span.start) continue
+    if (span.start > cursor) {
+      segments.push(...splitMentions(text.slice(cursor, span.start), `${msg.key}-s-${cursor}`))
+    }
+    segments.push({
+      kind: 'emoji',
+      value: text.slice(span.start, span.end),
+      key: `${msg.key}-e-${span.start}-${span.itemId}`,
+      url: chatPackItemUrl(span.itemId, msg.channelId, msg.id || undefined),
+      label: span.itemName || text.slice(span.start, span.end),
+    })
+    cursor = span.end
+  }
+  if (cursor < text.length) {
+    segments.push(...splitMentions(text.slice(cursor), `${msg.key}-end-${cursor}`))
+  }
+  return segments
+}
+
+function reactionDisplay(code: string): string {
+  const normalized = code.trim().toLowerCase()
+  const glyph = REACTION_GLYPHS.get(normalized)
+  if (glyph) return glyph
+  if (normalized.startsWith('sticker/')) return '#' + normalized.slice(8)
+  return code
+}
+
+function reactionTitle(code: string): string {
+  const normalized = code.trim().toLowerCase()
+  return REACTION_LABELS.get(normalized) ?? code
+}
+
+function channelSubtitle(channel: ChatChannel): string {
+  if (channel.kind === 'global') return 'Общий канал всех игроков MediaChat'
+  if (channel.kind === 'server') {
+    if (messenger.serverStatus.value === 'absent') return 'Нужен вход на игровой сервер'
+    if (messenger.serverStatus.value === 'ambiguous') return 'Несколько активных серверов'
+    return 'Локальный чат игрового сервера'
+  }
+  if (channel.kind === 'group') {
+    const access = channel.access === 'open'
+      ? 'Открытая группа'
+      : channel.access === 'request'
+        ? 'По заявке'
+        : 'По приглашению'
+    return channel.memberCount ? `${access} · Участников: ${channel.memberCount}` : access
+  }
+  const peer = dmPeerInfo(channel)
+  if (!peer) return 'Личная переписка'
+  const bits: string[] = []
+  if (peer.handle) bits.push(`@${peer.handle}`)
+  if (peer.online) bits.push(peer.serverName ? `В игре: ${peer.serverName}` : 'В игре')
+  else bits.push('Не в сети')
+  return bits.join(' · ')
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} Б`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КиБ`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МиБ`
+}
+
+// Player cache updater
+watch(() => messenger.players.value, list => {
+  if (!list.length) return
+  const next = new Map(knownPlayers.value)
+  for (const player of list) next.set(player.id, player)
+  knownPlayers.value = next
+})
+
+// Scroll helpers
+function scrollToBottom(behavior: ScrollBehavior = 'auto') {
+  const el = scroller.value
+  if (!el) return
+  if (behavior === 'smooth') {
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+  stickToBottom.value = true
+  showScrollBottom.value = false
+}
+
+function schedulePinToBottom() {
+  if (!stickToBottom.value || loadingOlderActive) return
+  scrollToBottom('auto')
+  window.cancelAnimationFrame(pinRafId)
+  pinRafId = window.requestAnimationFrame(() => {
+    pinRafId = 0
+    if (stickToBottom.value && !loadingOlderActive) {
+      scrollToBottom('auto')
+    }
+  })
+}
+
+function onStreamScroll() {
+  const el = scroller.value
+  if (!el || loadingOlderActive) return
+  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+  stickToBottom.value = distance <= 48
+  showScrollBottom.value = distance > 180
+}
+
+function onMediaLoad() {
+  if (!stickToBottom.value || loadingOlderActive) return
+  schedulePinToBottom()
+}
+
+function disconnectStreamObserver() {
+  if (streamObserver) {
+    streamObserver.disconnect()
+    streamObserver = null
+  }
+}
+
+watch([scroller, streamContent], ([el, content]) => {
+  disconnectStreamObserver()
+  if (!el) return
+  if (typeof ResizeObserver !== 'undefined') {
+    streamObserver = new ResizeObserver(() => {
+      if (stickToBottom.value && !loadingOlderActive) {
+        scrollToBottom('auto')
+      }
+    })
+    streamObserver.observe(el)
+    if (content) streamObserver.observe(content)
+  }
+  if (stickToBottom.value && !loadingOlderActive) {
+    schedulePinToBottom()
+  }
+}, { immediate: true, flush: 'post' })
+
+watch(() => messenger.activeChannelId.value, () => {
+  reactionPickerFor.value = null
+  packPopoverOpen.value = false
+  closeMention()
+  composerError.value = ''
+  stickToBottom.value = true
+  showScrollBottom.value = false
+  void nextTick(() => schedulePinToBottom())
+})
+
+watch(() => messenger.messages.value.length, (newLen, oldLen) => {
+  if (newLen > oldLen && stickToBottom.value && !loadingOlderActive) {
+    void nextTick(() => schedulePinToBottom())
+  }
+})
+
+// Actions
+function selectChannel(id: string) {
+  messenger.select(id)
+  mobileView.value = 'chat'
+}
+
+function backToList() {
+  mobileView.value = 'list'
+}
+
+async function loadOlderMessages() {
+  const el = scroller.value
+  const prevHeight = el?.scrollHeight ?? 0
+  const prevTop = el?.scrollTop ?? 0
+  loadingOlderActive = true
+  stickToBottom.value = false
+  try {
+    await messenger.loadOlder()
+    await nextTick()
+    if (el) {
+      el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
+      showScrollBottom.value = (el.scrollHeight - el.scrollTop - el.clientHeight) > 180
+    }
+  } finally {
+    window.requestAnimationFrame(() => {
+      loadingOlderActive = false
+    })
+  }
+}
+
+function updateDraft(value: string) {
+  const chId = messenger.activeChannelId.value
+  if (!chId) return
+  messenger.setDraft(chId, value)
+  composerError.value = ''
+  detectMentionTrigger()
+}
+
+function autoResize() {
+  const el = composerInput.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 140)}px`
+}
+
+function closeMention() {
+  window.clearTimeout(mentionTimer)
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  mentionRange.value = null
+  mentionIndex.value = 0
+}
+
+function detectMentionTrigger() {
+  const el = composerInput.value
+  const chId = messenger.activeChannelId.value
+  if (!el || !chId || composerDisabled.value) {
+    closeMention()
+    return
+  }
+  const cursor = el.selectionStart ?? el.value.length
+  const before = el.value.slice(0, cursor)
+  const match = /(^|\s)@([A-Za-z0-9_]{0,16})$/.exec(before)
+  if (!match) {
+    closeMention()
+    return
+  }
+  const term = match[2]
+  const atStart = before.length - term.length - 1
+  mentionRange.value = { start: atStart, end: cursor }
+  mentionQuery.value = term
+  mentionOpen.value = true
+  mentionIndex.value = 0
+
+  window.clearTimeout(mentionTimer)
+  const reqId = ++mentionRequestId
+  mentionLoading.value = true
+  mentionTimer = window.setTimeout(async () => {
+    const found = await messenger.searchPlayers(term)
+    if (reqId !== mentionRequestId) return
+    mentionResults.value = found
+    mentionLoading.value = false
+    if (mentionIndex.value >= found.length) mentionIndex.value = 0
+  }, 140)
+}
+
+function insertMention(player: ChatPlayer) {
+  const chId = messenger.activeChannelId.value
+  const range = mentionRange.value
+  if (!chId || !range) return
+  const draft = currentDraft.value
+  const handle = player.handle || player.minecraftName || player.name
+  const insertion = `@${handle} `
+  const next = draft.slice(0, range.start) + insertion + draft.slice(range.end)
+  messenger.setDraft(chId, next)
+  closeMention()
+  void nextTick(() => {
+    const el = composerInput.value
+    if (!el) return
+    const pos = range.start + insertion.length
+    el.focus()
+    el.setSelectionRange(pos, pos)
+    autoResize()
+  })
+}
+
+function onComposerKeydown(event: KeyboardEvent) {
+  if (event.isComposing) return
+  if (mentionOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeMention()
+      return
+    }
+    if (event.key === 'ArrowDown' && mentionResults.value.length) {
+      event.preventDefault()
+      mentionIndex.value = (mentionIndex.value + 1) % mentionResults.value.length
+      return
+    }
+    if (event.key === 'ArrowUp' && mentionResults.value.length) {
+      event.preventDefault()
+      mentionIndex.value = (mentionIndex.value - 1 + mentionResults.value.length) % mentionResults.value.length
+      return
+    }
+    if ((event.key === 'Enter' || event.key === 'Tab') && mentionResults.value[mentionIndex.value]) {
+      event.preventDefault()
+      insertMention(mentionResults.value[mentionIndex.value])
+      return
+    }
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    void submitMessage()
+  }
+}
+
+function sanitizeEmojiToken(rawName: string): string {
+  const clean = rawName
+    .trim()
+    .replace(/^:+|:+$/g, '')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48)
+  return `:${clean || 'emoji'}:`
+}
+
+function buildInlineSpans(channelId: string, text: string): ChatSendInlineEmojiSpan[] {
+  const tokens = inlineTokensByChannel.value[channelId] ?? []
+  if (!tokens.length || !text) return []
+  const byToken = new Map<string, InlineToken[]>()
+  for (const entry of tokens) {
+    const list = byToken.get(entry.token) ?? []
+    list.push(entry)
+    byToken.set(entry.token, list)
+  }
+  const spans: ChatSendInlineEmojiSpan[] = []
+  let cursor = 0
+  const tokenRe = /:[\p{L}\p{N}_-]{1,48}:/gu
+  for (const match of text.matchAll(tokenRe)) {
+    const start = match.index ?? 0
+    if (start < cursor) continue
+    const list = byToken.get(match[0])
+    if (!list || !list.length) continue
+    const entry = list.shift()!
+    const end = start + match[0].length
+    spans.push({ start, end, packId: entry.packId, itemId: entry.itemId })
+    cursor = end
+    if (spans.length >= MAX_INLINE_EMOJIS) break
+  }
+  return spans
+}
+
+async function submitMessage() {
+  const chId = messenger.activeChannelId.value
+  if (!chId || !canSubmit.value) return
+  composerError.value = ''
+
+  const text = currentDraft.value
+  const staged = stagedByChannel.value[chId] ?? null
+  const inline = buildInlineSpans(chId, text)
+
+  let media: ChatSendMedia | null = null
+  if (staged?.kind === 'image') {
+    media = inline.length
+      ? { kind: 'image', mediaId: staged.mediaId, inline }
+      : { kind: 'image', mediaId: staged.mediaId }
+  } else if (staged?.kind === 'link') {
+    media = { kind: 'link', url: staged.url, ...(staged.name ? { name: staged.name } : {}) }
+  } else if (staged?.kind === 'pack_sticker') {
+    media = { kind: 'pack_sticker', packId: staged.packId, itemId: staged.itemId }
+  } else if (inline.length) {
+    media = { kind: 'inline_emoji', inline }
+  }
+
+  // Clear staged, inline, and draft state before awaiting so double-send cannot reuse them
+  stagedByChannel.value = { ...stagedByChannel.value, [chId]: null }
+  inlineTokensByChannel.value = { ...inlineTokensByChannel.value, [chId]: [] }
+  if (messenger.drafts.value[chId] === text) {
+    messenger.setDraft(chId, '')
+  }
+  packPopoverOpen.value = false
+  closeMention()
+  stickToBottom.value = true
+
+  const sent = await messenger.send({ channelId: chId, text, media })
+  void nextTick(() => {
+    autoResize()
+    if (sent) schedulePinToBottom()
+  })
+}
+
+function triggerFilePick() {
+  if (composerDisabled.value || uploading.value) return
+  fileInput.value?.click()
+}
+
+async function onFileSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const chId = messenger.activeChannelId.value
+  if (!file || !chId) return
+  composerError.value = ''
+
+  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+    composerError.value = 'Поддерживаются только изображения PNG, JPEG, WebP и GIF.'
+    return
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    composerError.value = 'Размер изображения не должен превышать 8 МиБ.'
+    return
+  }
+
+  const prev = stagedByChannel.value[chId]
+  uploading.value = true
+  try {
+    const uploaded = await messenger.uploadMedia(file, chId, file.name)
+    if (prev?.kind === 'image') {
+      void messenger.deleteMedia(prev.mediaId)
+    }
+    stagedByChannel.value = {
+      ...stagedByChannel.value,
+      [chId]: {
+        kind: 'image',
+        mediaId: uploaded.id,
+        name: uploaded.name,
+        size: uploaded.size,
+        url: chatImageUrl(uploaded.id),
+      },
+    }
+  } catch (err) {
+    composerError.value = errorText(err)
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function clearStaged() {
+  const chId = messenger.activeChannelId.value
+  if (!chId) return
+  const prev = stagedByChannel.value[chId]
+  stagedByChannel.value = { ...stagedByChannel.value, [chId]: null }
+  if (prev?.kind === 'image') {
+    await messenger.deleteMedia(prev.mediaId)
+  }
+}
+
+function openLinkModal() {
+  const chId = messenger.activeChannelId.value
+  if (!chId || composerDisabled.value) return
+  dialogs.value?.openLink(payload => {
+    const prev = stagedByChannel.value[chId]
+    if (prev?.kind === 'image') void messenger.deleteMedia(prev.mediaId)
+    stagedByChannel.value = {
+      ...stagedByChannel.value,
+      [chId]: { kind: 'link', url: payload.url, name: payload.name },
+    }
+  })
+}
+
+async function togglePackPopover() {
+  if (!canUsePacks.value || composerDisabled.value) return
+  packPopoverOpen.value = !packPopoverOpen.value
+  if (packPopoverOpen.value && !messenger.packs.value.length) {
+    await messenger.loadPacks()
+  }
+}
+
+function pickPackItem(pack: ChatPack, item: ChatPackItem) {
+  const chId = messenger.activeChannelId.value
+  if (!chId) return
+  if (pack.kind === 'sticker') {
+    const prev = stagedByChannel.value[chId]
+    if (prev?.kind === 'image') void messenger.deleteMedia(prev.mediaId)
+    stagedByChannel.value = {
+      ...stagedByChannel.value,
+      [chId]: {
+        kind: 'pack_sticker',
+        packId: pack.id,
+        itemId: item.id,
+        label: item.name,
+        packName: pack.name,
+        url: chatPackItemUrl(item.id),
+      },
+    }
+    packPopoverOpen.value = false
+    return
+  }
+
+  // Emoji: insert token into draft and record inline span metadata
+  const existing = inlineTokensByChannel.value[chId] ?? []
+  if (existing.length >= MAX_INLINE_EMOJIS) {
+    composerError.value = 'В сообщении разрешено до 24 эмодзи из наборов.'
+    return
+  }
+  const token = sanitizeEmojiToken(item.name)
+  const draft = currentDraft.value
+  const spacer = draft && !/\s$/.test(draft) ? ' ' : ''
+  const next = draft + spacer + token + ' '
+  messenger.setDraft(chId, next)
+  inlineTokensByChannel.value = {
+    ...inlineTokensByChannel.value,
+    [chId]: [
+      ...existing,
+      { token, packId: pack.id, itemId: item.id, packName: pack.name, itemName: item.name },
+    ],
+  }
+  void nextTick(() => {
+    composerInput.value?.focus()
+    autoResize()
+  })
+}
+
+async function toggleReaction(msg: MessengerMessage, code: string) {
+  // Reactions strictly allowed only on existing confirmed messages with a server ID
+  if (!canSend.value || msg.status !== 'sent' || !msg.id) return
+  reactionPickerFor.value = null
+  await messenger.react(msg.id, code)
+}
+
+async function retryMessage(msg: MessengerMessage) {
+  await messenger.retry(msg.key, msg.channelId)
+}
+
+function discardMessage(msg: MessengerMessage) {
+  messenger.discardPending(msg.key, msg.channelId)
+}
+
+// Dialog handlers
+async function handleSearchPlayers(query: string) {
+  await messenger.searchPlayers(query)
+}
+
+async function handleOpenDm(userId: string) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const channel = await messenger.openDirect(userId)
+    if (channel) {
+      mobileView.value = 'chat'
+      dialogs.value?.closeAll()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось открыть переписку.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleCreateGroup(payload: { title: string; access: ChatGroupAccess; members: string[]; fullHistory: boolean }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const channel = await messenger.createGroup(payload)
+    if (channel) {
+      mobileView.value = 'chat'
+      dialogs.value?.closeAll()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось создать группу.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleLoadGroups() {
+  await messenger.loadGroups()
+}
+
+async function handleJoinGroup(groupId: string) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const res = await messenger.joinGroup(groupId)
+    if (!res) {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось вступить в группу.')
+      return
+    }
+    await messenger.loadGroups()
+    if (res.requested) {
+      dialogs.value?.setFeedback('', 'Заявка на вступление отправлена владельцу.')
+    } else {
+      messenger.select(groupId)
+      mobileView.value = 'chat'
+      dialogs.value?.closeAll()
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function openManageActiveGroup() {
+  const ch = messenger.activeChannel.value
+  if (!ch || ch.kind !== 'group') return
+  dialogs.value?.openManageGroup()
+  await messenger.getGroupDetails(ch.id)
+}
+
+async function handleUpdateGroup(payload: { id: string; title: string; access: ChatGroupAccess; fullHistory: boolean }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const updated = await messenger.updateGroup(payload.id, {
+      title: payload.title,
+      access: payload.access,
+      fullHistory: payload.fullHistory,
+    })
+    if (updated) dialogs.value?.setFeedback('', 'Настройки группы сохранены.')
+    else dialogs.value?.setFeedback(messenger.error.value || 'Не удалось сохранить настройки.')
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleInviteMembers(payload: { id: string; members: string[] }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const members = await messenger.inviteToGroup(payload.id, payload.members)
+    if (members) {
+      dialogs.value?.setFeedback('', 'Приглашение отправлено.')
+      void messenger.refresh()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось пригласить игрока.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleApproveRequest(payload: { id: string; userId: string }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const updated = await messenger.approveGroupRequest(payload.id, payload.userId)
+    if (updated) {
+      dialogs.value?.setFeedback('', 'Заявка одобрена.')
+      void messenger.refresh()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось одобрить заявку.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleRejectRequest(payload: { id: string; userId: string }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const updated = await messenger.rejectGroupRequest(payload.id, payload.userId)
+    if (updated) {
+      dialogs.value?.setFeedback('', 'Заявка отклонена.')
+      void messenger.refresh()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось отклонить заявку.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleRemoveMember(payload: { id: string; userId: string }) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const updated = await messenger.removeGroupMember(payload.id, payload.userId)
+    if (updated) {
+      dialogs.value?.setFeedback('', 'Участник удален из группы.')
+      void messenger.refresh()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось удалить участника.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleLeaveGroup(groupId: string) {
+  dialogs.value?.setBusy(true)
+  dialogs.value?.setFeedback()
+  try {
+    const ok = await messenger.leaveGroup(groupId)
+    if (ok) {
+      mobileView.value = 'list'
+      dialogs.value?.closeAll()
+    } else {
+      dialogs.value?.setFeedback(messenger.error.value || 'Не удалось выйти из группы.')
+    }
+  } finally {
+    dialogs.value?.setBusy(false)
+  }
+}
+
+async function handleCollectPack(packId: string, added: boolean) {
+  await messenger.collectPack(packId, added)
+}
+
+onMounted(() => {
+  void messenger.searchPlayers('')
+  if (canUsePacks.value) {
+    void messenger.loadPacks()
+  }
+})
+
+onBeforeUnmount(() => {
+  window.clearTimeout(mentionTimer)
+  window.cancelAnimationFrame(pinRafId)
+  disconnectStreamObserver()
+})
+</script>
+
+<template>
+  <section class="messenger-shell" :data-mobile-view="mobileView" aria-label="Чаты MediaChat">
+    <div v-if="messenger.error.value" class="messenger-banner" role="alert">
+      <p>{{ messenger.error.value }}</p>
+      <button type="button" class="msg-btn-secondary msg-btn-compact" @click="messenger.refresh()">
+        <RefreshCw :size="13" aria-hidden="true" />Повторить
+      </button>
+    </div>
+
+    <div class="messenger-frame">
+      <!-- Left sidebar: channel list -->
+      <aside class="messenger-sidebar" aria-label="Список чатов">
+        <header class="messenger-sidebar-head">
+          <div class="messenger-sidebar-title">
+            <h1>Чаты</h1>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="messenger-live-pill" :class="connectionMeta.cls" role="status">
+                <span class="messenger-live-dot" aria-hidden="true" />
+                {{ connectionMeta.label }}
+              </span>
+              <button
+                type="button"
+                class="msg-btn-icon"
+                :disabled="messenger.loading.value"
+                aria-label="Обновить чаты"
+                title="Обновить"
+                @click="messenger.refresh()"
+              >
+                <RefreshCw :size="15" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <label class="messenger-search">
+            <Search :size="15" aria-hidden="true" />
+            <input v-model="channelQuery" type="search" placeholder="Найти чат…">
+          </label>
+
+          <div class="messenger-quick-actions">
+            <button
+              v-if="canSend"
+              type="button"
+              class="msg-btn-secondary"
+              @click="dialogs?.openDm()"
+            >
+              <MessageSquare :size="14" aria-hidden="true" />Написать
+            </button>
+            <button
+              type="button"
+              class="msg-btn-secondary"
+              @click="dialogs?.openBrowseGroups()"
+            >
+              <Search :size="14" aria-hidden="true" />Группы
+            </button>
+            <button
+              v-if="canCreateGroup"
+              type="button"
+              class="msg-btn-secondary"
+              @click="dialogs?.openCreateGroup()"
+            >
+              <Plus :size="14" aria-hidden="true" />Создать
+            </button>
+          </div>
+        </header>
+
+        <div class="messenger-channel-scroll">
+          <p v-if="messenger.loading.value && !messenger.channels.value.length" class="messenger-empty" role="status">
+            Загружаем чаты…
+          </p>
+
+          <template v-else-if="filteredChannels.length">
+            <section v-if="systemChannels.length" class="messenger-group-section" aria-label="Каналы">
+              <div class="messenger-section-label"><span>Каналы</span></div>
+              <button
+                v-for="ch in systemChannels"
+                :key="ch.id"
+                type="button"
+                class="messenger-channel-item"
+                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
+                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                @click="selectChannel(ch.id)"
+              >
+                <span class="messenger-channel-icon" aria-hidden="true">
+                  <Globe v-if="ch.kind === 'global'" :size="17" />
+                  <Server v-else :size="17" />
+                  <span
+                    v-if="ch.kind === 'server'"
+                    class="messenger-presence-dot"
+                    :class="{ 'is-online': messenger.serverStatus.value === 'active' || messenger.serverStatus.value === 'legacy' }"
+                  />
+                </span>
+                <span class="messenger-channel-copy">
+                  <span class="messenger-channel-top">
+                    <span class="messenger-channel-name">{{ ch.title }}</span>
+                    <span v-if="channelLastMessage(ch.id)" class="messenger-channel-time">
+                      {{ formatShortTime(channelLastMessage(ch.id)!.createdAt) }}
+                    </span>
+                  </span>
+                  <span class="messenger-channel-preview">{{ channelPreview(ch.id) }}</span>
+                </span>
+              </button>
+            </section>
+
+            <section v-if="groupChannels.length" class="messenger-group-section" aria-label="Группы">
+              <div class="messenger-section-label">
+                <span>Группы</span>
+                <span>{{ groupChannels.length }}</span>
+              </div>
+              <button
+                v-for="ch in groupChannels"
+                :key="ch.id"
+                type="button"
+                class="messenger-channel-item"
+                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
+                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                @click="selectChannel(ch.id)"
+              >
+                <span class="messenger-channel-icon" aria-hidden="true">
+                  <Users :size="17" />
+                </span>
+                <span class="messenger-channel-copy">
+                  <span class="messenger-channel-top">
+                    <span class="messenger-channel-name">{{ ch.title }}</span>
+                    <span v-if="ch.isOwner && ch.requestCount" class="messenger-badge" :title="`Заявок: ${ch.requestCount}`">
+                      {{ ch.requestCount }}
+                    </span>
+                    <span v-else-if="channelLastMessage(ch.id)" class="messenger-channel-time">
+                      {{ formatShortTime(channelLastMessage(ch.id)!.createdAt) }}
+                    </span>
+                  </span>
+                  <span class="messenger-channel-preview">{{ channelPreview(ch.id) }}</span>
+                </span>
+              </button>
+            </section>
+
+            <section v-if="dmChannels.length" class="messenger-group-section" aria-label="Личные сообщения">
+              <div class="messenger-section-label">
+                <span>Личные</span>
+                <span>{{ dmChannels.length }}</span>
+              </div>
+              <button
+                v-for="ch in dmChannels"
+                :key="ch.id"
+                type="button"
+                class="messenger-channel-item"
+                :class="{ 'is-active': messenger.activeChannelId.value === ch.id }"
+                :aria-current="messenger.activeChannelId.value === ch.id ? 'true' : undefined"
+                @click="selectChannel(ch.id)"
+              >
+                <span class="messenger-channel-icon" aria-hidden="true">
+                  <MessengerAvatar
+                    :name="dmPeerInfo(ch)?.minecraftName || ch.title"
+                    :avatar-url="dmPeerInfo(ch)?.avatarUrl"
+                    :skin-url="dmPeerInfo(ch)?.skinUrl"
+                    :size="32"
+                  />
+                  <span
+                    class="messenger-presence-dot"
+                    :class="{ 'is-online': Boolean(dmPeerInfo(ch)?.online) }"
+                  />
+                </span>
+                <span class="messenger-channel-copy">
+                  <span class="messenger-channel-top">
+                    <span class="messenger-channel-name">{{ dmPeerInfo(ch)?.minecraftName || ch.title }}</span>
+                    <span v-if="channelLastMessage(ch.id)" class="messenger-channel-time">
+                      {{ formatShortTime(channelLastMessage(ch.id)!.createdAt) }}
+                    </span>
+                  </span>
+                  <span class="messenger-channel-preview">{{ channelPreview(ch.id) }}</span>
+                </span>
+              </button>
+            </section>
+          </template>
+
+          <p v-else class="messenger-empty">
+            {{ channelQuery.trim() ? 'По вашему запросу чаты не найдены.' : 'Чатов пока нет.' }}
+          </p>
+        </div>
+      </aside>
+
+      <!-- Right active conversation pane -->
+      <section class="messenger-main" aria-label="Активная беседа">
+        <template v-if="messenger.activeChannel.value">
+          <header class="messenger-chat-head">
+            <div class="messenger-chat-head-left">
+              <button
+                type="button"
+                class="msg-btn-icon messenger-back-btn"
+                aria-label="К списку чатов"
+                @click="backToList"
+              >
+                <ChevronLeft :size="20" aria-hidden="true" />
+              </button>
+              <span class="messenger-channel-icon" aria-hidden="true">
+                <Globe v-if="messenger.activeChannel.value.kind === 'global'" :size="17" />
+                <Server v-else-if="messenger.activeChannel.value.kind === 'server'" :size="17" />
+                <Users v-else-if="messenger.activeChannel.value.kind === 'group'" :size="17" />
+                <MessengerAvatar
+                  v-else
+                  :name="dmPeerInfo(messenger.activeChannel.value)?.minecraftName || messenger.activeChannel.value.title"
+                  :avatar-url="dmPeerInfo(messenger.activeChannel.value)?.avatarUrl"
+                  :skin-url="dmPeerInfo(messenger.activeChannel.value)?.skinUrl"
+                  :size="32"
+                />
+              </span>
+              <div class="messenger-chat-meta">
+                <h2>
+                  {{
+                    messenger.activeChannel.value.kind === 'dm'
+                      ? (dmPeerInfo(messenger.activeChannel.value)?.minecraftName || messenger.activeChannel.value.title)
+                      : messenger.activeChannel.value.title
+                  }}
+                </h2>
+                <div class="messenger-chat-sub">
+                  <span>{{ channelSubtitle(messenger.activeChannel.value) }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="messenger-chat-head-actions">
+              <button
+                v-if="messenger.activeChannel.value.kind === 'group'"
+                type="button"
+                class="msg-btn-secondary msg-btn-compact"
+                @click="openManageActiveGroup"
+              >
+                <Settings2 :size="14" aria-hidden="true" />
+                <span>{{ messenger.activeChannel.value.isOwner ? 'Настройки' : 'Участники' }}</span>
+              </button>
+            </div>
+          </header>
+
+          <div v-if="serverBlocked" class="messenger-banner is-warn" style="margin:10px 14px 0" role="status">
+            <p>{{ serverStatusText }}</p>
+          </div>
+
+          <div class="messenger-stream-wrap">
+            <div ref="scroller" class="messenger-stream" @scroll.passive="onStreamScroll" @load.capture="onMediaLoad">
+              <div ref="streamContent" class="messenger-stream-content">
+                <button
+                  v-if="messenger.hasOlder.value && messenger.messages.value.length"
+                type="button"
+                class="msg-btn-secondary msg-btn-compact messenger-load-older"
+                :disabled="messenger.loadingOlder.value"
+                @click="loadOlderMessages"
+              >
+                {{ messenger.loadingOlder.value ? 'Загружаем…' : 'Загрузить ранние сообщения' }}
+              </button>
+
+              <div v-if="messenger.loading.value && !messenger.messages.value.length" class="messenger-empty" role="status">
+                <strong>Загружаем историю…</strong>
+              </div>
+              <div v-else-if="!messenger.messages.value.length" class="messenger-empty">
+                <MessageSquare :size="28" aria-hidden="true" />
+                <strong>Пока тихо</strong>
+                <p>
+                  {{
+                    serverBlocked
+                      ? 'Войдите на игровой сервер, чтобы писать в локальный чат.'
+                      : 'Напишите первое сообщение в этом чате.'
+                  }}
+                </p>
+              </div>
+
+              <template v-else>
+                <template v-for="(msg, index) in messenger.messages.value" :key="msg.key">
+                  <div v-if="showDayDivider(index)" class="messenger-day-divider">
+                    <span>{{ formatDayLabel(msg.createdAt) }}</span>
+                  </div>
+
+                  <article
+                    class="messenger-msg"
+                    :class="{
+                      'is-outgoing': isOutgoingMessage(msg),
+                      'is-grouped': isGrouped(index),
+                      'is-pending': msg.status === 'sending',
+                      'is-failed': msg.status === 'failed',
+                      'is-mention': isMentioningMe(msg),
+                      'has-picker': reactionPickerFor === msg.key,
+                    }"
+                  >
+                    <div v-if="!isGrouped(index)" class="messenger-msg-avatar">
+                      <MessengerAvatar
+                        :name="msg.senderMinecraftName || msg.senderName"
+                        :avatar-url="msg.senderAvatarUrl"
+                        :skin-url="msg.senderSkinUrl"
+                        :size="34"
+                      />
+                    </div>
+                    <div v-else class="messenger-msg-time-gutter">
+                      {{ formatShortTime(msg.createdAt) }}
+                    </div>
+
+                    <div class="messenger-msg-body">
+                      <div v-if="!isGrouped(index)" class="messenger-msg-head">
+                        <span class="messenger-msg-author" :class="{ 'is-self': isOwnMessage(msg) }">
+                          {{ msg.senderMinecraftName || msg.senderName }}
+                        </span>
+                        <span v-if="msg.senderHandle" class="messenger-msg-handle">@{{ msg.senderHandle }}</span>
+                        <time class="messenger-msg-time" :datetime="msg.createdAt">
+                          {{ formatShortTime(msg.createdAt) }}
+                        </time>
+                      </div>
+
+                      <p v-if="msg.text" class="messenger-msg-text">
+                        <template v-for="seg in messageSegments(msg)" :key="seg.key">
+                          <span v-if="seg.kind === 'mention'" class="messenger-inline-mention">{{ seg.value }}</span>
+                          <img
+                            v-else-if="seg.kind === 'emoji' && seg.url"
+                            :src="seg.url"
+                            :alt="seg.label || seg.value"
+                            :title="seg.label || seg.value"
+                            class="messenger-inline-emoji"
+                            loading="lazy"
+                          >
+                          <template v-else>{{ seg.value }}</template>
+                        </template>
+                      </p>
+
+                      <MessengerAttachment
+                        v-if="msg.parsedMedia || msg.pendingMedia"
+                        :channel-id="msg.channelId"
+                        :message-id="msg.id || undefined"
+                        :attachment="msg.parsedMedia"
+                        :pending-media="msg.pendingMedia"
+                        @open-image="dialogs?.openLightbox($event)"
+                      />
+
+                      <!-- Reactions only on confirmed existing messages -->
+                      <div
+                        v-if="msg.status === 'sent' && msg.id && msg.reactions.length"
+                        class="messenger-reactions"
+                      >
+                        <button
+                          v-for="reaction in msg.reactions"
+                          :key="reaction.emoji"
+                          type="button"
+                          class="messenger-reaction-chip"
+                          :class="{ 'is-mine': reaction.me }"
+                          :disabled="!canSend"
+                          :aria-pressed="reaction.me"
+                          :aria-label="`${reactionTitle(reaction.emoji)}: ${reaction.count}`"
+                          :title="reactionTitle(reaction.emoji)"
+                          @click="toggleReaction(msg, reaction.emoji)"
+                        >
+                          <span>{{ reactionDisplay(reaction.emoji) }}</span>
+                          <span>{{ reaction.count }}</span>
+                        </button>
+                      </div>
+
+                      <div v-if="msg.status === 'sending'" class="messenger-msg-status" role="status">
+                        Отправляется…
+                      </div>
+                      <div v-else-if="msg.status === 'failed'" class="messenger-msg-status is-error" role="alert">
+                        <span>{{ msg.error || 'Не удалось отправить сообщение.' }}</span>
+                        <button type="button" class="msg-btn-secondary msg-btn-compact" @click="retryMessage(msg)">
+                          <RotateCcw :size="12" aria-hidden="true" />Повторить
+                        </button>
+                        <button type="button" class="msg-btn-danger msg-btn-compact" @click="discardMessage(msg)">
+                          <Trash2 :size="12" aria-hidden="true" />Удалить
+                        </button>
+                      </div>
+                    </div>
+
+                    <!-- Reaction bar strictly for confirmed messages -->
+                    <div v-if="msg.status === 'sent' && msg.id && canSend" class="messenger-msg-tools">
+                      <template v-if="reactionPickerFor === msg.key">
+                        <button
+                          v-for="item in QUICK_REACTIONS"
+                          :key="item.code"
+                          type="button"
+                          class="messenger-tool-btn"
+                          :aria-label="`Реакция ${item.label}`"
+                          :title="item.label"
+                          @click="toggleReaction(msg, item.code)"
+                        >
+                          {{ item.glyph }}
+                        </button>
+                        <button
+                          type="button"
+                          class="messenger-tool-btn"
+                          aria-label="Закрыть реакции"
+                          @click="reactionPickerFor = null"
+                        >
+                          <X :size="13" aria-hidden="true" />
+                        </button>
+                      </template>
+                      <button
+                        v-else
+                        type="button"
+                        class="messenger-tool-btn"
+                        aria-label="Добавить реакцию"
+                        title="Реакция"
+                        @click="reactionPickerFor = msg.key"
+                      >
+                        <Smile :size="14" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </article>
+                </template>
+              </template>
+              </div>
+            </div>
+
+            <button
+              v-if="showScrollBottom"
+              type="button"
+              class="messenger-scroll-bottom"
+              @click="scrollToBottom('smooth')"
+            >
+              <ArrowDown :size="14" aria-hidden="true" />Вниз
+            </button>
+          </div>
+
+          <!-- Composer -->
+          <div class="messenger-composer-wrap">
+            <!-- @mention autocomplete popup -->
+            <div v-if="mentionOpen" class="messenger-popover" role="listbox" aria-label="Поиск игрока">
+              <p v-if="mentionLoading" class="messenger-composer-hint" role="status">Ищем игроков…</p>
+              <template v-else-if="mentionResults.length">
+                <button
+                  v-for="(player, idx) in mentionResults"
+                  :key="player.id"
+                  type="button"
+                  role="option"
+                  :aria-selected="idx === mentionIndex"
+                  class="messenger-mention-item"
+                  :class="{ 'is-active': idx === mentionIndex }"
+                  @mousedown.prevent="insertMention(player)"
+                >
+                  <MessengerAvatar
+                    :name="player.minecraftName || player.name"
+                    :avatar-url="player.avatarUrl"
+                    :skin-url="player.skinUrl"
+                    :size="28"
+                  />
+                  <span class="messenger-mention-copy">
+                    <strong>{{ player.minecraftName || player.name }}</strong>
+                    <small v-if="player.handle">@{{ player.handle }}</small>
+                  </span>
+                  <span v-if="player.online" class="messenger-online-tag">
+                    {{ player.serverName ? player.serverName : 'В игре' }}
+                  </span>
+                </button>
+              </template>
+              <p v-else class="messenger-chat-sub" style="padding:6px">Игроки не найдены</p>
+            </div>
+
+            <!-- Sticker / Emoji packs popover -->
+            <div v-if="packPopoverOpen" class="messenger-popover is-packs" aria-label="Стикеры и эмодзи">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <div class="messenger-pack-tabs" style="flex:1 1 auto">
+                  <button
+                    type="button"
+                    :class="{ 'is-active': packTab === 'sticker' }"
+                    @click="packTab = 'sticker'"
+                  >
+                    Стикеры
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ 'is-active': packTab === 'emoji' }"
+                    @click="packTab = 'emoji'"
+                  >
+                    Эмодзи
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="msg-btn-icon"
+                  :disabled="messenger.packsLoading.value"
+                  aria-label="Обновить наборы"
+                  @click="messenger.loadPacks()"
+                >
+                  <RefreshCw :size="14" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  class="msg-btn-icon"
+                  aria-label="Закрыть панель"
+                  @click="packPopoverOpen = false"
+                >
+                  <X :size="15" aria-hidden="true" />
+                </button>
+              </div>
+
+              <p v-if="messenger.packsLoading.value && !messenger.packs.value.length" class="messenger-chat-sub" role="status">
+                Загружаем наборы…
+              </p>
+              <template v-else-if="visiblePacks.length">
+                <div v-for="pack in visiblePacks" :key="pack.id" class="messenger-pack-group">
+                  <div class="messenger-pack-head">
+                    <strong>{{ pack.name }}</strong>
+                    <button
+                      v-if="messenger.canAddPacks.value && !pack.official && pack.ownerId !== messenger.user.value?.id"
+                      type="button"
+                      class="msg-btn-secondary msg-btn-compact"
+                      @click="handleCollectPack(pack.id, !pack.added)"
+                    >
+                      {{ pack.added ? 'Убрать' : 'Добавить' }}
+                    </button>
+                  </div>
+                  <div class="messenger-pack-grid" :class="{ 'is-emoji': pack.kind === 'emoji' }">
+                    <button
+                      v-for="item in pack.items.filter(i => !i.hidden)"
+                      :key="item.id"
+                      type="button"
+                      class="messenger-pack-item"
+                      :title="item.name"
+                      :aria-label="item.name"
+                      @click="pickPackItem(pack, item)"
+                    >
+                      <img :src="chatPackItemUrl(item.id)" :alt="item.name" loading="lazy">
+                    </button>
+                  </div>
+                </div>
+              </template>
+              <p v-else class="messenger-chat-sub">
+                {{ packTab === 'sticker' ? 'Доступных стикерпаков пока нет.' : 'Доступных наборов эмодзи пока нет.' }}
+              </p>
+
+              <template v-if="collectablePacks.length && messenger.canAddPacks.value">
+                <div class="messenger-section-divider">
+                  <h3>Другие наборы</h3>
+                  <div v-for="pack in collectablePacks" :key="pack.id" class="messenger-pack-head">
+                    <span>{{ pack.name }} · {{ pack.ownerName }}</span>
+                    <button
+                      type="button"
+                      class="msg-btn-secondary msg-btn-compact"
+                      @click="handleCollectPack(pack.id, true)"
+                    >
+                      Добавить
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Staged attachment preview -->
+            <div v-if="currentStaged" class="messenger-staged">
+              <img
+                v-if="currentStaged.kind === 'image' || currentStaged.kind === 'pack_sticker'"
+                :src="currentStaged.url"
+                :alt="currentStaged.kind === 'image' ? currentStaged.name : currentStaged.label"
+              >
+              <Link2 v-else :size="18" aria-hidden="true" />
+              <div class="messenger-staged-copy">
+                <strong v-if="currentStaged.kind === 'image'">{{ currentStaged.name }}</strong>
+                <strong v-else-if="currentStaged.kind === 'pack_sticker'">Стикер: {{ currentStaged.label }}</strong>
+                <strong v-else>{{ currentStaged.name || currentStaged.url }}</strong>
+                <small v-if="currentStaged.kind === 'image'">{{ formatBytes(currentStaged.size) }}</small>
+                <small v-else-if="currentStaged.kind === 'pack_sticker'">{{ currentStaged.packName }}</small>
+                <small v-else>{{ currentStaged.url }}</small>
+              </div>
+              <button
+                type="button"
+                class="msg-btn-icon"
+                aria-label="Убрать вложение"
+                @click="clearStaged"
+              >
+                <X :size="15" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p v-if="isSlashCommand" class="messenger-composer-hint" role="status">
+              Команды выполняются локально в Minecraft. Отправка команд из браузера отключена.
+            </p>
+            <p v-else-if="composerError" class="messenger-composer-hint is-error" role="alert">
+              {{ composerError }}
+            </p>
+            <p v-else-if="!canSend" class="messenger-composer-hint" role="status">
+              У вашей роли нет права отправки сообщений.
+            </p>
+
+            <form class="messenger-composer" @submit.prevent="submitMessage">
+              <div class="messenger-composer-tools">
+                <input
+                  ref="fileInput"
+                  type="file"
+                  class="messenger-file-hidden"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  @change="onFileSelected"
+                >
+                <button
+                  type="button"
+                  class="msg-btn-icon"
+                  :disabled="composerDisabled || uploading"
+                  aria-label="Прикрепить изображение"
+                  title="Изображение (до 8 МиБ)"
+                  @click="triggerFilePick"
+                >
+                  <ImagePlus :size="18" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  class="msg-btn-icon"
+                  :disabled="composerDisabled"
+                  aria-label="Прикрепить ссылку"
+                  title="HTTPS-ссылка"
+                  @click="openLinkModal"
+                >
+                  <Link2 :size="18" aria-hidden="true" />
+                </button>
+                <button
+                  v-if="canUsePacks"
+                  type="button"
+                  class="msg-btn-icon"
+                  :class="{ 'is-active': packPopoverOpen }"
+                  :disabled="composerDisabled"
+                  aria-label="Стикеры и эмодзи"
+                  title="Стикеры и эмодзи"
+                  @click="togglePackPopover"
+                >
+                  <Smile :size="18" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div class="messenger-input-box">
+                <textarea
+                  ref="composerInput"
+                  rows="1"
+                  maxlength="2000"
+                  :value="currentDraft"
+                  :disabled="composerDisabled"
+                  :placeholder="serverBlocked ? 'Локальный чат доступен только в игре' : (uploading ? 'Загружаем изображение…' : 'Сообщение (@ для упоминания игрока)')"
+                  aria-label="Текст сообщения"
+                  @input="updateDraft(($event.target as HTMLTextAreaElement).value); autoResize()"
+                  @click="detectMentionTrigger"
+                  @keydown="onComposerKeydown"
+                />
+              </div>
+
+              <button
+                type="submit"
+                class="msg-btn messenger-send-btn"
+                :disabled="!canSubmit"
+                aria-label="Отправить сообщение"
+              >
+                <Send :size="16" aria-hidden="true" />
+                <span>Отправить</span>
+              </button>
+            </form>
+          </div>
+        </template>
+
+        <div v-else class="messenger-empty">
+          <MessageSquare :size="32" aria-hidden="true" />
+          <strong>{{ messenger.loading.value ? 'Загружаем чаты…' : 'Выберите чат' }}</strong>
+          <p v-if="!messenger.loading.value">Выберите канал, группу или личную переписку слева.</p>
+        </div>
+      </section>
+    </div>
+
+    <MessengerDialogs
+      ref="dialogs"
+      :me-id="messenger.user.value?.id || site.user?.id || ''"
+      :can-create-group="canCreateGroup"
+      :can-send="canSend"
+      :players="messenger.players.value"
+      :players-loading="messenger.playersLoading.value"
+      :groups="messenger.groups.value"
+      :groups-loading="messenger.groupsLoading.value"
+      :group-details="activeGroupDetails"
+      @search-players="handleSearchPlayers"
+      @open-dm="handleOpenDm"
+      @create-group="handleCreateGroup"
+      @load-groups="handleLoadGroups"
+      @join-group="handleJoinGroup"
+      @update-group="handleUpdateGroup"
+      @invite-members="handleInviteMembers"
+      @approve-request="handleApproveRequest"
+      @reject-request="handleRejectRequest"
+      @remove-member="handleRemoveMember"
+      @leave-group="handleLeaveGroup"
+    />
+  </section>
+</template>

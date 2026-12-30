@@ -1,4 +1,6 @@
-import {gunzipSync,inflateRawSync} from 'node:zlib'
+import {setImmediate} from 'node:timers/promises'
+import {promisify} from 'node:util'
+import {gunzipSync,inflateRaw,inflateRawSync} from 'node:zlib'
 import {Problem,check} from './core'
 
 export type ArchiveLimits={
@@ -18,8 +20,10 @@ const EOCD_SIG=0x06054b50
 const CD_SIG=0x02014b50
 const LFH_SIG=0x04034b50
 const MAX_COMMENT=65535
+const MAX_JAR_DIRECTORY=16*1024**2
 const RESERVED_ROOTS=new Set(['mods','config','defaultconfigs','resourcepacks','shaderpacks','overrides','client-overrides'])
 const utf8=new TextDecoder('utf-8')
+const inflateZipEntry=promisify(inflateRaw)
 
 function normalizeEntryName(raw:string){
   check(!raw.includes('\0'),'Недопустимое имя файла в архиве.',400)
@@ -80,10 +84,10 @@ function findEocd(data:Uint8Array){
   return -1
 }
 
-function readZip(data:Uint8Array,limits:ArchiveLimits):Map<string,ArchiveFile>{
-  const eocdOffset=findEocd(data)
+function zipDirectory(tail:Uint8Array,tailOffset:number){
+  const eocdOffset=findEocd(tail)
   check(eocdOffset>=0,'Поврежденный ZIP-архив (не найден каталог).',400)
-  const view=new DataView(data.buffer,data.byteOffset,data.byteLength)
+  const view=new DataView(tail.buffer,tail.byteOffset,tail.byteLength)
   const diskNo=view.getUint16(eocdOffset+4,true)
   const cdDisk=view.getUint16(eocdOffset+6,true)
   const diskEntries=view.getUint16(eocdOffset+8,true)
@@ -92,14 +96,14 @@ function readZip(data:Uint8Array,limits:ArchiveLimits):Map<string,ArchiveFile>{
   const cdOffset=view.getUint32(eocdOffset+16,true)
   check(diskNo===0&&cdDisk===0&&diskEntries===totalEntries,'Многотомные ZIP-архивы не поддерживаются.',400)
   check(totalEntries!==0xffff&&cdSize!==0xffffffff&&cdOffset!==0xffffffff,'ZIP64-архивы превышают поддерживаемые лимиты.',413)
-  check(totalEntries<=limits.maxEntries,'В архиве слишком много файлов.',413)
-  check(cdOffset+cdSize<=eocdOffset,'Поврежденный каталог ZIP-архива.',400)
+  check(cdOffset+cdSize<=tailOffset+eocdOffset,'Поврежденный каталог ZIP-архива.',400)
+  return {cdOffset,cdSize,totalEntries}
+}
 
-  const cdEnd=cdOffset+cdSize
-  let cursor=cdOffset
-  let declaredTotal=0
-  let extractedTotal=0
-  const parsed:Array<{name:string,file:ArchiveFile}>=[]
+function* zipEntries(directory:Uint8Array,totalEntries:number,complete=false){
+  const view=new DataView(directory.buffer,directory.byteOffset,directory.byteLength)
+  const cdEnd=directory.byteLength
+  let cursor=0
 
   for(let index=0;index<totalEntries;index++){
     check(cursor+46<=cdEnd,'Поврежденная запись каталога ZIP.',400)
@@ -122,13 +126,26 @@ function readZip(data:Uint8Array,limits:ArchiveLimits):Map<string,ArchiveFile>{
     check(compressedSize!==0xffffffff&&uncompressedSize!==0xffffffff&&localHeaderOffset!==0xffffffff,'ZIP64-записи превышают поддерживаемые лимиты.',413)
     check((flags&1)===0,'Зашифрованные ZIP-архивы не поддерживаются.',400)
 
-    const rawName=utf8.decode(data.subarray(cursor+46,cursor+46+nameLen))
+    const rawName=utf8.decode(directory.subarray(cursor+46,cursor+46+nameLen))
     cursor+=46+nameLen+extraLen+commentLen
+    const symlink=(versionMadeBy>>8)===3&&((externalAttr>>>16)&0xf000)===0xa000
+    yield {rawName,symlink,flags,method,crc32,compressedSize,uncompressedSize,localHeaderOffset}
+  }
+  if(complete)check(cursor===cdEnd,'Размер каталога JAR не совпадает с количеством записей.',400)
+}
 
+function readZip(data:Uint8Array,limits:ArchiveLimits):Map<string,ArchiveFile>{
+  const {cdOffset,cdSize,totalEntries}=zipDirectory(data,0)
+  check(totalEntries<=limits.maxEntries,'В архиве слишком много файлов.',413)
+  const view=new DataView(data.buffer,data.byteOffset,data.byteLength)
+  let declaredTotal=0
+  let extractedTotal=0
+  const parsed:Array<{name:string,file:ArchiveFile}>=[]
+
+  for(const entry of zipEntries(data.subarray(cdOffset,cdOffset+cdSize),totalEntries)){
+    const {rawName,symlink,method,crc32,compressedSize,uncompressedSize,localHeaderOffset}=entry
     const name=normalizeEntryName(rawName)
-    if(!name||name.endsWith('/'))continue
-
-    if((versionMadeBy>>8)===3&&((externalAttr>>>16)&0xf000)===0xa000)continue
+    if(!name||name.endsWith('/')||symlink)continue
 
     check(uncompressedSize<=limits.maxFileBytes,'Файл архива превышает лимит.',413)
     declaredTotal+=uncompressedSize
@@ -186,6 +203,55 @@ function readZip(data:Uint8Array,limits:ArchiveLimits):Map<string,ArchiveFile>{
   }
 
   return stripSingleTopFolder(parsed)
+}
+
+type JarSource=Blob|Uint8Array
+type JarEntry={size:number,bytes(limit:number):Promise<Uint8Array>}
+
+async function zipRange(source:JarSource,start:number,end:number):Promise<Uint8Array>{
+  const bytes=source instanceof Uint8Array?source.subarray(start,end):new Uint8Array(await source.slice(start,end).arrayBuffer())
+  check(bytes.byteLength===end-start,'Усеченный JAR-архив.',400)
+  return bytes
+}
+
+export async function readJarEntries(source:JarSource,include:(name:string)=>boolean):Promise<Map<string,JarEntry>>{
+  const size=source instanceof Uint8Array?source.byteLength:source.size
+  const tailOffset=Math.max(0,size-22-MAX_COMMENT)
+  const tail=await zipRange(source,tailOffset,size)
+  const {cdOffset,cdSize,totalEntries}=zipDirectory(tail,tailOffset)
+  check(cdSize<=MAX_JAR_DIRECTORY,'Каталог JAR превышает лимит.',413)
+  const directory=cdOffset>=tailOffset
+    ?tail.subarray(cdOffset-tailOffset,cdOffset-tailOffset+cdSize)
+    :await zipRange(source,cdOffset,cdOffset+cdSize)
+  const result=new Map<string,JarEntry>()
+  let index=0
+  for(const entry of zipEntries(directory,totalEntries,true)){
+    if(++index%2048===0)await setImmediate()
+    const {rawName,symlink,flags,method,crc32,compressedSize,uncompressedSize,localHeaderOffset}=entry
+    if(!include(rawName))continue
+    check(!result.has(rawName),'Повторная запись JAR: '+rawName,400)
+    result.set(rawName,{
+      size:uncompressedSize,
+      async bytes(limit){
+        check(!symlink&&(method===0||method===8),'Неподдерживаемая запись JAR: '+rawName,400)
+        check(uncompressedSize<=limit&&compressedSize<=limit,'Запись JAR превышает лимит: '+rawName,413)
+        check(localHeaderOffset+30<=cdOffset,'Поврежденное смещение файла в JAR.',400)
+        const header=await zipRange(source,localHeaderOffset,localHeaderOffset+30)
+        const local=new DataView(header.buffer,header.byteOffset,header.byteLength)
+        check(local.getUint32(0,true)===LFH_SIG&&local.getUint16(6,true)===flags&&local.getUint16(8,true)===method,'Некорректный заголовок файла в JAR.',400)
+        const nameStart=localHeaderOffset+30,nameEnd=nameStart+local.getUint16(26,true)
+        const dataStart=nameEnd+local.getUint16(28,true),dataEnd=dataStart+compressedSize
+        check(dataEnd<=cdOffset,'Данные файла выходят за границы JAR.',400)
+        check(utf8.decode(await zipRange(source,nameStart,nameEnd))===rawName,'Несовпадающие имена записи JAR.',400)
+        const compressed=await zipRange(source,dataStart,dataEnd)
+        const out=method===0?compressed:await inflateZipEntry(compressed,{maxOutputLength:Math.max(1,uncompressedSize)})
+        check(out.byteLength===uncompressedSize,'Размер распакованного файла JAR не совпадает.',400)
+        check((Bun.hash.crc32(out)>>>0)===crc32,'Контрольная сумма CRC32 файла JAR не совпадает.',400)
+        return out
+      },
+    })
+  }
+  return result
 }
 
 function parseOctal(bytes:Uint8Array){
