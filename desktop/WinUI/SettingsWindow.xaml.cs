@@ -133,6 +133,10 @@ public sealed partial class SettingsWindow : Window
                 UpdateInstalledJavaMessage();
                 break;
             case nameof(DesktopController.IsBusy):
+            case nameof(DesktopController.HasProgress):
+            case nameof(DesktopController.IsProgressIndeterminate):
+            case nameof(DesktopController.ProgressPercent):
+            case nameof(DesktopController.ProgressDetail):
             case nameof(DesktopController.IsReady):
             case nameof(DesktopController.IsAuthenticated):
             case nameof(DesktopController.AccountHandle):
@@ -140,7 +144,10 @@ public sealed partial class SettingsWindow : Window
             case nameof(DesktopController.ServerReady):
             case nameof(DesktopController.SelectedPath):
             case nameof(DesktopController.SelectedLauncher):
+            case nameof(DesktopController.LauncherArchiveFormat):
             case nameof(DesktopController.IsPrismLauncher):
+            case nameof(DesktopController.SupportsArchiveExport):
+            case nameof(DesktopController.ShowsDirectFolderFallbackHint):
             case nameof(DesktopController.CanBrowseProfile):
                 RefreshControls();
                 break;
@@ -157,11 +164,13 @@ public sealed partial class SettingsWindow : Window
         var canSelect = Controller.IsReady && Controller.IsAuthenticated;
         var launcherSelected = Controller.SelectedLauncher != null;
         var prism = Controller.IsPrismLauncher;
+        var export = Controller.SupportsArchiveExport;
         ProfileSelector.IsEnabled = DiscoverButton.IsEnabled = canSelect && launcherSelected;
         BrowseButton.IsEnabled = Controller.CanBrowseProfile;
-        if (prism || Controller.IsReady)
-            BrowseButton.Visibility = Controller.CanBrowseProfile ? Visibility.Visible : Visibility.Collapsed;
-        PrismImport.Visibility = prism ? Visibility.Visible : Visibility.Collapsed;
+        BrowseButton.Visibility = Controller.IsAuthenticated ? Visibility.Visible : Visibility.Collapsed;
+        PrismImport.Visibility = Controller.IsAuthenticated && prism ? Visibility.Visible : Visibility.Collapsed;
+        ArchiveExport.Visibility = Controller.IsAuthenticated && export ? Visibility.Visible : Visibility.Collapsed;
+        DirectFolderHint.Visibility = Controller.ShowsDirectFolderFallbackHint ? Visibility.Visible : Visibility.Collapsed;
         RefreshJavaControls();
         BuildSignInHint.Visibility = Controller.IsAuthenticated ? Visibility.Collapsed : Visibility.Visible;
         BuildLauncherHint.Visibility = Controller.IsAuthenticated && !launcherSelected ? Visibility.Visible : Visibility.Collapsed;
@@ -181,8 +190,16 @@ public sealed partial class SettingsWindow : Window
     private void RefreshStatus()
     {
         var busy = Controller.IsBusy;
-        Activity.IsActive = busy;
-        Activity.Visibility = CancelOperation.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        var hasProgress = Controller.HasProgress;
+        Activity.IsActive = busy && !hasProgress;
+        Activity.Visibility = busy && !hasProgress ? Visibility.Visible : Visibility.Collapsed;
+        OperationProgressBar.Visibility = hasProgress ? Visibility.Visible : Visibility.Collapsed;
+        OperationProgressBar.IsIndeterminate = Controller.IsProgressIndeterminate;
+        if (!Controller.IsProgressIndeterminate) OperationProgressBar.Value = Controller.ProgressPercent;
+        ProgressDetailText.Text = Controller.ProgressDetail;
+        ProgressDetailText.Visibility = hasProgress && !string.IsNullOrEmpty(Controller.ProgressDetail)
+            ? Visibility.Visible : Visibility.Collapsed;
+        CancelOperation.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         StatusBar.Visibility = busy || !string.IsNullOrWhiteSpace(StatusText.Text) ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -333,6 +350,7 @@ public sealed partial class SettingsWindow : Window
     private async void Browse(object sender, RoutedEventArgs args) => await Controller.BrowseAsync();
     private async void DiscoverLaunchers(object sender, RoutedEventArgs args) => await Controller.DiscoverLaunchersAsync();
     private async void ImportPrism(object sender, RoutedEventArgs args) => await Controller.ImportPrismAsync();
+    private async void ExportArchive(object sender, RoutedEventArgs args) => await Controller.ExportArchiveAsync();
     private async void InstallJava(object sender, RoutedEventArgs args) => await Controller.InstallJavaAsync();
     private async void Play(object sender, RoutedEventArgs args) => await Controller.PlayAsync();
     private async void Install(object sender, RoutedEventArgs args) => await Controller.InstallAsync();

@@ -29,6 +29,7 @@ import {
 } from './messengerApi'
 
 const SNAPSHOT_PAGE_SIZE = 60
+const DEFAULT_CHAT_MEDIA_MAX_BYTES = 20 * 1024 * 1024
 const DEFAULT_SSE_URL = '/api/chat/events'
 const DEFAULT_DEBOUNCE_MS = 80
 const DEFAULT_FALLBACK_POLL_MS = 15_000
@@ -172,6 +173,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
   const user = ref<ChatUser | null>(null)
   const serverStatus = ref<ChatServerStatus>('legacy')
   const activeServerId = ref<string | null>(null)
+  const chatMediaMaxBytes = ref(DEFAULT_CHAT_MEDIA_MAX_BYTES)
   const channels = ref<ChatChannel[]>([])
   const activeChannelId = ref<string | null>(null)
   const messagesByChannel = ref<Record<string, MessengerMessage[]>>({})
@@ -345,6 +347,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     user.value = null
     serverStatus.value = 'legacy'
     activeServerId.value = null
+    chatMediaMaxBytes.value = DEFAULT_CHAT_MEDIA_MAX_BYTES
     channels.value = []
     activeChannelId.value = null
     messagesByChannel.value = {}
@@ -415,6 +418,9 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     user.value = snap.user
     serverStatus.value = snap.serverStatus
     activeServerId.value = snap.activeServerId
+    if (typeof snap.chatMediaMaxBytes === 'number' && Number.isSafeInteger(snap.chatMediaMaxBytes) && snap.chatMediaMaxBytes > 0) {
+      chatMediaMaxBytes.value = snap.chatMediaMaxBytes
+    }
 
     const nextChannels = snap.channels.map(entry => entry.channel)
     const validIds = new Set(nextChannels.map(c => c.id))
@@ -1278,6 +1284,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     user,
     serverStatus,
     activeServerId,
+    chatMediaMaxBytes,
     channels,
     activeChannelId,
     activeChannel,

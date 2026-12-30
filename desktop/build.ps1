@@ -11,10 +11,10 @@ if (!(Test-Path -LiteralPath "$ref\mscorlib.dll")) {
     $ref = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 }
 $flags = @('/nologo','/nostdlib+','/noconfig','/langversion:latest','/utf8output','/codepage:65001','/deterministic+','/optimize+','/warnaserror+')
-foreach ($lib in 'mscorlib','System','System.Core','System.Security','System.Net.Http','System.Windows.Forms','System.Drawing','System.Runtime.Serialization','System.Xml') {
+foreach ($lib in 'mscorlib','System','System.Core','System.Security','System.Net.Http','System.IO.Compression','System.Windows.Forms','System.Drawing','System.Runtime.Serialization','System.Xml') {
     $flags += "/reference:$ref\$lib.dll"
 }
-$sources = @('Api.cs','Storage.cs','Profiles.cs','Installer.cs','Diagnostics.cs','OptionalMods.cs','Window.cs') |
+$sources = @('Api.cs','Storage.cs','Profiles.cs','Installer.cs','PackArchive.cs','Diagnostics.cs','OptionalMods.cs','Window.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 $sources += Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'Broker*.cs' | ForEach-Object FullName
 $sources += Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'SelfUpdate*.cs' | ForEach-Object FullName

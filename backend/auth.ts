@@ -4,6 +4,8 @@ import sharp from 'sharp'
 import {actor,check,cookie,cooldownNextAt,DISPLAY_NAME_COOLDOWN_MS,hash,json,MINECRAFT_NAME_COOLDOWN_MS,now,ok,permit,secret,session,Store,str,uuid,type Routes,type User} from './core'
 import {microsoftEnabled,microsoftProfile,microsoftUrl} from './microsoft'
 import {canonical,mixedProfile,onlineProfile} from './identity'
+import {publishLookEvent} from './events'
+import {resolveOfficialLook} from './looks'
 import {security} from './security'
 import {validParent} from './core'
 import {minecraftPermissions,publishMinecraftPermissions} from './minecraft-permissions'
@@ -242,7 +244,8 @@ export function auth(s:Store,route:Routes){
     const current=session(s,req,'web')
     if(action==='unlink'){
       check(!s.one("SELECT 1 FROM identities WHERE userId=? AND kind='licensed'",current.userId),'Этот профиль уже закреплен за игровыми данными. Для отвязки нужен перенос у администратора.',409)
-      s.run('UPDATE users SET minecraft=NULL WHERE id=?',current.userId)
+      s.run('UPDATE users SET minecraft=NULL,officialSkinValue=NULL,officialSkinSignature=NULL,officialSkinAt=NULL,officialSkin=NULL,officialCape=NULL,officialWings=NULL,officialThin=0,revision=revision+1 WHERE id=?',current.userId)
+      publishLookEvent(s,current.userId)
     }
     revoke(current.userId,current.hash)
     return s.user(current.userId)
@@ -272,12 +275,19 @@ export function auth(s:Store,route:Routes){
         const fixed=s.one<{profileId:string}>('SELECT profileId FROM identities WHERE userId=?',owner.userId)
         if(fixed&&fixed.profileId.replaceAll('-','')!==profile.id)return back('За профилем уже закреплены игровые данные. Сначала согласуйте перенос с администратором.')
         if(existing&&existing.id!==owner.userId)return back('Эта лицензия уже принадлежит другому профилю.')
-        const updated=s.run('UPDATE users SET minecraft=?,minecraftName=? WHERE id=? AND (minecraft IS NULL OR minecraft=?)',profile.id,profile.name,owner.userId,profile.id)
+        const previous=s.one<{minecraft:string|null}>('SELECT minecraft FROM users WHERE id=?',owner.userId)
+        const minecraftChanged=previous?.minecraft!==profile.id
+        const updated=minecraftChanged
+          ?s.run('UPDATE users SET minecraft=?,minecraftName=?,officialSkinValue=NULL,officialSkinSignature=NULL,officialSkinAt=NULL,officialSkin=NULL,officialCape=NULL,officialWings=NULL,officialThin=0,revision=revision+1 WHERE id=? AND (minecraft IS NULL OR minecraft=?)',profile.id,profile.name,owner.userId,profile.id)
+          :s.run('UPDATE users SET minecraft=?,minecraftName=? WHERE id=? AND (minecraft IS NULL OR minecraft=?)',profile.id,profile.name,owner.userId,profile.id)
         if(!updated.changes)return back('Сначала отвяжите текущую лицензию.')
+        const official=await resolveOfficialLook(s,owner.userId,true)
+        if(minecraftChanged&&!official)publishLookEvent(s,owner.userId)
         return Response.redirect(origin+'/',303)
       }
       if(existing){
         s.run('UPDATE users SET minecraftName=? WHERE id=? AND minecraft=?',profile.name,existing.id,profile.id)
+        await resolveOfficialLook(s,existing.id,false)
         return login(existing.id,true,req.headers.get('user-agent'))
       }
       const proof=secret()
@@ -337,13 +347,15 @@ export function auth(s:Store,route:Routes){
     const claim=s.one<{session:string}>('DELETE FROM challenges WHERE nonce=? AND expires>? RETURNING session',nonce,Date.now())
     const game=claim?.session&&s.one<{userId:string}>('SELECT userId FROM sessions WHERE hash=? AND kind=? AND expires>?',claim.session,'game',Date.now())
     check(claim&&game,'Подтверждение входа отсутствует.',403)
-    return s.atomic(()=>{
+    const resolved=s.atomic(()=>{
       const user=s.gameUser(game.userId)
       permit(user,'game.join')
       const profileId=mixedProfile(s,user)
       s.run('INSERT OR REPLACE INTO admissions VALUES(?,?,?)',claim.session,profileId,Date.now()+60000)
-      return {...publicUser(user),profileId}
+      return {payload:{...publicUser(user),profileId},userId:user.id}
     })
+    const official=await resolveOfficialLook(s,resolved.userId,false)
+    return official?{...resolved.payload,official}:resolved.payload
   })
   route('POST','/api/game/ticket',async req=>{
     const nonce=str((await json(req)).nonce)

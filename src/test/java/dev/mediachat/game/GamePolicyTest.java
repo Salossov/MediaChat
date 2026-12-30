@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,6 +31,7 @@ public final class GamePolicyTest {
         testChatArchivePredicateAndEntry();
         testMessagesEndpointHttpContract();
         testMixedLoginHttpContracts();
+        testOfficialTextureValidation();
         System.out.println("PASS: " + passed + " checks");
     }
 
@@ -255,6 +257,46 @@ public final class GamePolicyTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    private static void testOfficialTextureValidation() {
+        UUID profileId = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        String undashed = profileId.toString().replace("-", "");
+        String validUrl = "https://textures.minecraft.net/texture/0123456789abcdef";
+        String validHttpUrl = "http://textures.minecraft.net/texture/ABCDEF0123";
+
+        assertTrue(GamePolicy.isAllowedOfficialTextureUrl(validUrl), "https textures.minecraft.net accepted");
+        assertTrue(GamePolicy.isAllowedOfficialTextureUrl(validHttpUrl), "http textures.minecraft.net accepted");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl(null), "null url rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://evil.example/texture/0123abcd"), "evil host rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://sub.textures.minecraft.net/texture/0123abcd"), "subdomain rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://textures.minecraft.net:8443/texture/0123abcd"), "custom port rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://user@textures.minecraft.net/texture/0123abcd"), "userinfo rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://textures.minecraft.net/texture/0123abcd?x=1"), "query rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://textures.minecraft.net/texture/0123abcd#frag"), "fragment rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://textures.minecraft.net/texture/../../etc/passwd"), "traversal rejected");
+        assertFalse(GamePolicy.isAllowedOfficialTextureUrl("https://textures.minecraft.net/texture/not-hex"), "non-hex rejected");
+
+        String sig = Base64.getEncoder().encodeToString("valid-sig".getBytes(StandardCharsets.UTF_8));
+        String validValue = Base64.getEncoder().encodeToString(
+                ("{\"profileId\":\"" + undashed + "\",\"textures\":{\"SKIN\":{\"url\":\"" + validUrl
+                        + "\",\"metadata\":{\"model\":\"slim\"}},\"CAPE\":{\"url\":\"" + validHttpUrl + "\"}}}")
+                        .getBytes(StandardCharsets.UTF_8));
+        assertTrue(GamePolicy.isValidOfficialTextures(validValue, sig, profileId), "signed valid official textures accepted");
+        assertFalse(GamePolicy.isValidOfficialTextures(validValue, "", profileId), "empty signature rejected");
+        assertFalse(GamePolicy.isValidOfficialTextures(validValue, null, profileId), "null signature rejected");
+        assertFalse(GamePolicy.isValidOfficialTextures(validValue, "not base64!", profileId), "invalid base64 signature rejected");
+        assertFalse(GamePolicy.isValidOfficialTextures(validValue, sig, UUID.randomUUID()), "profileId mismatch rejected");
+
+        String badUrlValue = Base64.getEncoder().encodeToString(
+                ("{\"profileId\":\"" + undashed + "\",\"textures\":{\"SKIN\":{\"url\":\"https://evil.example/texture/abcd\"}}}")
+                        .getBytes(StandardCharsets.UTF_8));
+        assertFalse(GamePolicy.isValidOfficialTextures(badUrlValue, sig, profileId), "disallowed texture url rejected");
+
+        String badModelValue = Base64.getEncoder().encodeToString(
+                ("{\"profileId\":\"" + undashed + "\",\"textures\":{\"SKIN\":{\"url\":\"" + validUrl
+                        + "\",\"metadata\":{\"model\":\"wide\"}}}}").getBytes(StandardCharsets.UTF_8));
+        assertFalse(GamePolicy.isValidOfficialTextures(badModelValue, sig, profileId), "invalid skin model rejected");
     }
 
     private static void assertTrue(boolean condition, String label) {

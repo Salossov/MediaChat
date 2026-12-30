@@ -50,6 +50,21 @@ if(testUrl){
       expect(cols).toContain('trashedAt')
     })
 
+    test('stores independent upload limits and official look fields in the current schema',()=>{
+      const uploadColumns=db.all<{name:string}>('PRAGMA table_info(upload_settings)').map(c=>c.name)
+      expect(uploadColumns).toEqual(['id','chatMediaMaxBytes','diskFileMaxBytes'])
+      db.run('INSERT INTO upload_settings(id,chatMediaMaxBytes,diskFileMaxBytes) VALUES(1,?,?) ON CONFLICT(id) DO NOTHING',[20*1024**2,null])
+      db.run('UPDATE upload_settings SET diskFileMaxBytes=? WHERE id=1',[4*1024**3-1])
+      expect(db.one('SELECT chatMediaMaxBytes,diskFileMaxBytes FROM upload_settings WHERE id=1'))
+        .toEqual({chatMediaMaxBytes:20*1024**2,diskFileMaxBytes:4*1024**3-1})
+      db.run('DELETE FROM upload_settings WHERE id=1')
+
+      const userColumns=db.all<{name:string}>('PRAGMA table_info(users)').map(c=>c.name)
+      expect(userColumns).toContain('officialSkin')
+      expect(userColumns).toContain('officialCape')
+      expect(userColumns).toContain('officialWings')
+    })
+
     test('returns safe JS numbers for BIGINT, COUNT, SUM, and MAX while preserving TEXT strings and huge bigints',()=>{
       const r=db.one<{n:number,s:string,c:number,sm:number,big:bigint}>(
         "SELECT 1234567890123 AS n, '123' AS s, count(*) AS c, coalesce(sum(42),0) AS sm, 9223372036854775800::bigint AS big"

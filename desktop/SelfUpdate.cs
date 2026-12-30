@@ -778,11 +778,13 @@ internal sealed class SelfUpdateManager : IDisposable
         return (envelope, raw);
     }
 
-    internal async Task<SelfUpdateResult> CheckAndStageAsync(string currentExePath, CancellationToken ct)
+    internal async Task<SelfUpdateResult> CheckAndStageAsync(string currentExePath, CancellationToken ct,
+        Action<OperationProgress> onProgress = null)
     {
         if (!HasTrustedKeys)
             return new SelfUpdateResult(SelfUpdateStatus.Disabled,
                 "Доверенный ключ обновлений не настроен. Автообновление приложения отключено.");
+        onProgress?.Invoke(OperationProgress.Indeterminate());
         var (envelope, rawManifest) = await FetchAndVerifyAsync(ct).ConfigureAwait(false);
         var meta = envelope.metadata;
         var targetVersion = SelfUpdateVerifier.NormalizeVersion(SelfUpdateVerifier.ParseStrictVersion(meta.version));
@@ -798,7 +800,7 @@ internal sealed class SelfUpdateManager : IDisposable
         var tempPath = Path.Combine(stagingDir, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            await DownloadVerifiedAsync(meta.url, tempPath, meta.size, meta.sha256, ct).ConfigureAwait(false);
+            await DownloadVerifiedAsync(meta.url, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
             SelfUpdateVerifier.VerifyFile(tempPath, meta.size, meta.sha256);
             if (Paths.Exists(stagedPath)) File.Replace(tempPath, stagedPath, null);
             else File.Move(tempPath, stagedPath);
@@ -923,7 +925,7 @@ internal sealed class SelfUpdateManager : IDisposable
     }
 
     private async Task DownloadVerifiedAsync(string path, string destination, long expectedSize,
-        string expectedSha256, CancellationToken ct)
+        string expectedSha256, CancellationToken ct, Action<OperationProgress> onProgress = null)
     {
         using var response = await client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -931,6 +933,7 @@ internal sealed class SelfUpdateManager : IDisposable
         if (response.Content.Headers.ContentLength.HasValue &&
             response.Content.Headers.ContentLength.Value != expectedSize)
             throw new SelfUpdateException("Размер загрузки не совпадает с подписанными метаданными.");
+        onProgress?.Invoke(OperationProgress.Bytes(0, expectedSize));
         using var sha = SHA256.Create();
         using var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
         using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
@@ -944,6 +947,7 @@ internal sealed class SelfUpdateManager : IDisposable
                 throw new SelfUpdateException("Размер загрузки превысил подписанные метаданные.");
             sha.TransformBlock(buffer, 0, read, buffer, 0);
             await output.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
+            onProgress?.Invoke(OperationProgress.Bytes(total, expectedSize));
         }
         output.Flush(true);
         sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);

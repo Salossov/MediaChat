@@ -128,6 +128,26 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                 </Grid>
+                <StackPanel x:Name="OperationFeedback" Visibility="Collapsed" Spacing="4" Margin="0,4,0,0">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="OperationStatusText" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                   AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock x:Name="OperationProgressDetail" Grid.Column="1" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="NoWrap" VerticalAlignment="Center" Visibility="Collapsed" />
+                        <Button x:Name="CancelBackgroundOperation" Grid.Column="2" Content="Отменить"
+                                Padding="8,2" FontSize="12" Click="Cancel" />
+                    </Grid>
+                    <ProgressBar x:Name="OperationProgressBar" Minimum="0" Maximum="100"
+                                 HorizontalAlignment="Stretch" />
+                </StackPanel>
             </StackPanel>
         </ScrollViewer>
     </Grid>

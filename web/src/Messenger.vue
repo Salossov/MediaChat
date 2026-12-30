@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import './messenger.css'
-import { errorText } from './api'
+import { ApiError, errorText } from './api'
 import { useSite } from './store'
 import {
   chatImageUrl,
@@ -68,7 +68,6 @@ interface TextSegment {
   label?: string
 }
 
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_INLINE_EMOJIS = 24
 const MENTION_TOKEN_RE = /@([A-Za-z0-9_]{3,16})/g
@@ -118,6 +117,13 @@ const REACTION_LABELS = new Map<string, string>(QUICK_REACTIONS.map(r => [r.code
 
 const site = useSite()
 const messenger = useMessenger()
+const chatMediaMaxBytes = messenger.chatMediaMaxBytes
+
+function formatLimit(bytes: number): string {
+  if (bytes > 0 && bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} МиБ`
+  if (bytes > 0 && bytes % 1024 === 0) return `${bytes / 1024} КиБ`
+  return `${bytes} Б`
+}
 const dialogs = ref<InstanceType<typeof MessengerDialogs>>()
 
 const canSend = computed(() => site.can('chat.send'))
@@ -752,8 +758,8 @@ async function onFileSelected(event: Event) {
     composerError.value = 'Поддерживаются только изображения PNG, JPEG, WebP и GIF.'
     return
   }
-  if (file.size > MAX_IMAGE_BYTES) {
-    composerError.value = 'Размер изображения не должен превышать 8 МиБ.'
+  if (file.size > chatMediaMaxBytes.value) {
+    composerError.value = `Размер изображения не должен превышать ${formatLimit(chatMediaMaxBytes.value)}.`
     return
   }
 
@@ -776,6 +782,9 @@ async function onFileSelected(event: Event) {
     }
   } catch (err) {
     composerError.value = errorText(err)
+    if (err instanceof ApiError && err.status === 413) {
+      void messenger.refresh()
+    }
   } finally {
     uploading.value = false
   }
@@ -1643,7 +1652,7 @@ onBeforeUnmount(() => {
                   class="msg-btn-icon"
                   :disabled="composerDisabled || uploading"
                   aria-label="Прикрепить изображение"
-                  title="Изображение (до 8 МиБ)"
+                  :title="'Изображение (до ' + formatLimit(chatMediaMaxBytes) + ')'"
                   @click="triggerFilePick"
                 >
                   <ImagePlus :size="18" aria-hidden="true" />

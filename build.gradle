@@ -68,6 +68,22 @@ def chatEmojiTest = tasks.register('chatEmojiTest', JavaExec) {
 }
 tasks.named('check') { dependsOn chatEmojiTest }
 
+def chatMediaInputTest = tasks.register('chatMediaInputTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.mediachat.client.ChatMediaInputTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') { dependsOn chatMediaInputTest }
+
+def gamePolicyTest = tasks.register('gamePolicyTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.mediachat.game.GamePolicyTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') { dependsOn gamePolicyTest }
+
 def vanillaCommandPermissionsTest = tasks.register('vanillaCommandPermissionsTest', JavaExec) {
     dependsOn tasks.named('testClasses')
     classpath = sourceSets.test.runtimeClasspath

@@ -8,6 +8,12 @@ import {drive,driveAccess,uploadFolder} from './drive'
 import {publishLookEvent} from './events'
 import {preparePackAnimation} from './chat-media'
 import {
+  DEFAULT_SHARED_DRIVE_QUOTA_BYTES,
+  WATERMEDIA_UPLOAD_MAX_BYTES,
+  formatBytesLimit,
+  getDiskFileMaxBytes,
+} from './upload-settings'
+import {
   PACK_BUDGET_LIMIT,assertMutablePack,assertPackBudget,canEditPack,classifyPackFilePoints,
   itemPointsSync,listPackItemsWithMeta,lockPacks,normalizePackOrder,packUsedPoints,
   performPackItemAction,upsertPackItemMeta,validatePackFile,type PackPoints
@@ -38,12 +44,12 @@ function sharedItem(s:Store,{share,...row}:SharedFile){
     shareUrl:share?s.config.origin+'/shared-drive/f/'+share+'/'+encodeURIComponent(row.name):null}
 }
 function sharedCapacity(s:Store){
-  const quota=s.one<{quota:number}>('SELECT quota FROM shared_drive_settings WHERE id=1')?.quota??1024**3
+  const quota=s.one<{quota:number}>('SELECT quota FROM shared_drive_settings WHERE id=1')?.quota??DEFAULT_SHARED_DRIVE_QUOTA_BYTES
   const used=Number(s.one<{used:number}>('SELECT coalesce(sum(size),0) used FROM shared_drive_files')!.used)
   return {quota,used}
 }
 function lockSharedCapacity(s:Store){
-  s.run('INSERT INTO shared_drive_settings(id,quota) VALUES(1,?) ON CONFLICT(id) DO NOTHING',1024**3)
+  s.run('INSERT INTO shared_drive_settings(id,quota) VALUES(1,?) ON CONFLICT(id) DO NOTHING',DEFAULT_SHARED_DRIVE_QUOTA_BYTES)
   s.run('UPDATE shared_drive_settings SET quota=quota WHERE id=1')
 }
 function classify(head:Buffer){
@@ -138,6 +144,8 @@ async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:
   check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя файла.')
   const size=Number(req.headers.get('content-length'))
   check(Number.isSafeInteger(size)&&size>0&&req.body,'Укажите непустой файл с известным размером.')
+  const diskFileMax=getDiskFileMaxBytes(s)
+  if(diskFileMax!==null)check(size<=diskFileMax,`Файл превышает лимит ${formatBytesLimit(diskFileMax)}.`,413)
   const capacity=shared?sharedCapacity(s):user
   check(size<=capacity.quota-capacity.used,'Недостаточно места в хранилище.',413)
   const id=uuid(),path=blob(s,id),writer=Bun.file(path).writer()
@@ -157,6 +165,8 @@ async function upload(s:Store,req:Request,{resolveUser,rawName,onCommit,shared}:
       const current=identity()
       permit(current,'files.upload')
       check(current.id===user.id,'Аккаунт изменился.',403)
+      const currentDiskFileMax=getDiskFileMaxBytes(s)
+      if(currentDiskFileMax!==null)check(size<=currentDiskFileMax,`Файл превышает лимит ${formatBytesLimit(currentDiskFileMax)}.`,413)
       if(shared){
         lockSharedCapacity(s)
         const {quota,used}=sharedCapacity(s)
@@ -199,7 +209,7 @@ async function watermediaUpload(s:Store,req:Request){
     'Некорректное имя файла.')
   const lengthHeader=req.headers.get('content-length')
   check(lengthHeader!==null,'Укажите Content-Length.',411)
-  const size=Number(lengthHeader),limit=8*1024*1024
+  const size=Number(lengthHeader),limit=WATERMEDIA_UPLOAD_MAX_BYTES
   check(Number.isSafeInteger(size)&&size>0,'Укажите непустой файл с известным размером.')
   check(size<=limit,'Файл превышает лимит загрузки WaterMedia.',413)
   check(req.body,'Отсутствует тело запроса.')
@@ -297,18 +307,44 @@ export function media(s:Store,route:Routes){
     session(s,req,'web')
     const b=await json(req,4300000)
     check(typeof b.thin==='boolean')
+    const thin=b.thin
     const skin=await texture(b.skin,64),cape=await texture(b.cape,32),wings=await texture(b.wings,32)
-    const {userId}=session(s,req,'web')
-    s.run('UPDATE users SET skin=?,cape=?,wings=?,thin=?,revision=revision+1 WHERE id=?',skin,cape,wings,+b.thin,userId)
+    const userId=s.atomic(()=>{
+      const current=session(s,req,'web')
+      s.run('UPDATE users SET skin=?,cape=?,wings=?,thin=?,revision=revision+1 WHERE id=?',skin,cape,wings,+thin,current.userId)
+      return current.userId
+    })
     publishLookEvent(s,userId)
     return s.user(userId)
   })
   route('GET','/api/looks/:id/:part',(req,{id,part})=>{
-    session(s,req)
+    const current=session(s,req)
+    if(current.kind==='game')permit(s.gameUser(current.userId),'game.join')
     check(['skin','cape','wings'].includes(part))
-    const row=s.one<{data:Uint8Array<ArrayBuffer>}>('SELECT '+part+' data FROM users WHERE id=?',id)
-    check(row?.data,'Нет текстуры.',404)
-    return new Response(row.data,{headers:{'Content-Type':'image/png'}})
+    const officialCol=part==='skin'?'officialSkin':part==='cape'?'officialCape':'officialWings'
+    const row=s.one<{
+      custom:Uint8Array<ArrayBuffer>|null
+      official:Uint8Array<ArrayBuffer>|null
+      minecraft:string|null
+      identityKind:string|null
+    }>(
+      `SELECT u.${part} custom,u.${officialCol} official,u.minecraft,i.kind identityKind
+       FROM users u LEFT JOIN identities i ON i.userId=u.id WHERE u.id=?`,
+      id
+    )
+    const data=row?.custom??(row?.minecraft&&row.identityKind!=='guest'?row.official:null)
+    check(data,'Нет текстуры.',404)
+    return new Response(data,{
+      headers:{
+        'Content-Type':'image/png',
+        'Content-Length':String(data.byteLength),
+        'Cache-Control':'private, no-store',
+        'X-Content-Type-Options':'nosniff',
+        'Content-Security-Policy':"default-src 'none'; sandbox",
+        'Referrer-Policy':'no-referrer',
+        'X-Frame-Options':'DENY'
+      }
+    })
   })
   route('POST','/api/files',req=>upload(s,req))
   drive(s,route)

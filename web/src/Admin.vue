@@ -14,6 +14,7 @@ import {
   Shield,
   ShieldCheck,
   Shirt,
+  SlidersHorizontal,
   Trash2,
   UserRound,
   Users,
@@ -73,7 +74,17 @@ type AdminPayload = {
   minecraftRoleIds?: string[]
 }
 
-type Section = 'users' | 'roles' | 'files' | 'reports' | 'pack' | 'servers' | 'metrics' | 'moderation'
+type UploadLimitsPayload = {
+  chatMediaMaxBytes: number
+  diskFileMaxBytes: number | null
+  maxRequestBodyBytes: number
+  chatMediaInputMaxBytes: number
+  chatMediaOutputMaxBytes: number
+  watermediaMaxBytes: number
+  sharedDrive?: { quota: number; used: number }
+}
+
+type Section = 'users' | 'roles' | 'files' | 'limits' | 'reports' | 'pack' | 'servers' | 'metrics' | 'moderation'
 type NavItem = { id: Section; label: string; icon: Component; count?: number }
 type NavGroup = { label: string; items: NavItem[] }
 
@@ -86,7 +97,7 @@ const permissionLabels: Record<string, string> = {
   'roles.manage': 'Создание и изменение ролей',
   'minecraft.permissions.manage': 'Изменение прав Minecraft',
   'roles.assign': 'Назначение ролей игрокам',
-  'quota.manage': 'Изменение квоты диска',
+  'quota.manage': 'Управление квотами и лимитами',
   'files.upload': 'Загрузка файлов на диск',
   'files.share': 'Публичные ссылки на файлы',
   'files.manage': 'Управление файлами игроков',
@@ -114,6 +125,34 @@ const quotaPresets = [
   { label: '5 ГиБ', bytes: 5 * 1024 ** 3 },
   { label: '10 ГиБ', bytes: 10 * 1024 ** 3 },
 ]
+
+const chatMediaPresets = [
+  { label: '5 МиБ', mib: '5' },
+  { label: '8 МиБ', mib: '8' },
+  { label: '20 МиБ', mib: '20' },
+  { label: '50 МиБ', mib: '50' },
+  { label: '64 МиБ', mib: '64' },
+]
+
+const diskFilePresets = [
+  { label: '50 МиБ', mib: '50' },
+  { label: '256 МиБ', mib: '256' },
+  { label: '1 ГиБ', mib: '1024' },
+  { label: '2 ГиБ', mib: '2048' },
+]
+
+const sharedDrivePresets = [
+  { label: '512 МиБ', mib: '512' },
+  { label: '1 ГиБ', mib: '1024' },
+  { label: '5 ГиБ', mib: '5120' },
+  { label: '10 ГиБ', mib: '10240' },
+]
+
+const uploadLimits = ref<UploadLimitsPayload | null>(null)
+const sharedDrive = ref<{ quota: number; used: number } | null>(null)
+const chatMediaMaxDraft = ref('')
+const diskFileMaxDraft = ref('')
+const sharedDriveQuotaDraft = ref('')
 
 const me = ref<User | null>(null)
 const roles = ref<Role[]>([])
@@ -372,6 +411,7 @@ const navGroups = computed<NavGroup[]>(() => {
 
   const storage: NavItem[] = [
     ...(can('files.manage') ? [{ id: 'files' as const, label: 'Файлы', icon: HardDrive }] : []),
+    ...(can('quota.manage') ? [{ id: 'limits' as const, label: 'Лимиты', icon: SlidersHorizontal }] : []),
   ]
   if (storage.length) groups.push({ label: 'Данные', items: storage })
 
@@ -431,6 +471,11 @@ function selectSection(id: Section) {
     return
   }
   active.value = id
+  if (id === 'limits' && can('quota.manage')) {
+    void loadUploadLimits().catch(cause => {
+      error.value = cause instanceof Error ? cause.message : 'Не удалось загрузить настройки лимитов'
+    })
+  }
   if (id === 'roles' && !isCreatingRole.value && !selectedRole.value && visibleRoles.value.length) {
     const initial = visibleRoles.value.find(canEditRole) ?? visibleRoles.value[0]
     selectRole(initial)
@@ -512,6 +557,9 @@ async function loadAdmin(options: { quiet?: boolean; roleId?: string } = {}) {
     if (can('reports.view')) {
       const data = await request<{ reports: Report[] }>('/api/admin/reports')
       reports.value = data.reports
+    }
+    if (can('quota.manage')) {
+      await loadUploadLimits()
     }
     if (sections.value.length && !sections.value.some(section => section.id === active.value)) {
       const next = nonFileSections.value[0]?.id ?? sections.value[0].id
@@ -677,6 +725,135 @@ async function saveUserRoles(user: User) {
     await loadAdmin({ quiet: true })
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Не удалось назначить роли'
+  } finally {
+    busy.value = false
+  }
+}
+
+function bytesToMiBInput(bytes: number): string {
+  const mib = bytes / (1024 ** 2)
+  if (Number.isInteger(mib)) return String(mib)
+  return mib.toFixed(6).replace(/\.?0+$/, '')
+}
+
+function parseMiBToBytes(raw: string, allowZero = false): number | null {
+  const normalized = raw.trim().replace(',', '.')
+  if (!normalized) return null
+  const num = Number(normalized)
+  if (!Number.isFinite(num)) return null
+  const bytes = Math.round(num * (1024 ** 2))
+  if (!Number.isSafeInteger(bytes)) return null
+  if (allowZero ? bytes < 0 : bytes <= 0) return null
+  return bytes
+}
+
+const sharedDrivePercent = computed(() => {
+  const sd = sharedDrive.value
+  if (!sd || sd.quota <= 0) return sd && sd.used > 0 ? 100 : 0
+  return Math.min(100, Math.round((sd.used / sd.quota) * 100))
+})
+
+const sharedDriveTone = computed(() => {
+  const pct = sharedDrivePercent.value
+  if (pct >= 98) return 'is-full'
+  if (pct >= 80) return 'is-high'
+  return ''
+})
+
+const chatMediaLimitDirty = computed(() => {
+  if (!uploadLimits.value) return false
+  return chatMediaMaxDraft.value.trim() !== bytesToMiBInput(uploadLimits.value.chatMediaMaxBytes)
+})
+
+const diskFileLimitDirty = computed(() => {
+  if (!uploadLimits.value) return false
+  const saved = uploadLimits.value.diskFileMaxBytes === null ? '' : bytesToMiBInput(uploadLimits.value.diskFileMaxBytes)
+  return diskFileMaxDraft.value.trim() !== saved
+})
+
+const sharedDriveQuotaDirty = computed(() => {
+  if (!sharedDrive.value) return false
+  return sharedDriveQuotaDraft.value.trim() !== bytesToMiBInput(sharedDrive.value.quota)
+})
+
+async function loadUploadLimits() {
+  const data = await request<UploadLimitsPayload>('/api/admin/upload-limits')
+  uploadLimits.value = data
+  chatMediaMaxDraft.value = bytesToMiBInput(data.chatMediaMaxBytes)
+  diskFileMaxDraft.value = data.diskFileMaxBytes === null ? '' : bytesToMiBInput(data.diskFileMaxBytes)
+  if (data.sharedDrive) {
+    sharedDrive.value = { quota: data.sharedDrive.quota, used: data.sharedDrive.used }
+    sharedDriveQuotaDraft.value = bytesToMiBInput(data.sharedDrive.quota)
+  }
+}
+
+async function saveChatMediaLimit() {
+  if (!can('quota.manage') || !uploadLimits.value) return
+  const parsed = parseMiBToBytes(chatMediaMaxDraft.value, false)
+  if (parsed === null || parsed > uploadLimits.value.chatMediaInputMaxBytes) {
+    error.value = `Укажите лимит в МиБ больше 0 и не выше ${formatBytes(uploadLimits.value.chatMediaInputMaxBytes)}`
+    return
+  }
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const updated = await jsonPost<UploadLimitsPayload>('/api/admin/upload-limits', { chatMediaMaxBytes: parsed })
+    uploadLimits.value = { ...uploadLimits.value, ...updated }
+    chatMediaMaxDraft.value = bytesToMiBInput(updated.chatMediaMaxBytes)
+    notice.value = `Лимит вложения чата обновлен: ${formatBytes(updated.chatMediaMaxBytes)}`
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'Не удалось сохранить лимит вложений чата'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveDiskFileLimit(overrideNull = false) {
+  if (!can('quota.manage') || !uploadLimits.value) return
+  const raw = overrideNull ? '' : diskFileMaxDraft.value.trim()
+  let parsed: number | null = null
+  if (raw !== '') {
+    parsed = parseMiBToBytes(raw, false)
+    if (parsed === null || parsed > uploadLimits.value.maxRequestBodyBytes) {
+      error.value = `Укажите лимит файла в МиБ (до ${formatBytes(uploadLimits.value.maxRequestBodyBytes)}) или оставьте поле пустым`
+      return
+    }
+  }
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const updated = await jsonPost<UploadLimitsPayload>('/api/admin/upload-limits', { diskFileMaxBytes: parsed })
+    uploadLimits.value = { ...uploadLimits.value, ...updated }
+    diskFileMaxDraft.value = updated.diskFileMaxBytes === null ? '' : bytesToMiBInput(updated.diskFileMaxBytes)
+    notice.value = updated.diskFileMaxBytes === null
+      ? 'Отдельный лимит файла диска снят'
+      : `Лимит файла диска обновлен: ${formatBytes(updated.diskFileMaxBytes)}`
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'Не удалось сохранить лимит файла диска'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveSharedDriveQuota() {
+  if (!can('quota.manage') || !sharedDrive.value) return
+  const parsed = parseMiBToBytes(sharedDriveQuotaDraft.value, true)
+  if (parsed === null) {
+    error.value = 'Укажите квоту общего диска в МиБ, не меньше нуля'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const updated = await jsonPost<{ quota: number; used: number }>('/api/shared-drive/quota', { quota: parsed })
+    sharedDrive.value = { quota: updated.quota, used: updated.used }
+    sharedDriveQuotaDraft.value = bytesToMiBInput(updated.quota)
+    notice.value = `Квота общего диска обновлена: ${formatBytes(updated.quota)}`
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'Не удалось изменить квоту общего диска'
   } finally {
     busy.value = false
   }
@@ -1302,6 +1479,159 @@ onBeforeUnmount(() => {
                 {{ canCreateRole ? 'Выберите роль или создайте новую' : 'Роли не найдены' }}
               </div>
             </div>
+          </section>
+
+          <section v-else-if="active === 'limits'" class="admin-panel" aria-labelledby="admin-limits-title">
+            <div class="admin-heading">
+              <h2 id="admin-limits-title">Лимиты</h2>
+            </div>
+
+            <div v-if="!uploadLimits" class="admin-empty">Загрузка настроек лимитов...</div>
+            <article v-else class="adm-detail-card">
+              <div class="adm-section-block" style="padding-top: 0; border-top: 0;">
+                <div class="adm-section-head">
+                  <h4>Вложение медиа в чате</h4>
+                  <span class="adm-mono admin-muted">{{ formatBytes(uploadLimits.chatMediaMaxBytes) }}</span>
+                </div>
+                <div class="adm-quota-controls">
+                  <label class="adm-quota-input">
+                    <span class="admin-sr-only">Максимум вложения чата в МиБ</span>
+                    <input
+                      id="limit-chat-media"
+                      v-model="chatMediaMaxDraft"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="20"
+                    >
+                    <span>МиБ</span>
+                  </label>
+                  <button
+                    type="button"
+                    class="admin-button admin-button-small"
+                    :disabled="busy || !chatMediaLimitDirty"
+                    @click="saveChatMediaLimit"
+                  >
+                    Сохранить
+                  </button>
+                </div>
+                <div class="adm-preset-row">
+                  <button
+                    v-for="preset in chatMediaPresets"
+                    :key="preset.label"
+                    type="button"
+                    class="adm-preset-btn"
+                    @click="chatMediaMaxDraft = preset.mib"
+                  >
+                    {{ preset.label }}
+                  </button>
+                </div>
+                <p class="admin-hint">
+                  По умолчанию 20 МиБ, максимум {{ formatBytes(uploadLimits.chatMediaInputMaxBytes) }}. Лимит действует в веб-чате и Minecraft. Загруженные изображения сжимаются до {{ formatBytes(uploadLimits.chatMediaOutputMaxBytes) }}.
+                </p>
+              </div>
+
+              <div class="adm-section-block">
+                <div class="adm-section-head">
+                  <h4>Один файл на диске</h4>
+                  <span class="adm-mono admin-muted">
+                    {{ uploadLimits.diskFileMaxBytes === null ? 'Без отдельного лимита' : formatBytes(uploadLimits.diskFileMaxBytes) }}
+                  </span>
+                </div>
+                <div class="adm-quota-controls">
+                  <label class="adm-quota-input">
+                    <span class="admin-sr-only">Максимум одного файла на диске в МиБ</span>
+                    <input
+                      id="limit-disk-file"
+                      v-model="diskFileMaxDraft"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="Без лимита"
+                    >
+                    <span>МиБ</span>
+                  </label>
+                  <button
+                    type="button"
+                    class="admin-button admin-button-small"
+                    :disabled="busy || !diskFileLimitDirty"
+                    @click="saveDiskFileLimit(false)"
+                  >
+                    Сохранить
+                  </button>
+                  <button
+                    v-if="uploadLimits.diskFileMaxBytes !== null"
+                    type="button"
+                    class="admin-button admin-button-quiet admin-button-small"
+                    :disabled="busy"
+                    @click="saveDiskFileLimit(true)"
+                  >
+                    Снять лимит
+                  </button>
+                </div>
+                <div class="adm-preset-row">
+                  <button
+                    v-for="preset in diskFilePresets"
+                    :key="preset.label"
+                    type="button"
+                    class="adm-preset-btn"
+                    @click="diskFileMaxDraft = preset.mib"
+                  >
+                    {{ preset.label }}
+                  </button>
+                </div>
+                <p class="admin-hint">
+                  Применяется к загрузкам на личный и общий диск. Пустое поле сохраняет поведение по умолчанию: ограничением служит остаток квоты и потолок сервера {{ formatBytes(uploadLimits.maxRequestBodyBytes) }}. Для протокола WaterMedia сохраняется независимый максимум {{ formatBytes(uploadLimits.watermediaMaxBytes) }}; меньший лимит файла также применяется.
+                </p>
+              </div>
+
+              <div v-if="sharedDrive" class="adm-section-block">
+                <div class="adm-section-head">
+                  <h4>Квота общего диска</h4>
+                  <span class="adm-mono admin-muted">{{ sharedDrivePercent }}%</span>
+                </div>
+                <div class="adm-quota-stats">
+                  <span>Занято <strong>{{ formatBytes(sharedDrive.used) }}</strong></span>
+                  <span>Лимит <strong>{{ formatBytes(sharedDrive.quota) }}</strong></span>
+                </div>
+                <div class="adm-quota-bar" :class="sharedDriveTone">
+                  <span :style="{ width: sharedDrivePercent + '%' }"></span>
+                </div>
+                <div class="adm-quota-controls">
+                  <label class="adm-quota-input">
+                    <span class="admin-sr-only">Квота общего диска в МиБ</span>
+                    <input
+                      id="limit-shared-drive-quota"
+                      v-model="sharedDriveQuotaDraft"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="1024"
+                    >
+                    <span>МиБ</span>
+                  </label>
+                  <button
+                    type="button"
+                    class="admin-button admin-button-small"
+                    :disabled="busy || !sharedDriveQuotaDirty"
+                    @click="saveSharedDriveQuota"
+                  >
+                    Обновить
+                  </button>
+                </div>
+                <div class="adm-preset-row">
+                  <button
+                    v-for="preset in sharedDrivePresets"
+                    :key="preset.label"
+                    type="button"
+                    class="adm-preset-btn"
+                    @click="sharedDriveQuotaDraft = preset.mib"
+                  >
+                    {{ preset.label }}
+                  </button>
+                </div>
+                <p class="admin-hint">
+                  По умолчанию 1 ГиБ. Нельзя задать значение меньше уже занятого объема на общем диске.
+                </p>
+              </div>
+            </article>
           </section>
 
           <section v-else-if="active === 'files'" class="admin-panel" aria-labelledby="admin-files-title">

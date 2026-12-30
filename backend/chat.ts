@@ -1,6 +1,7 @@
 import {avatarUrl,check,json,now,permit,session,Store,str,uuid,type Routes} from './core'
 import {blocked,blockedIds,notify} from './community'
 import {chatMedia} from './chat-media'
+import {getChatMediaMaxBytes} from './upload-settings'
 import {canAccessServerChannel,publishChatEvent,resolveServerPresence} from './events'
 import {MAX_HEARTBEAT_STALE_MS,staleMs} from './servers'
 
@@ -212,7 +213,7 @@ export function chat(s:Store,route:Routes){
       return {channel:c,messages:messageRows(c.id,60,undefined,me.id)}
     })
     return {user:{id:me.id,name:me.name,minecraftName:me.minecraftName,handle:me.handle,avatarUrl:me.avatarUrl,look:{skin:me.look.skin}},
-      serverStatus,activeServerId:presence.managed?presence.serverId:null,channels:result}
+      serverStatus,activeServerId:presence.managed?presence.serverId:null,chatMediaMaxBytes:getChatMediaMaxBytes(s),channels:result}
   }
   route('GET','/api/chat',req=>snapshot(req))
   route('POST','/api/chat/snapshot',req=>snapshot(req))

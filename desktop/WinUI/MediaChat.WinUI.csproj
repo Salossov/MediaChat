@@ -25,6 +25,6 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.7" />
     <EmbeddedResource Include="..\updater-public.json" LogicalName="MediaChat.UpdatePublicKey" />
-    <Compile Include="..\Api.cs;..\Broker.cs;..\Diagnostics.cs;..\Installer.cs;..\Integration.cs;..\Metrics.cs;..\OptionalMods.cs;..\Profiles.cs;..\SelfUpdate.cs;..\Storage.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="..\Api.cs;..\Broker.cs;..\Diagnostics.cs;..\Installer.cs;..\Integration.cs;..\Metrics.cs;..\OptionalMods.cs;..\PackArchive.cs;..\Profiles.cs;..\SelfUpdate.cs;..\Storage.cs" Link="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

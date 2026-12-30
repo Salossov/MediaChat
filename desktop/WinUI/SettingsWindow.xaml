@@ -228,9 +228,19 @@
                                     <StackPanel x:Name="PrismImport" Spacing="6" Visibility="Collapsed">
                                         <Button Content="Создать в Prism" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
                                                 Click="ImportPrism" />
-                                        <TextBlock Text="Prism откроет окно импорта инстанса Minecraft 1.21.1 с NeoForge."
+                                        <TextBlock Text="MediaChat подготовит полный ZIP-архив сборки и передаст его в Prism. Прогресс импорта отображается в Prism."
                                                    Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
+                                    <StackPanel x:Name="ArchiveExport" Spacing="6" Visibility="Collapsed">
+                                        <Button Content="{x:Bind Controller.ExportArchiveLabel, Mode=OneWay}"
+                                                IsEnabled="{x:Bind Controller.CanExportArchive, Mode=OneWay}"
+                                                Click="ExportArchive" />
+                                        <TextBlock Text="{x:Bind Controller.ExportArchiveHint, Mode=OneWay}"
+                                                   Style="{StaticResource SecondaryText}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="DirectFolderHint" Visibility="Collapsed"
+                                               Text="Этот лаунчер не поддерживает импорт архивов сборки. Выберите папку игры и установите сборку напрямую (обновления поддерживаются)."
+                                               Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
@@ -370,16 +380,30 @@
                 </ScrollViewer>
                 <Border Grid.Row="1" x:Name="StatusBar" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                         BorderThickness="0,1,0,0" Padding="16,8" Visibility="Collapsed">
-                    <Grid ColumnSpacing="8">
+                    <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <ProgressRing x:Name="Activity" Height="16" Width="16" VerticalAlignment="Center" />
-                        <TextBlock x:Name="StatusText" Grid.Column="1" Style="{StaticResource SecondaryText}"
-                                   VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
-                        <Button x:Name="CancelOperation" Grid.Column="2" Content="Отменить" Click="Cancel" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="StatusText" Style="{StaticResource SecondaryText}"
+                                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock x:Name="ProgressDetailText" Grid.Column="1" FontSize="12"
+                                           Style="{StaticResource SecondaryText}" TextWrapping="NoWrap"
+                                           VerticalAlignment="Center" Visibility="Collapsed" />
+                            </Grid>
+                            <ProgressBar x:Name="OperationProgressBar" Minimum="0" Maximum="100"
+                                         HorizontalAlignment="Stretch" Visibility="Collapsed" />
+                        </StackPanel>
+                        <Button x:Name="CancelOperation" Grid.Column="2" Content="Отменить"
+                                VerticalAlignment="Center" Click="Cancel" />
                     </Grid>
                 </Border>
             </Grid>

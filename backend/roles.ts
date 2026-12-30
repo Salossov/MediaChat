@@ -1,5 +1,14 @@
 import {actor,check,highestRole,json,now,ok,permissions,permit,Store,str,uuid,type User,type Role,type Routes} from './core'
 import {minecraftPermissionNode,minecraftRoleProtected} from './minecraft-permissions'
+import {
+  DEFAULT_SHARED_DRIVE_QUOTA_BYTES,
+  MAX_CHAT_MEDIA_INPUT_BYTES,
+  MAX_CHAT_IMAGE_OUTPUT_BYTES,
+  MAX_REQUEST_BODY_BYTES,
+  WATERMEDIA_UPLOAD_MAX_BYTES,
+  getUploadLimits,
+  setUploadLimits,
+} from './upload-settings'
 
 function keys(raw:unknown){
   check(Array.isArray(raw)&&raw.length<=permissions.length&&raw.every(p=>permissions.includes(p)),'Неверный список прав.')
@@ -133,6 +142,37 @@ export function administration(s:Store,route:Routes){
       }
       return ok
     })
+  })
+  route('GET','/api/admin/upload-limits',req=>{
+    actor(s,req,'quota.manage')
+    const limits=getUploadLimits(s)
+    const quota=Number(s.one<{quota:number|string|bigint}>('SELECT quota FROM shared_drive_settings WHERE id=1')?.quota??DEFAULT_SHARED_DRIVE_QUOTA_BYTES)
+    const used=Number(s.one<{used:number|string|bigint}>('SELECT coalesce(sum(size),0) used FROM shared_drive_files')?.used??0)
+    return {
+      ...limits,
+      maxRequestBodyBytes:MAX_REQUEST_BODY_BYTES,
+      chatMediaInputMaxBytes:MAX_CHAT_MEDIA_INPUT_BYTES,
+      chatMediaOutputMaxBytes:MAX_CHAT_IMAGE_OUTPUT_BYTES,
+      watermediaMaxBytes:WATERMEDIA_UPLOAD_MAX_BYTES,
+      sharedDrive:{quota,used},
+    }
+  })
+  route('POST','/api/admin/upload-limits',async req=>{
+    const b=await json(req)
+    const me=actor(s,req,'quota.manage')
+    check(b.chatMediaMaxBytes!==undefined||b.diskFileMaxBytes!==undefined,'Укажите хотя бы один лимит для сохранения.')
+    const updated=setUploadLimits(s,{
+      ...(b.chatMediaMaxBytes!==undefined?{chatMediaMaxBytes:b.chatMediaMaxBytes}:{}),
+      ...(b.diskFileMaxBytes!==undefined?{diskFileMaxBytes:b.diskFileMaxBytes}:{}),
+    })
+    s.audit(me.id,'limits.set',JSON.stringify(updated))
+    return {
+      ...updated,
+      maxRequestBodyBytes:MAX_REQUEST_BODY_BYTES,
+      chatMediaInputMaxBytes:MAX_CHAT_MEDIA_INPUT_BYTES,
+      chatMediaOutputMaxBytes:MAX_CHAT_IMAGE_OUTPUT_BYTES,
+      watermediaMaxBytes:WATERMEDIA_UPLOAD_MAX_BYTES,
+    }
   })
   route('GET','/api/admin/reports',req=>{
     const user=actor(s,req,'reports.view')

@@ -815,4 +815,28 @@ describe('useMessenger deduplication and concurrency races', () => {
     expect(m.messages.value).toEqual([])
     m.stop()
   })
+
+  it('tracks effective chatMediaMaxBytes from snapshot and resets on reset', async () => {
+    const scope = effectScope()
+    let currentLimit: number | undefined = undefined
+    const api = createMockApi({
+      snapshot: async (): Promise<ChatSnapshot> => ({
+        user: makeUser('u1', 'Alice'),
+        serverStatus: 'legacy',
+        activeServerId: null,
+        ...(currentLimit === undefined ? {} : { chatMediaMaxBytes: currentLimit }),
+        channels: [{ channel: makeChannel('global'), messages: [] }],
+      }),
+    })
+    const m = scope.run(() => useMessenger({ api, autoStart: false, eventSourceFactory: null }))!
+    expect(m.chatMediaMaxBytes.value).toBe(20 * 1024 * 1024)
+
+    currentLimit = 12 * 1024 * 1024
+    await m.refresh()
+    expect(m.chatMediaMaxBytes.value).toBe(12 * 1024 * 1024)
+
+    m.reset()
+    expect(m.chatMediaMaxBytes.value).toBe(20 * 1024 * 1024)
+    scope.stop()
+  })
 })

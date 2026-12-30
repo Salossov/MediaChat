@@ -1,7 +1,9 @@
 package dev.mediachat.game;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
+import com.mojang.authlib.properties.Property;
 import io.netty.util.AttributeKey;
 import java.util.Objects;
 import java.util.Set;
@@ -164,6 +166,9 @@ public final class GameMixedLogin {
                             return;
                         }
                         GameProfile profile = new GameProfile(resolved.profileId(), resolved.name());
+                        if (resolved.officialTextures() != null) {
+                            profile.getProperties().put("textures", resolved.officialTextures());
+                        }
                         if (!state.markVerified(profile)) return;
                         connection.channel().attr(MIXED_SESSION)
                                 .set(new MixedSession(resolved.id(), resolved.profileId()));
@@ -193,7 +198,8 @@ public final class GameMixedLogin {
             String name,
             UUID profileId,
             Set<String> permissions,
-            Set<String> roleIds) {
+            Set<String> roleIds,
+            Property officialTextures) {
         static ResolvedProfile parse(JsonObject result) {
             UUID id = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("id")));
             UUID profileId = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("profileId")));
@@ -205,7 +211,25 @@ public final class GameMixedLogin {
             }
             Set<String> permissions = readStrings(result, "permissions");
             Set<String> roleIds = readStrings(result, "roleIds");
-            return new ResolvedProfile(id, name, profileId, permissions, roleIds);
+            Property officialTextures = parseOfficialProperty(result.get("official"), profileId);
+            return new ResolvedProfile(id, name, profileId, permissions, roleIds, officialTextures);
+        }
+
+        private static Property parseOfficialProperty(JsonElement element, UUID profileId) {
+            if (element == null || element.isJsonNull() || !element.isJsonObject()) return null;
+            JsonObject obj = element.getAsJsonObject();
+            try {
+                String value = GameApi.string(obj.get("value"));
+                String signature = GameApi.string(obj.get("signature"));
+                if (!GamePolicy.isValidOfficialTextures(value, signature, profileId)) {
+                    LOGGER.warn("MediaChat: ignored invalid official textures payload from /api/game/resolve.");
+                    return null;
+                }
+                return new Property("textures", value, signature);
+            } catch (RuntimeException ignored) {
+                LOGGER.warn("MediaChat: ignored malformed official textures payload from /api/game/resolve.");
+                return null;
+            }
         }
 
         private static Set<String> readStrings(JsonObject result, String field) {

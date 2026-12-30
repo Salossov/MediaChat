@@ -203,6 +203,7 @@ export interface ChatSnapshot {
   user: ChatUser
   serverStatus: ChatServerStatus
   activeServerId: string | null
+  chatMediaMaxBytes?: number
   channels: Array<{ channel: ChatChannel; messages: ChatMessage[] }>
 }
 
@@ -283,6 +284,7 @@ export interface RawChatSnapshot {
   user: ChatUser
   serverStatus?: ChatServerStatus
   activeServerId?: string | null
+  chatMediaMaxBytes?: number
   channels: Array<{ channel: RawChatChannel; messages: RawChatMessage[] }>
 }
 
@@ -490,6 +492,9 @@ export const messengerApi: MessengerApi = {
       user: raw.user,
       serverStatus: raw.serverStatus ?? 'legacy',
       activeServerId: raw.activeServerId ?? null,
+      ...(typeof raw.chatMediaMaxBytes === 'number' && Number.isSafeInteger(raw.chatMediaMaxBytes) && raw.chatMediaMaxBytes > 0
+        ? { chatMediaMaxBytes: raw.chatMediaMaxBytes }
+        : {}),
       channels: raw.channels.map(entry => ({
         channel: normalizeChannel(entry.channel),
         messages: entry.messages.map(normalizeMessage),

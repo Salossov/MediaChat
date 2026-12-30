@@ -89,7 +89,7 @@ public sealed class LocationLink : HyperlinkButton
         }
     }
 
-    private static void OpenExplorerFile(string path)
+    internal static void OpenExplorerFile(string path)
     {
         var item = ILCreateFromPath(path);
         if (item == IntPtr.Zero) throw new IOException("Файл недоступен.");

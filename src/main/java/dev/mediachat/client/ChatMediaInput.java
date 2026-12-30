@@ -19,8 +19,28 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class ChatMediaInput {
-    static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+    static final int DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+    private static final int MAX_SUPPORTED_IMAGE_BYTES = 64 * 1024 * 1024;
+    private static volatile int serverMaxImageBytes = DEFAULT_MAX_IMAGE_BYTES;
     private static final Set<String> EXTENSIONS = Set.of("png", "jpg", "jpeg", "webp", "gif");
+
+    static int maxImageBytes() {
+        return serverMaxImageBytes;
+    }
+
+    static long effectiveMaxImageBytes() {
+        return serverMaxImageBytes;
+    }
+
+    static void setMaxImageBytes(long bytes) {
+        serverMaxImageBytes = bytes > 0 ? (int) Math.min(bytes, MAX_SUPPORTED_IMAGE_BYTES) : DEFAULT_MAX_IMAGE_BYTES;
+    }
+
+    static String formatLimit(long bytes) {
+        if (bytes > 0 && bytes % (1024L * 1024L) == 0) return (bytes / (1024L * 1024L)) + " МиБ";
+        if (bytes > 0 && bytes % 1024L == 0) return (bytes / 1024L) + " КиБ";
+        return bytes + " Б";
+    }
     private static final AtomicBoolean DIALOG_OPEN = new AtomicBoolean();
     private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "mediachat-media-io");
@@ -79,9 +99,14 @@ final class ChatMediaInput {
                 throw new IllegalArgumentException("Поддерживаются только PNG, JPEG, WebP и GIF");
             }
             long size = Files.size(path);
+            int limit = maxImageBytes();
             if (size <= 0) throw new IllegalArgumentException("Файл изображения пуст");
-            if (size > MAX_IMAGE_BYTES) throw new IllegalArgumentException("Файл превышает лимит 8 МиБ");
-            byte[] bytes = Files.readAllBytes(path);
+            if (size > limit) throw new IllegalArgumentException("Файл превышает лимит " + formatLimit(effectiveMaxImageBytes()));
+            byte[] bytes;
+            try (InputStream in = Files.newInputStream(path)) {
+                bytes = readBounded(in, limit);
+            }
+            if (bytes.length == 0) throw new IllegalArgumentException("Файл изображения пуст");
             if (!isSupportedImage(bytes)) {
                 throw new IllegalArgumentException("Файл не является корректным изображением");
             }
@@ -146,9 +171,14 @@ final class ChatMediaInput {
             String stdout = new String(readBounded(process.getInputStream(), 16 * 1024), StandardCharsets.UTF_8).strip();
             if (stdout.equals("IMAGE")) {
                 long size = Files.size(temp);
+                int limit = maxImageBytes();
                 if (size <= 0) throw new IllegalStateException("Буфер обмена вернул пустое изображение");
-                if (size > MAX_IMAGE_BYTES) throw new IllegalArgumentException("Изображение в буфере превышает 8 МиБ");
-                byte[] bytes = Files.readAllBytes(temp);
+                if (size > limit) throw new IllegalArgumentException("Изображение в буфере превышает " + formatLimit(effectiveMaxImageBytes()));
+                byte[] bytes;
+                try (InputStream in = Files.newInputStream(temp)) {
+                    bytes = readBounded(in, limit);
+                }
+                if (bytes.length == 0) throw new IllegalStateException("Буфер обмена вернул пустое изображение");
                 if (!isSupportedImage(bytes)) throw new IllegalStateException("Некорректное изображение в буфере");
                 return new SelectedImage("clipboard.png", bytes);
             }
@@ -222,7 +252,7 @@ final class ChatMediaInput {
                 return null;
             }
             if (process.exitValue() != 0) return null;
-            return readBounded(process.getInputStream(), MAX_IMAGE_BYTES);
+            return readBounded(process.getInputStream(), maxImageBytes());
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             return null;
@@ -238,7 +268,7 @@ final class ChatMediaInput {
         int read;
         while ((read = in.read(buffer)) != -1) {
             total += read;
-            if (total > maxBytes) throw new IOException("Изображение превышает лимит 8 МиБ");
+            if (total > maxBytes) throw new IOException("Изображение превышает лимит " + formatLimit(maxBytes));
             out.write(buffer, 0, read);
         }
         return out.toByteArray();

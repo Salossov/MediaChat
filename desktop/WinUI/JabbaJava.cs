@@ -64,18 +64,20 @@ internal static class JabbaJava
             runtime => runtime.Version.Major == 21, null, cancellationToken, dataRoot).ConfigureAwait(false);
     }
 
-    internal static async Task<string> InstallAsync(JavaRelease release, CancellationToken ct, string dataRoot = null)
+    internal static async Task<string> InstallAsync(JavaRelease release, CancellationToken ct, string dataRoot = null,
+        Action<string> onStatus = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!JabbaCatalog.TryExactSelector(release, out var vendor, out var expected))
             throw new InvalidDataException("Выберите точную версию из каталога Jabba.");
         var existing = FindInstalled(release, dataRoot);
         return existing ?? await InstallCoreAsync($"{vendor}@={release.Version}", ReleaseDirectory(release), release.ToString(),
-            runtime => runtime.Version == expected, JabbaCatalog.Index.AbsoluteUri, ct, dataRoot).ConfigureAwait(false);
+            runtime => runtime.Version == expected, JabbaCatalog.Index.AbsoluteUri, ct, dataRoot, onStatus).ConfigureAwait(false);
     }
 
     private static async Task<string> InstallCoreAsync(string selector, string directory, string label,
-        Func<Runtime, bool> matches, string index, CancellationToken cancellationToken, string dataRoot)
+        Func<Runtime, bool> matches, string index, CancellationToken cancellationToken, string dataRoot,
+        Action<string> onStatus = null)
     {
         var home = JabbaHome();
         var jabba = FindJabba(home);
@@ -86,6 +88,7 @@ internal static class JabbaJava
             if (!File.Exists(winget))
                 throw new IOException("Jabba не найден. Установите Jabba-Team/jabba или App Installer с WinGet и повторите попытку.");
 
+            onStatus?.Invoke("Устанавливаем Jabba через WinGet...");
             var code = await RunAsync(winget, "WinGet", TimeSpan.FromMinutes(5), cancellationToken, null,
                 "install", "--id", PackageId, "--exact", "--source", "winget", "--scope", "user",
                 "--architecture", "x64", "--no-upgrade", "--silent", "--disable-interactivity",
@@ -106,6 +109,7 @@ internal static class JabbaJava
         var staging = Directory.CreateDirectory(Path.Combine(root, ".install-" + Guid.NewGuid().ToString("N"))).FullName;
         try
         {
+            onStatus?.Invoke($"Устанавливаем {label} через Jabba...");
             var output = Path.Combine(staging, "jdk");
             var environment = new Dictionary<string, string>
             {

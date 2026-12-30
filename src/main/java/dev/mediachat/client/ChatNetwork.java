@@ -213,8 +213,10 @@ final class ChatNetwork {
             if (bytes == null || bytes.length == 0) {
                 return CompletableFuture.failedFuture(new IllegalArgumentException("Файл изображения пуст"));
             }
-            if (bytes.length > ChatMediaInput.MAX_IMAGE_BYTES) {
-                return CompletableFuture.failedFuture(new IllegalArgumentException("Файл превышает лимит 8 МиБ"));
+            int limit = ChatMediaInput.maxImageBytes();
+            if (bytes.length > limit) {
+                return CompletableFuture.failedFuture(new IllegalArgumentException(
+                        "Файл превышает лимит " + ChatMediaInput.formatLimit(ChatMediaInput.effectiveMaxImageBytes())));
             }
             String bearer = token();
             URI target = GameApi.origin().resolve("/api/chat/media/upload");

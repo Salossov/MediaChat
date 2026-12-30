@@ -426,6 +426,7 @@ public final class ChatPreview extends ModularUIScreen {
         permissionMedia = null;
         permissionMessageId = "";
         pendingUpload = null;
+        ChatMediaInput.setMaxImageBytes(ChatMediaInput.DEFAULT_MAX_IMAGE_BYTES);
         photo = "lake";
         photoCacheKey = null;
         photoTitle = "";
@@ -593,6 +594,12 @@ public final class ChatPreview extends ModularUIScreen {
                         user.has("look") ? jsonString(user.getAsJsonObject("look"), "skin", "") : "", null,
                         jsonString(user, "minecraftName", ""), jsonString(user, "handle", ""));
                 serverStatus = jsonString(result, "serverStatus", "legacy");
+                if (result.has("chatMediaMaxBytes") && result.get("chatMediaMaxBytes").isJsonPrimitive()) {
+                    try {
+                        long maxBytes = result.get("chatMediaMaxBytes").getAsLong();
+                        if (maxBytes > 0) ChatMediaInput.setMaxImageBytes(maxBytes);
+                    } catch (RuntimeException ignored) {}
+                }
                 boolean sawLocal = false;
                 boolean sawGlobal = false;
                 Set<String> seenConversations = new HashSet<>();
@@ -1196,6 +1203,7 @@ public final class ChatPreview extends ModularUIScreen {
             if (failure != null) {
                 if (handleGlobalAuthFailure(failure, epoch, stamp)) return;
                 if (!sameSession) return;
+                if (ChatNetwork.statusCode(failure) == 413) refresh();
                 setStatus(ChatMediaInput.friendlyError(failure, "Не удалось загрузить изображение"), 5000);
                 return;
             }
@@ -1409,6 +1417,9 @@ public final class ChatPreview extends ModularUIScreen {
         }
         if (popup == Popup.NONE && box("settings").contains(x, y)) {
             g.renderTooltip(font, Component.literal("Настройки чата"), x, y);
+        } else if (popup == Popup.NONE && !listing && box("attach").contains(x, y)) {
+            g.renderTooltip(font, Component.literal("Изображение (до "
+                    + ChatMediaInput.formatLimit(ChatMediaInput.effectiveMaxImageBytes()) + ") или ссылка"), x, y);
         }
         if (!listing && current == local && popup == Popup.NONE) {
             g.pose().pushPose();
@@ -2805,7 +2816,8 @@ public final class ChatPreview extends ModularUIScreen {
             option(g, x, y + 79, "Разрешить все наборы", menus::allowCustom);
             option(g, x, y + 101, "Отмена", () -> {});
         } else {
-            g.drawString(font, "Изображение или ссылка", x + 9, y + 22, TEXT, false);
+            String hint = "Изображение (до " + ChatMediaInput.formatLimit(ChatMediaInput.effectiveMaxImageBytes()) + ") или ссылка";
+            g.drawString(font, font.plainSubstrByWidth(hint, 204), x + 9, y + 22, TEXT, false);
             option(g, x, y + 38, "Выбрать файл...", this::beginImagePick);
             option(g, x, y + 60, "Вставить из буфера", this::beginClipboardPaste);
             option(g, x, y + 82, "HTTPS-ссылка на медиа", () -> {

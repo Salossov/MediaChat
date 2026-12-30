@@ -6,7 +6,9 @@ CREATE TABLE IF NOT EXISTS users(
  password TEXT NOT NULL, minecraft TEXT UNIQUE, quota INTEGER NOT NULL DEFAULT 1073741824 CHECK(quota>=0),
  skin BLOB, cape BLOB, wings BLOB, thin INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
  minecraftName TEXT, minecraftNameChangedAt TEXT, displayNameChangedAt TEXT,
- avatar BLOB, avatarRevision INTEGER NOT NULL DEFAULT 0);
+ avatar BLOB, avatarRevision INTEGER NOT NULL DEFAULT 0,
+ officialSkinValue TEXT, officialSkinSignature TEXT, officialSkinAt INTEGER,
+ officialSkin BLOB, officialCape BLOB, officialWings BLOB, officialThin INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS account_handles(
  userId TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
  handle TEXT NOT NULL UNIQUE);
@@ -45,6 +47,10 @@ CREATE TABLE IF NOT EXISTS files(
 CREATE INDEX IF NOT EXISTS byOwner ON files(ownerId);
 CREATE TABLE IF NOT EXISTS shared_drive_settings(
  id INTEGER PRIMARY KEY CHECK(id=1),quota INTEGER NOT NULL CHECK(quota>=0));
+CREATE TABLE IF NOT EXISTS upload_settings(
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ chatMediaMaxBytes INTEGER NOT NULL CHECK(chatMediaMaxBytes>0),
+ diskFileMaxBytes INTEGER CHECK(diskFileMaxBytes IS NULL OR diskFileMaxBytes>0));
 CREATE TABLE IF NOT EXISTS shared_drive_files(
  id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,size INTEGER NOT NULL,
  mime TEXT NOT NULL,createdAt TEXT NOT NULL,share TEXT UNIQUE);

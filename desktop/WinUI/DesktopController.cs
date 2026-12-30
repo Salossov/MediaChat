@@ -94,6 +94,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private JavaRelease selectedJavaRelease;
     private string avatarInitials = "?";
     private ImageSource avatar;
+    private bool progressVisible;
+    private bool progressIndeterminate = true;
+    private double progressPercent;
+    private string progressDetail = "";
+    private long lastProgressTickMs;
+    private int lastProgressItems = -1;
+    private bool lastProgressIndeterminate = true;
 
     internal DesktopController(MainWindow window, string storageRoot = null, string origin = null)
     {
@@ -161,13 +168,35 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
     public string SelectedPath => SelectedProfile?.Folder ?? "";
     public bool IsBusy => active != null;
+    public bool HasProgress => IsBusy && progressVisible;
+    public bool IsProgressIndeterminate => progressIndeterminate;
+    public double ProgressPercent => progressPercent;
+    public string ProgressDetail => progressDetail;
     public bool IsReady => !IsBusy && !exiting && !switchingOrigin;
     public bool CanApplyOrigin => !exiting && !switchingOrigin;
-    public bool IsPrismLauncher => SelectedLauncher?.SupportsImport == true;
-    private bool IsInstanceLauncher => IsPrismLauncher || string.Equals(Path.GetFileName(SelectedLauncher?.ExecutablePath),
-        "MultiMC.exe", StringComparison.OrdinalIgnoreCase);
+    public LauncherArchiveFormat LauncherArchiveFormat => LauncherFormats.ForLauncher(SelectedLauncher);
+    public bool IsPrismLauncher => LauncherArchiveFormat == LauncherArchiveFormat.PrismZip;
+    private bool IsInstanceLauncher => IsPrismLauncher || LauncherArchiveFormat == LauncherArchiveFormat.MultiMcZip;
+    public bool SupportsArchiveExport => LauncherArchiveFormat is LauncherArchiveFormat.MultiMcZip or LauncherArchiveFormat.ModrinthMrpack;
+    public bool CanExportArchive => IsAuthenticated && IsReady && SupportsArchiveExport;
+    public bool ShowsDirectFolderFallbackHint => IsAuthenticated && SelectedLauncher != null &&
+        LauncherArchiveFormat == LauncherArchiveFormat.None;
+    public string ExportArchiveLabel => LauncherArchiveFormat switch
+    {
+        LauncherArchiveFormat.MultiMcZip => "Создать архив для MultiMC (.zip)",
+        LauncherArchiveFormat.ModrinthMrpack => "Создать архив для Modrinth (.mrpack)",
+        _ => "Создать архив"
+    };
+    public string ExportArchiveHint => LauncherArchiveFormat switch
+    {
+        LauncherArchiveFormat.MultiMcZip =>
+            "MediaChat соберет полный ZIP-архив для MultiMC, откроет его папку и покажет инструкцию по импорту.",
+        LauncherArchiveFormat.ModrinthMrpack =>
+            "MediaChat соберет полный архив .mrpack для Modrinth App, откроет его папку и покажет инструкцию по импорту.",
+        _ => ""
+    };
     public bool CanImportPrism => IsAuthenticated && IsReady && IsPrismLauncher;
-    public bool CanBrowseProfile => IsAuthenticated && IsReady && !IsInstanceLauncher;
+    public bool CanBrowseProfile => IsAuthenticated && IsReady;
     public bool CanInstallJava => IsReady && SelectedJavaRelease != null;
     public bool CanPlay => IsAuthenticated && IsReady && SelectedLauncher != null && (!IsInstanceLauncher || SelectedProfile?.InstanceId != null);
     public bool CanInstall => IsAuthenticated && IsReady && SelectedProfile != null;
@@ -223,9 +252,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private void RefreshState()
     {
         Changed(nameof(IsBusy));
+        Changed(nameof(HasProgress));
+        Changed(nameof(IsProgressIndeterminate));
+        Changed(nameof(ProgressPercent));
+        Changed(nameof(ProgressDetail));
         Changed(nameof(IsReady));
         Changed(nameof(CanApplyOrigin));
+        Changed(nameof(LauncherArchiveFormat));
         Changed(nameof(IsPrismLauncher));
+        Changed(nameof(SupportsArchiveExport));
+        Changed(nameof(CanExportArchive));
+        Changed(nameof(ShowsDirectFolderFallbackHint));
+        Changed(nameof(ExportArchiveLabel));
+        Changed(nameof(ExportArchiveHint));
         Changed(nameof(CanImportPrism));
         Changed(nameof(CanBrowseProfile));
         Changed(nameof(CanInstallJava));
@@ -858,7 +897,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, SelectedLauncher, ct);
         ct.ThrowIfCancellationRequested();
-        if (!IsInstanceLauncher && Directory.Exists(preferred) && !profiles.Any(profile => EqualPath(profile.Folder, preferred)))
+        if (Directory.Exists(preferred) && !profiles.Any(profile => EqualPath(profile.Folder, preferred)))
         {
             try { profiles.Add(new Profile("Сохраненная сборка", preferred, SelectedLauncher?.ExecutablePath)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
@@ -899,17 +938,24 @@ internal sealed class DesktopController : INotifyPropertyChanged
         SelectProfile(existing ?? profile);
     }
 
+    private Profile ResolveProfileForFolder(string path)
+    {
+        var normalized = Paths.Local(path);
+        if (EqualPath(Path.GetFileName(normalized), "mods"))
+            throw new IOException("Выберите родительскую папку каталога mods.");
+        return Profiles.FirstOrDefault(candidate => EqualPath(candidate.Folder, normalized))
+            ?? new Profile("Выбрано вручную", normalized, SelectedLauncher?.ExecutablePath);
+    }
+
     internal Task BrowseAsync() => !CanBrowseProfile ? Task.CompletedTask : RunAsync("Выберите папку игры.", async ct =>
     {
         var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать папку сборки" };
         var result = await picker.PickSingleFolderAsync().AsTask(ct);
         ct.ThrowIfCancellationRequested();
         if (result == null) return "Выбор отменен.";
-        var profile = new Profile("Выбрано вручную", result.Path, SelectedLauncher?.ExecutablePath);
-        if (EqualPath(Path.GetFileName(profile.Folder), "mods"))
-            throw new IOException("Выберите родительскую папку каталога mods.");
+        var profile = ResolveProfileForFolder(result.Path);
         await RememberInstanceAsync(profile, ct);
-        return "Папка сборки выбрана.";
+        return profile.InstanceId != null ? "Найден и выбран инстанс лаунчера." : "Папка сборки выбрана.";
     });
 
     internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync("Открываем лаунчер...", ct =>
@@ -998,11 +1044,60 @@ internal sealed class DesktopController : INotifyPropertyChanged
         finally { loadingJavaCatalog = false; }
     }
 
+    private void ReportProgress(OperationProgress progress, bool force = false)
+    {
+        if (progress == null || exiting || active == null) return;
+        var now = Environment.TickCount64;
+        var done = !progress.IsIndeterminate && (progress.Percent >= 100.0 ||
+            (progress.TotalBytes > 0 && progress.CompletedBytes >= progress.TotalBytes));
+        var modeChanged = progress.IsIndeterminate != Volatile.Read(ref lastProgressIndeterminate);
+        var itemsChanged = progress.CompletedItems != Volatile.Read(ref lastProgressItems);
+        if (!force && !done && !modeChanged && !itemsChanged && now - Interlocked.Read(ref lastProgressTickMs) < 60)
+            return;
+        Interlocked.Exchange(ref lastProgressTickMs, now);
+        Volatile.Write(ref lastProgressItems, progress.CompletedItems);
+        Volatile.Write(ref lastProgressIndeterminate, progress.IsIndeterminate);
+        window.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (exiting || active == null) return;
+            var wasVisible = progressVisible;
+            progressVisible = true;
+            Set(ref progressIndeterminate, progress.IsIndeterminate, nameof(IsProgressIndeterminate));
+            Set(ref progressPercent, progress.Percent, nameof(ProgressPercent));
+            Set(ref progressDetail, progress.Detail, nameof(ProgressDetail));
+            if (!wasVisible) Changed(nameof(HasProgress));
+        });
+    }
+
+    private void ResetProgress()
+    {
+        Interlocked.Exchange(ref lastProgressTickMs, 0);
+        Volatile.Write(ref lastProgressItems, -1);
+        Volatile.Write(ref lastProgressIndeterminate, true);
+        void Apply()
+        {
+            var wasVisible = progressVisible;
+            progressVisible = false;
+            Set(ref progressIndeterminate, true, nameof(IsProgressIndeterminate));
+            Set(ref progressPercent, 0, nameof(ProgressPercent));
+            Set(ref progressDetail, "", nameof(ProgressDetail));
+            if (wasVisible) Changed(nameof(HasProgress));
+        }
+        if (window.DispatcherQueue.HasThreadAccess) Apply();
+        else window.DispatcherQueue.TryEnqueue(Apply);
+    }
+
+    private void UpdateStatus(string text) => window.DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!exiting && active != null) Status = text;
+    });
+
     internal Task InstallJavaAsync() => !CanInstallJava ? Task.CompletedTask :
         RunAsync("Устанавливаем выбранную Java через Jabba...", async ct =>
         {
+            ReportProgress(OperationProgress.Indeterminate(), force: true);
             var release = SelectedJavaRelease;
-            var executable = await JabbaJava.InstallAsync(release, ct, storageRoot);
+            var executable = await JabbaJava.InstallAsync(release, ct, storageRoot, UpdateStatus);
             if (release.Major == 21)
             {
                 var next = preferences.Copy();
@@ -1016,43 +1111,126 @@ internal sealed class DesktopController : INotifyPropertyChanged
         });
 
     internal Task ImportPrismAsync() => !CanImportPrism ? Task.CompletedTask :
-        RunAsync("Готовим инстанс MediaChat для Prism...", async ct =>
+        RunAsync("Получаем описание сборки для Prism...", async ct =>
         {
             var launcher = SelectedLauncher;
+            Pack manifest;
+            try
+            {
+                manifest = await FetchManifestAsync(session.Token, ct);
+            }
+            catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized)
+            {
+                throw;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                return await OfferDirectFolderInstallAsync(
+                    $"Не удалось получить описание сборки для Prism Launcher: {ex.Message}", null, null, ct);
+            }
+
+            string[] selectedOptional = null;
+            if (manifest.optionalGroups?.Length > 0)
+            {
+                await dialogs.WaitAsync(ct);
+                try
+                {
+                    var connection = api;
+                    var accountToken = session.Token;
+                    Status = "Выберите необязательные моды для Prism.";
+                    var picked = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups,
+                        Array.Empty<string>(), ct, (mod, token) => connection.ModIcon(mod, accountToken, token));
+                    if (picked == null) return "Импорт в Prism отменен.";
+                    selectedOptional = picked;
+                }
+                finally { dialogs.Release(); }
+            }
+
+            var pack = OptionalMods.Select(manifest, selectedOptional ?? Array.Empty<string>());
             var id = Guid.NewGuid().ToString("N");
-            var marker = ".mediachat-import-" + id;
             var folder = Path.Combine(storageRoot, "prism-import", id);
-            var zip = Path.Combine(folder, "MediaChat.zip");
+            var zip = Path.Combine(folder, $"MediaChat-{PackArchive.SanitizeFileSegment(pack.version)}.zip");
+            ExportedArchive exported;
             var opened = false;
             var imported = false;
             try
             {
-                await Task.Run(() =>
+                try
                 {
-                    Directory.CreateDirectory(Paths.Local(folder, false));
-                    PrismInstanceArchive.Create(zip, marker, JabbaJava.FindJava21(storageRoot, preferences.Java21Path));
-                }, ct);
+                    Status = "Готовим полный архив сборки для Prism...";
+                    ReportProgress(OperationProgress.Indeterminate(), force: true);
+                    var javaPath = JabbaJava.FindJava21(storageRoot, preferences.Java21Path);
+                    exported = await Task.Run(() => PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip, zip, pack,
+                        api, session.Token, javaPath, ct, progress => ReportProgress(progress), selectedOptional), ct);
+                    await Task.Run(() => storage.RememberExportReceipt(exported.ToReceipt()), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    ResetProgress();
+                    return await OfferDirectFolderInstallAsync(
+                        $"Не удалось подготовить архив для Prism Launcher: {ex.Message}", pack, selectedOptional, ct);
+                }
+
                 ct.ThrowIfCancellationRequested();
-                opened = StartProcess(MediaChat.Profiles.ImportPrism(launcher, zip));
-                if (!opened) throw new IOException("Не удалось открыть импорт Prism Launcher.");
-                Status = "Подтвердите импорт в Prism Launcher. Здесь появится новый инстанс.";
+                opened = StartProcess(MediaChat.Profiles.ImportPrism(launcher, exported.Path));
+                if (!opened)
+                {
+                    ResetProgress();
+                    return await OfferDirectFolderInstallAsync(
+                        "Не удалось открыть импорт Prism Launcher.", pack, selectedOptional, ct);
+                }
+
+                Status = "Подтвердите импорт в Prism Launcher. Прогресс импорта отображается в Prism.";
+                ReportProgress(OperationProgress.Indeterminate(), force: true);
                 var wait = Stopwatch.StartNew();
                 while (wait.Elapsed < TimeSpan.FromMinutes(2))
                 {
                     var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, launcher, ct);
-                    var created = profiles.FirstOrDefault(profile => File.Exists(Path.Combine(profile.Folder, marker)));
+                    var created = profiles.FirstOrDefault(profile =>
+                    {
+                        var markerPath = Path.Combine(profile.Folder, exported.MarkerFileName);
+                        try { return Paths.Exists(markerPath) && File.Exists(markerPath); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+                    });
                     if (created != null)
                     {
                         ct.ThrowIfCancellationRequested();
                         await RememberInstanceAsync(created, ct);
                         ReplaceProfiles(profiles, created.Folder);
                         imported = true;
-                        TryDeleteImportFile(Path.Combine(created.Folder, marker));
-                        return "Инстанс создан в Prism. Теперь можно установить файлы сборки.";
+                        ResetProgress();
+                        var receipt = exported.ToReceipt();
+                        var preview = await Task.Run(() => Installer.PreviewExportAdoption(created.Folder, receipt), ct);
+                        var details = new StackPanel { Spacing = 6 };
+                        details.Children.Add(DialogText($"Инстанс MediaChat (версия {receipt.PackVersion}) создан в Prism."));
+                        details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
+                        if (preview.PreservedModified > 0)
+                            details.Children.Add(DialogText($"Измененных или ручных (будут сохранены): {preview.PreservedModified}"));
+                        if (preview.Missing > 0)
+                            details.Children.Add(DialogText($"Отсутствующих файлов: {preview.Missing}"));
+                        details.Children.Add(DialogText("Добавить совпадающие файлы под управление MediaChat для автоматических обновлений? " +
+                            "Измененные и ручные моды останутся без изменений."));
+                        if (await ConfirmAsync("Инстанс создан в Prism", details, ct, "Управлять файлами"))
+                        {
+                            var adopted = await Task.Run(() => Installer.AdoptExportReceipt(storage, created.Folder, receipt), ct);
+                            await SaveSessionAsync(created.Folder, Automatic, CancellationToken.None);
+                            ResetDeferral();
+                            RefreshSelection();
+                            return $"Инстанс создан в Prism. Под управлением MediaChat файлов: {adopted.Matched.Count}.";
+                        }
+                        return "Инстанс создан в Prism. Файлы оставлены как ручные.";
                     }
                     await Task.Delay(TimeSpan.FromSeconds(1), ct);
                 }
-                return "Prism еще не подтвердил импорт. После завершения обновите список инстансов.";
+                return "Prism еще не подтвердил импорт. После завершения обновите список инстансов и нажмите «Установить» для привязки файлов.";
             }
             finally
             {
@@ -1064,6 +1242,127 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 }
             }
         });
+
+    internal Task ExportArchiveAsync() => !CanExportArchive ? Task.CompletedTask :
+        RunAsync("Получаем список файлов сборки...", async ct =>
+        {
+            var format = LauncherArchiveFormat;
+            var launcherName = LauncherFormats.DisplayName(format) ?? SelectedLauncher?.Name ?? "лаунчера";
+            var extension = LauncherFormats.Extension(format);
+            Pack manifest;
+            try
+            {
+                manifest = await FetchManifestAsync(session.Token, ct);
+            }
+            catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized)
+            {
+                throw;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                return await OfferDirectFolderInstallAsync(
+                    $"Не удалось получить описание сборки для {launcherName}: {ex.Message}", null, null, ct);
+            }
+
+            string[] optionalSelection = null;
+            if (manifest.optionalGroups?.Length > 0)
+            {
+                var initial = string.IsNullOrEmpty(SelectedPath)
+                    ? Array.Empty<string>()
+                    : await ReadOptionalAsync(manifest, SelectedPath, ct);
+                await dialogs.WaitAsync(ct);
+                try
+                {
+                    var connection = api;
+                    var accountToken = session.Token;
+                    Status = "Выберите необязательные моды для архива.";
+                    var picked = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups, initial, ct,
+                        (mod, token) => connection.ModIcon(mod, accountToken, token));
+                    if (picked == null) return "Создание архива отменено.";
+                    optionalSelection = picked;
+                }
+                finally { dialogs.Release(); }
+            }
+
+            var pack = OptionalMods.Select(manifest, optionalSelection ?? Array.Empty<string>());
+            var safeVersion = PackArchive.SanitizeFileSegment(pack.version);
+            var exportDir = Path.Combine(storageRoot, "exports",
+                DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            var archivePath = Path.Combine(exportDir, $"MediaChat-{safeVersion}{extension}");
+            ExportedArchive exported;
+            try
+            {
+                Status = $"Собираем полный архив для {launcherName}...";
+                ReportProgress(OperationProgress.Indeterminate(), force: true);
+                var javaPath = format == LauncherArchiveFormat.MultiMcZip
+                    ? JabbaJava.FindJava21(storageRoot, preferences.Java21Path)
+                    : null;
+                exported = await Task.Run(() => PackArchive.BuildAsync(format, archivePath, pack, api, session.Token,
+                    javaPath, ct, progress => ReportProgress(progress), optionalSelection), ct);
+                await Task.Run(() => storage.RememberExportReceipt(exported.ToReceipt()), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                ResetProgress();
+                return await OfferDirectFolderInstallAsync(
+                    $"Не удалось создать архив для {launcherName}: {ex.Message}", pack, optionalSelection, ct);
+            }
+
+            ResetProgress();
+            var created = exported.Path;
+            try { LocationLink.OpenExplorerFile(created); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException) { }
+
+            var content = new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    DialogText(LauncherFormats.ImportInstructions(format)),
+                    DialogText("Файл архива"),
+                    new LocationLink { Location = created }
+                }
+            };
+            await ShowDialogAsync(NewDialog($"Архив для {launcherName}", new ScrollViewer
+            {
+                Content = content,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                MaxHeight = 360
+            }, "Готово", "Закрыть"), ct);
+            return $"Архив для {launcherName} создан: {Path.GetFileName(created)}.";
+        });
+
+    private async Task<string> OfferDirectFolderInstallAsync(string reason, Pack readyPack,
+        string[] optionalSelection, CancellationToken ct)
+    {
+        var prompt = reason + "\n\nМожно выбрать папку игры и установить сборку напрямую. Обновления и отслеживание файлов сохранятся.";
+        if (!await ConfirmAsync("Установка сборки напрямую", prompt, ct, "Выбрать папку"))
+            return reason;
+
+        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать папку сборки" };
+        var result = await picker.PickSingleFolderAsync().AsTask(ct);
+        ct.ThrowIfCancellationRequested();
+        if (result == null) return "Выбор папки отменен.";
+        var profile = ResolveProfileForFolder(result.Path);
+        await RememberInstanceAsync(profile, ct);
+
+        if (readyPack == null)
+        {
+            var manifest = await FetchManifestAsync(session.Token, ct);
+            readyPack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, profile.Folder, ct));
+        }
+        return await InstallManifestAsync(profile.Folder, readyPack, background: false, liveOnly: false, ct,
+            optionalSelection: optionalSelection);
+    }
 
     private static void TryDeleteImportFile(string path)
     {
@@ -1164,7 +1463,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
             if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
                 return "Закройте игру, чтобы обновить остальные файлы сборки.";
-            return await InstallManifestAsync(folder, pack, false, liveOnly, ct);
+            return await InstallManifestAsync(folder, pack, false, liveOnly, ct, rawManifest: manifest);
         });
 
     private async Task<Pack> FetchManifestAsync(string token, CancellationToken ct)
@@ -1271,9 +1570,33 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     private async Task<string> InstallManifestAsync(string folder, Pack pack, bool background, bool liveOnly,
-        CancellationToken ct, string[] optionalSelection = null)
+        CancellationToken ct, string[] optionalSelection = null, Pack rawManifest = null)
     {
         var knownFolder = EqualPath(session.Folder, folder);
+        if (!background && !liveOnly)
+        {
+            var receipt = await Task.Run(() =>
+                storage.Managed(folder).Count == 0 ? storage.FindMatchingExportReceipt(folder) : null, ct);
+            if (receipt != null)
+            {
+                var preview = await Task.Run(() => Installer.PreviewExportAdoption(folder, receipt), ct);
+                var details = new StackPanel { Spacing = 6 };
+                details.Children.Add(DialogText($"Папка содержит маркер архива MediaChat (версия {receipt.PackVersion})."));
+                details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
+                if (preview.PreservedModified > 0)
+                    details.Children.Add(DialogText($"Измененных или ручных (будут сохранены): {preview.PreservedModified}"));
+                if (preview.Missing > 0)
+                    details.Children.Add(DialogText($"Отсутствующих файлов: {preview.Missing}"));
+                details.Children.Add(DialogText("Добавить совпадающие файлы под управление MediaChat, чтобы будущие обновления могли заменять их? " +
+                    "Файлы с измененным содержимым и ручные моды останутся без изменений."));
+                if (await ConfirmAsync("Найден импортированный архив MediaChat", details, ct, "Управлять файлами"))
+                {
+                    await Task.Run(() => Installer.AdoptExportReceipt(storage, folder, receipt), ct);
+                    if (rawManifest != null && optionalSelection == null && receipt.OptionalGroupIds != null)
+                        pack = OptionalMods.Select(rawManifest, receipt.OptionalGroupIds);
+                }
+            }
+        }
         if (!background)
         {
             var mods = pack.mods.Select(mod => Installer.RelativePath(mod, true));
@@ -1297,8 +1620,12 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 return "Установка отменена.";
         }
         if (!liveOnly) await CheckInstallFolderAsync(folder, ct);
-        Status = "Проверяем файлы и устанавливаем набор...";
-        var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly), ct);
+        Status = liveOnly ? "Обновляем ресурспаки и шейдерпаки..." :
+            background ? "Обновляем сборку..." : "Проверяем файлы и устанавливаем набор...";
+        ReportProgress(OperationProgress.Indeterminate(), force: true);
+        var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly,
+            onProgress: progress => ReportProgress(progress)), ct);
+        ResetProgress();
         if (!knownFolder && !liveOnly)
         {
             await SaveSessionAsync(folder, Automatic, CancellationToken.None);
@@ -1381,7 +1708,14 @@ internal sealed class DesktopController : INotifyPropertyChanged
             return "Доверенный ключ обновлений не настроен. Обновление приложения отключено.";
         }
         var executable = Environment.ProcessPath ?? throw new IOException("Путь к приложению недоступен.");
-        var result = await Task.Run(() => selfUpdater.CheckAndStageAsync(executable, ct), ct);
+        if (!background) Status = "Проверяем и загружаем обновление приложения...";
+        var result = await Task.Run(() => selfUpdater.CheckAndStageAsync(executable, ct, progress =>
+        {
+            if (background && progress.IsIndeterminate) return;
+            if (background && !progress.IsIndeterminate) UpdateStatus("Загружаем обновление приложения...");
+            ReportProgress(progress);
+        }), ct);
+        ResetProgress();
         LastSelfUpdateStatus = result.Status;
         if (result.Status != SelfUpdateStatus.Staged || result.PlanPath == null) return result.Message;
         var target = result.Envelope?.metadata?.version ?? "новая версия";
@@ -1474,6 +1808,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             active.Dispose();
             active = null;
             activeCompletion = null;
+            ResetProgress();
             completion.TrySetResult();
             if (exiting) window.Close();
             else RefreshState();

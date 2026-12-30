@@ -14,11 +14,12 @@ import {chat} from './chat'
 import {looks} from './looks'
 import {moderation} from './moderation'
 import {events} from './events'
+import {MAX_REQUEST_BODY_BYTES} from './upload-settings'
 
 export function createService(config:Config){
   const db=new Store(config)
   const app=new Elysia({
-    serve:{maxRequestBodySize:4*1024**3-1,hostname:process.env.MEDIA_CHAT_BIND||'127.0.0.1',idleTimeout:120},
+    serve:{maxRequestBodySize:MAX_REQUEST_BODY_BYTES,hostname:process.env.MEDIA_CHAT_BIND||'127.0.0.1',idleTimeout:120},
     websocket:{maxPayloadLength:8192,backpressureLimit:8192,closeOnBackpressureLimit:true}
   })
   const limits=new Map<string,{count:number,until:number}>()

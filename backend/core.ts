@@ -97,7 +97,14 @@ export class Store{
       ['minecraftNameChangedAt','TEXT'],
       ['displayNameChangedAt','TEXT'],
       ['avatar','BLOB'],
-      ['avatarRevision','INTEGER NOT NULL DEFAULT 0']
+      ['avatarRevision','INTEGER NOT NULL DEFAULT 0'],
+      ['officialSkinValue','TEXT'],
+      ['officialSkinSignature','TEXT'],
+      ['officialSkinAt','INTEGER'],
+      ['officialSkin','BLOB'],
+      ['officialCape','BLOB'],
+      ['officialWings','BLOB'],
+      ['officialThin','INTEGER NOT NULL DEFAULT 0']
     ] as const)
       if(!userColumns.includes(name))this.db.exec('ALTER TABLE users ADD COLUMN '+name+' '+definition)
     const regColumns=columnsOf('registrations')

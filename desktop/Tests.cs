@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -942,6 +943,229 @@ internal static class Tests
             "trusted self-update status reflected in label");
     }
 
+    private static async Task LauncherArchivesAndProgress(string root)
+    {
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("Prism Launcher", @"C:\P\prismlauncher.exe", @"C:\P", true)) == LauncherArchiveFormat.PrismZip, "prism format");
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("MultiMC", @"C:\M\MultiMC.exe", @"C:\M", false)) == LauncherArchiveFormat.MultiMcZip, "multimc format");
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("Modrinth App", @"C:\R\Modrinth App.exe", @"C:\R", false)) == LauncherArchiveFormat.ModrinthMrpack, "modrinth format");
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("Modrinth App", @"C:\R\ModrinthApp.exe", @"C:\R", false)) == LauncherArchiveFormat.ModrinthMrpack, "modrinth legacy format");
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("Minecraft Launcher", @"C:\V\MinecraftLauncher.exe", @"C:\V", false)) == LauncherArchiveFormat.None, "vanilla has no archive format");
+        Assert(LauncherFormats.ForLauncher(new LauncherOption("Custom", @"C:\C\Custom.exe", @"C:\C", false)) == LauncherArchiveFormat.None, "custom has no archive format");
+        Assert(PackArchive.SanitizeFileSegment("v1.2/3:bad*name") == "v1.2-3-bad-name", "sanitize archive version");
+        Assert(PackArchive.SanitizeFileSegment("...") == "pack", "sanitize fallback");
+
+        foreach (var fmt in new[] { LauncherArchiveFormat.PrismZip, LauncherArchiveFormat.MultiMcZip, LauncherArchiveFormat.ModrinthMrpack, LauncherArchiveFormat.None })
+        {
+            var text = LauncherFormats.ImportInstructions(fmt);
+            Assert(text.IndexOf('ё') < 0 && text.IndexOf('Ё') < 0 && text.IndexOf('—') < 0,
+                "import instructions avoid yo and em dash");
+        }
+
+        var fake = new Fake();
+        var core = Item("core.jar", "core-mod-bytes");
+        var cfg = Item("app.toml", "setting=true");
+        cfg.path = "config/app.toml";
+        var opt = Item("opt.jar", "optional-mod-bytes");
+        opt.id = "opt-mod";
+        var fullManifest = new Pack
+        {
+            version = "1.2.3-test",
+            mods = new[] { core },
+            files = new[] { cfg },
+            optionalGroups = new[] { new OptionalModGroup { id = "extras", name = "Extras", mods = new[] { opt } } }
+        };
+        var selectedPack = OptionalMods.Select(fullManifest, new[] { "opt-mod" });
+        fake.Manifest = selectedPack;
+        fake.Data[core.name] = "core-mod-bytes";
+        fake.Data[cfg.name] = "setting=true";
+        fake.Data[opt.name] = "optional-mod-bytes";
+        using var api = new Api(Origin, fake);
+
+        var exportRoot = Directory.CreateDirectory(Path.Combine(root, "exports")).FullName;
+        var javaStub = Path.Combine(exportRoot, "javaw.exe");
+        File.WriteAllText(javaStub, "stub");
+
+        var mmcPath = Path.Combine(exportRoot, "MediaChat.zip");
+        var mmcProgress = new List<OperationProgress>();
+        var mmcExported = await PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip, mmcPath, selectedPack, api, Token, javaStub, CT,
+            p => mmcProgress.Add(p), new[] { "opt-mod" });
+        Assert(File.Exists(mmcPath) && PackArchive.IsValidExportId(mmcExported.ExportId) &&
+            mmcExported.MarkerFileName == PackArchive.ExportMarkerPrefix + mmcExported.ExportId &&
+            mmcExported.Files.Count == 3, "MultiMC archive created with export marker and digest map");
+        var expectedBytes = core.size + cfg.size + opt.size;
+        Assert(mmcProgress.Count > 0 && !mmcProgress.Last().IsIndeterminate &&
+            mmcProgress.Last().CompletedBytes == expectedBytes && mmcProgress.Last().TotalBytes == expectedBytes &&
+            mmcProgress.Last().CompletedItems == 3 && mmcProgress.Last().TotalItems == 3,
+            "MultiMC archive reports determinate bytes and file count");
+        using (var zipStream = File.OpenRead(mmcPath))
+        using (var zip = new ZipArchive(zipStream, ZipArchiveMode.Read))
+        {
+            Assert(zip.GetEntry("mmc-pack.json") != null && zip.GetEntry("instance.cfg") != null &&
+                zip.GetEntry(".minecraft/" + mmcExported.MarkerFileName) != null &&
+                zip.GetEntry(".minecraft/mods/core.jar") != null &&
+                zip.GetEntry(".minecraft/mods/opt.jar") != null &&
+                zip.GetEntry(".minecraft/config/app.toml") != null,
+                "MultiMC archive contains metadata, export marker, mods, optional mod, and config");
+            using (var reader = new StreamReader(zip.GetEntry("instance.cfg").Open(), Encoding.UTF8))
+            {
+                var instanceCfg = reader.ReadToEnd();
+                Assert(instanceCfg.Contains("JavaPath=") && !instanceCfg.Contains(Token), "instance.cfg has JavaPath and no token");
+            }
+            using (var reader = new StreamReader(zip.GetEntry("mmc-pack.json").Open(), Encoding.UTF8))
+            {
+                var mmcJson = reader.ReadToEnd();
+                Assert(mmcJson.Contains(PackArchive.MinecraftVersion) && mmcJson.Contains(PackArchive.NeoForgeVersion) && !mmcJson.Contains(Token),
+                    "mmc-pack.json has expected versions and no token");
+            }
+            foreach (var entry in zip.Entries)
+            {
+                using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+                Assert(!reader.ReadToEnd().Contains(Token), "no token leaked in MultiMC archive entry " + entry.FullName);
+            }
+        }
+
+        var mrpackPath = Path.Combine(exportRoot, "MediaChat.mrpack");
+        var mrProgress = new List<OperationProgress>();
+        var mrExported = await PackArchive.BuildAsync(LauncherArchiveFormat.ModrinthMrpack, mrpackPath, selectedPack, api, Token, null, CT,
+            p => mrProgress.Add(p), new[] { "opt-mod" });
+        Assert(File.Exists(mrpackPath) && PackArchive.IsValidExportId(mrExported.ExportId), "Modrinth mrpack archive created");
+        Assert(mrProgress.Last().CompletedBytes == expectedBytes && mrProgress.Last().TotalBytes == expectedBytes,
+            "Modrinth archive reports determinate bytes");
+        using (var zipStream = File.OpenRead(mrpackPath))
+        using (var zip = new ZipArchive(zipStream, ZipArchiveMode.Read))
+        {
+            var indexEntry = zip.GetEntry("modrinth.index.json");
+            Assert(indexEntry != null && zip.GetEntry("overrides/" + mrExported.MarkerFileName) != null &&
+                zip.GetEntry("overrides/mods/core.jar") != null &&
+                zip.GetEntry("overrides/mods/opt.jar") != null &&
+                zip.GetEntry("overrides/config/app.toml") != null,
+                "Modrinth mrpack contains index, export marker, and overrides");
+            using var ms = new MemoryStream();
+            indexEntry.Open().CopyTo(ms);
+            var index = Json.Decode<ModrinthIndex>(ms.ToArray());
+            Assert(index.formatVersion == 1 && index.game == "minecraft" && index.versionId == "1.2.3-test" &&
+                index.files != null && index.files.Length == 0 &&
+                index.dependencies["minecraft"] == PackArchive.MinecraftVersion &&
+                index.dependencies["neoforge"] == PackArchive.NeoForgeVersion,
+                "Modrinth index matches v1 spec without private URLs");
+            foreach (var entry in zip.Entries)
+            {
+                using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+                Assert(!reader.ReadToEnd().Contains(Token), "no token leaked in mrpack entry " + entry.FullName);
+            }
+        }
+
+        // Export marker + receipt adoption guard (origin-scoped, hash-verified, preserves manual/colliding mods)
+        var exportState = Path.Combine(root, "export-state");
+        var exportStore = new Storage(exportState, Origin);
+        var otherOriginStore = new Storage(exportState, "https://other.example.invalid");
+        exportStore.RememberExportReceipt(mmcExported.ToReceipt());
+        var importedFolder = Directory.CreateDirectory(Path.Combine(root, "imported-mmc")).FullName;
+        Directory.CreateDirectory(Path.Combine(importedFolder, "mods"));
+        Directory.CreateDirectory(Path.Combine(importedFolder, "config"));
+        File.WriteAllText(Path.Combine(importedFolder, mmcExported.MarkerFileName), "");
+        File.WriteAllText(Path.Combine(importedFolder, "mods", "core.jar"), "core-mod-bytes"); // matches receipt
+        File.WriteAllText(Path.Combine(importedFolder, "mods", "opt.jar"), "player-modified-opt"); // name collision / modified
+        File.WriteAllText(Path.Combine(importedFolder, "mods", "manual.jar"), "manual-player-mod"); // unrelated manual mod
+        // config/app.toml intentionally missing
+        Assert(otherOriginStore.FindMatchingExportReceipt(importedFolder) == null,
+            "export receipt is scoped to origin and hidden from other backends");
+        var foundReceipt = exportStore.FindMatchingExportReceipt(importedFolder);
+        Assert(foundReceipt != null && foundReceipt.ExportId == mmcExported.ExportId,
+            "export receipt matches imported folder marker");
+        var adoption = Installer.AdoptExportReceipt(exportStore, importedFolder, foundReceipt);
+        Assert(adoption.Matched.Count == 1 && adoption.Matched.ContainsKey("mods/core.jar") &&
+            adoption.PreservedModified == 1 && adoption.Missing == 1 &&
+            !File.Exists(Path.Combine(importedFolder, mmcExported.MarkerFileName)) &&
+            exportStore.LoadOptionalGroups(importedFolder)?.SequenceEqual(new[] { "opt-mod" }) == true,
+            "adoption commits only hash-matching files, preserves modified/missing, saves optional selection, removes marker");
+        // Verify subsequent pack update replaces adopted core.jar while preserving modified opt.jar and manual.jar
+        var coreV2 = Item("core.jar", "core-mod-v2-bytes");
+        var optV2 = Item("opt.jar", "optional-mod-v2-bytes");
+        optV2.id = "opt-mod";
+        var v2Pack = new Pack { version = "2.0.0", mods = new[] { coreV2, optV2 }, files = new[] { cfg } };
+        fake.Manifest = v2Pack;
+        fake.Data[coreV2.name] = "core-mod-v2-bytes";
+        fake.Data[optV2.name] = "optional-mod-v2-bytes";
+        var adoptInstaller = new Installer(exportStore, api, _ => null);
+        await adoptInstaller.Install(importedFolder, v2Pack, Token, CT);
+        Assert(File.ReadAllText(Path.Combine(importedFolder, "mods", "core.jar")) == "core-mod-v2-bytes" &&
+            File.ReadAllText(Path.Combine(importedFolder, "mods", "opt.jar")) == "player-modified-opt" &&
+            File.ReadAllText(Path.Combine(importedFolder, "mods", "manual.jar")) == "manual-player-mod",
+            "update replaces adopted file and preserves colliding modified and manual mods");
+        // Refuse overwriting an existing non-empty ledger
+        File.WriteAllText(Path.Combine(importedFolder, mmcExported.MarkerFileName), "");
+        await Reject<InvalidOperationException>(() => Task.Run(() => Installer.AdoptExportReceipt(exportStore, importedFolder, foundReceipt)));
+        // Restore fake manifest for remaining assertions
+        fake.Manifest = selectedPack;
+        fake.Data[core.name] = "core-mod-bytes";
+        fake.Data[opt.name] = "optional-mod-bytes";
+
+        await Reject<NotSupportedException>(() => PackArchive.BuildAsync(LauncherArchiveFormat.None,
+            Path.Combine(exportRoot, "none.zip"), selectedPack, api, Token, null, CT));
+        await Reject<InvalidDataException>(() => PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip,
+            Path.Combine(exportRoot, "empty.zip"), new Pack { version = "1.0", mods = Array.Empty<Mod>() }, api, Token, null, CT));
+
+        var installFolder = Directory.CreateDirectory(Path.Combine(root, "progress-game")).FullName;
+        var installStore = new Storage(Path.Combine(root, "progress-state"), Origin);
+        var installer = new Installer(installStore, api, _ => null);
+        var installProgress = new List<OperationProgress>();
+        await installer.Install(installFolder, selectedPack, Token, CT, false, p => installProgress.Add(p));
+        Assert(installProgress.Any(p => !p.IsIndeterminate && p.TotalBytes == expectedBytes) &&
+            installProgress.Last().CompletedBytes == expectedBytes && installProgress.Last().CompletedItems == 3,
+            "installer reports determinate byte and file progress");
+
+        var cdnFallback = new Cdn { Body = "wrong-size-body" };
+        var fbMod = Item("fb.jar", "mirror-ok-bytes");
+        fbMod.modrinthUrl = "https://cdn.modrinth.com/data/proj/ver/fb.jar";
+        var fbServer = new Fake { Manifest = Bundle(fbMod) };
+        fbServer.Data[fbMod.name] = "mirror-ok-bytes";
+        using var fbApi = new Api(Origin, fbServer, cdnFallback);
+        var byteReports = new List<long>();
+        using var fbStream = new MemoryStream();
+        await fbApi.Download(fbMod, Token, fbStream, CT, b => byteReports.Add(b));
+        Assert(byteReports.Contains(0) && byteReports.Last() == fbMod.size,
+            "Api.Download resets progress to 0 on fallback and reaches full size");
+
+        var updateFake = new UpdateFake();
+        var now = new DateTimeOffset(2026, 12, 29, 10, 0, 0, TimeSpan.Zero);
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var p = ecdsa.ExportParameters(false);
+        var x = SelfUpdateCodec.Base64UrlEncode(p.Q.X);
+        var y = SelfUpdateCodec.Base64UrlEncode(p.Q.Y);
+        var keyId = SelfUpdateVerifier.ComputeKeyId(x, y);
+        var pinned = new[] { new SelfUpdateKey(keyId, x, y) };
+        var artifact = Encoding.UTF8.GetBytes("MZ-PROGRESS-TEST-UPDATE-0.5.0.0");
+        var sha = SelfUpdateCodec.Sha256Hex(artifact);
+        var meta = new SelfUpdateMetadata
+        {
+            channel = "stable", version = "0.5.0.0", minVersion = "0.3.0.0",
+            fileName = SelfUpdateVerifier.ExpectedFileName, size = artifact.Length, sha256 = sha,
+            url = "/api/updater/files/" + sha,
+            publishedAt = now.AddMinutes(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            expiresAt = now.AddDays(7).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            notes = "Тест прогресса"
+        };
+        var sig = ecdsa.SignData(SelfUpdateVerifier.CanonicalPayload(meta, keyId), HashAlgorithmName.SHA256);
+        var env = new SelfUpdateEnvelope
+        {
+            format = SelfUpdateVerifier.FormatId, keyId = keyId,
+            algorithm = SelfUpdateVerifier.AlgorithmId, signature = SelfUpdateCodec.Base64UrlEncode(sig),
+            metadata = meta
+        };
+        updateFake.ManifestBytes = Json.Encode(env);
+        updateFake.ArtifactPath = meta.url;
+        updateFake.ArtifactBytes = artifact;
+        var updProgress = new List<OperationProgress>();
+        using var upd = new SelfUpdateManager(Origin, Path.Combine(root, "upd-progress"), new Version(0, 3, 0, 0),
+            "stable", pinned, updateFake, () => now);
+        var updResult = await upd.CheckAndStageAsync(null, CT, pr => updProgress.Add(pr));
+        Assert(updResult.Status == SelfUpdateStatus.Staged &&
+            updProgress.Any(pr => pr.IsIndeterminate) &&
+            updProgress.Any(pr => !pr.IsIndeterminate && pr.TotalBytes == artifact.Length && pr.CompletedBytes == artifact.Length),
+            "self-update reports indeterminate manifest check and determinate artifact download progress");
+    }
+
     public static async Task<int> Main()
     {
         string basePath = AppDomain.CurrentDomain.BaseDirectory;
@@ -951,8 +1175,8 @@ internal static class Tests
             Find(root);
             WindowDefaults(root);
             GameGuardAndAutoUpdate(root);
-            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root));
-            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI)");
+            await Task.WhenAll(Auth(), Validate(), Files(root), LivePackUpdates(root), Report(root), DownloadSources(root), MetricsAndSelfUpdateUi(root), LauncherArchivesAndProgress(root));
+            Console.WriteLine($"PASS: {checks} checks (device login, DPAPI, profiles, Modrinth fallback, pack updates, game deferral, rollback, diagnostics, metrics, self-update UI, launcher archives, progress)");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }

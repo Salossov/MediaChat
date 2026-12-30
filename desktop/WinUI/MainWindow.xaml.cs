@@ -17,6 +17,7 @@ public sealed partial class MainWindow : Window
 {
     private const int CompactWidth = 428;
     private const int AccountHeight = 144;
+    private const int AccountBusyHeight = 198;
     private const int ConnectHeight = 196;
     private const int SignInHeight = 244;
     private const int PendingLoginHeight = 300;
@@ -138,7 +139,7 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(Address, string.IsNullOrWhiteSpace(Address.Text) ? null : Address.Text);
 
     private int DesiredHeight() =>
-        Controller.IsAuthenticated ? AccountHeight :
+        Controller.IsAuthenticated ? (Controller.HasProgress ? AccountBusyHeight : AccountHeight) :
         loginStartedHere ? PendingLoginHeight :
         MatchesVerifiedAddress ? SignInHeight : ConnectHeight;
 
@@ -181,8 +182,17 @@ public sealed partial class MainWindow : Window
                     StatusText.Text = Controller.Status;
                     Announce(StatusText);
                 }
+                else if (Controller.IsAuthenticated && Controller.HasProgress)
+                {
+                    OperationStatusText.Text = Controller.Status;
+                    Announce(OperationStatusText);
+                }
                 break;
             case nameof(DesktopController.IsBusy):
+            case nameof(DesktopController.HasProgress):
+            case nameof(DesktopController.IsProgressIndeterminate):
+            case nameof(DesktopController.ProgressPercent):
+            case nameof(DesktopController.ProgressDetail):
             case nameof(DesktopController.ServerReady):
             case nameof(DesktopController.IsAuthenticated):
             case nameof(DesktopController.CanApplyOrigin):
@@ -216,6 +226,17 @@ public sealed partial class MainWindow : Window
         var busy = loginPendingHere && Controller.IsBusy;
         LoginActivity.IsActive = busy;
         LoginActivity.Visibility = CancelOperation.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        var showOperationProgress = signedIn && Controller.HasProgress;
+        OperationFeedback.Visibility = showOperationProgress ? Visibility.Visible : Visibility.Collapsed;
+        if (showOperationProgress)
+        {
+            OperationStatusText.Text = Controller.Status;
+            OperationProgressBar.IsIndeterminate = Controller.IsProgressIndeterminate;
+            if (!Controller.IsProgressIndeterminate) OperationProgressBar.Value = Controller.ProgressPercent;
+            OperationProgressDetail.Text = Controller.ProgressDetail;
+            OperationProgressDetail.Visibility = string.IsNullOrEmpty(Controller.ProgressDetail)
+                ? Visibility.Collapsed : Visibility.Visible;
+        }
         RefreshConnectionState();
         RefreshGameRunning();
         UpdateApply();

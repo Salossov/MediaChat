@@ -291,7 +291,7 @@ internal sealed class Api : IDisposable
         return Write("/api/reports", token, "{\"text\":" + Encoding.UTF8.GetString(Json.Encode(text)) + "}", ct);
     }
 
-    internal async Task Download(Mod mod, string token, Stream output, CancellationToken ct)
+    internal async Task Download(Mod mod, string token, Stream output, CancellationToken ct, Action<long> onBytes = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(5));
@@ -306,12 +306,13 @@ internal sealed class Api : IDisposable
                 using var response = await modrinth.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, primary.Token)
                     .ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
-                await DownloadVerified(response.Content, mod, output, primary.Token).ConfigureAwait(false);
+                await DownloadVerified(response.Content, mod, output, primary.Token, onBytes).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 primaryFailure = ex;
+                onBytes?.Invoke(0);
                 Reset(output);
             }
         }
@@ -319,7 +320,7 @@ internal sealed class Api : IDisposable
         {
             timeout.CancelAfter(TimeSpan.FromMinutes(5));
             using var response = await Request(mod.url, token, null, timeout.Token).ConfigureAwait(false);
-            await DownloadVerified(response.Content, mod, output, timeout.Token).ConfigureAwait(false);
+            await DownloadVerified(response.Content, mod, output, timeout.Token, onBytes).ConfigureAwait(false);
         }
         catch (Exception fallback) when (primaryFailure != null && !(fallback is OperationCanceledException))
         {
@@ -335,7 +336,8 @@ internal sealed class Api : IDisposable
         output.Position = 0;
     }
 
-    private static async Task DownloadVerified(HttpContent content, Mod mod, Stream output, CancellationToken ct)
+    private static async Task DownloadVerified(HttpContent content, Mod mod, Stream output, CancellationToken ct,
+        Action<long> onBytes = null)
     {
         Reset(output);
         if (content.Headers.ContentLength.HasValue && content.Headers.ContentLength.Value != mod.size)
@@ -352,6 +354,7 @@ internal sealed class Api : IDisposable
             if (count > mod.size) throw new InvalidDataException("Размер превысил манифест для " + mod.name);
             sha.TransformBlock(buffer, 0, read, buffer, 0);
             await output.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
+            onBytes?.Invoke(count);
         }
         sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
         if (count != mod.size || !string.Equals(BitConverter.ToString(sha.Hash).Replace("-", ""),

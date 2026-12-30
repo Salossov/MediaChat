@@ -243,13 +243,18 @@ public final class LooksSync {
         Set<UUID> picked = new HashSet<>();
         if (localUuid != null && picked.add(localUuid)) batch.add(localUuid);
         if (!PRIORITY_PROFILES.isEmpty()) {
-            for (UUID priority : PRIORITY_PROFILES) {
-                if (batch.size() >= MAX_QUERIED_PROFILES) break;
-                if (KNOWN_ONLINE.contains(priority) && picked.add(priority)) {
+            Iterator<UUID> it = PRIORITY_PROFILES.iterator();
+            while (it.hasNext() && batch.size() < MAX_QUERIED_PROFILES) {
+                UUID priority = it.next();
+                if (!KNOWN_ONLINE.contains(priority)) {
+                    it.remove();
+                    continue;
+                }
+                if (picked.add(priority)) {
                     batch.add(priority);
                 }
+                it.remove();
             }
-            PRIORITY_PROFILES.clear();
         }
         int limit = MAX_QUERIED_PROFILES - batch.size();
         if (others.size() <= limit) {

@@ -42,6 +42,7 @@ internal sealed class Storage
     private readonly byte[] entropy;
     private readonly string sessionPath;
     private readonly string preferencesPath;
+    private readonly string exportReceiptsPath;
     internal string Root => root;
     internal string UpdaterRoot { get; }
 
@@ -52,6 +53,7 @@ internal sealed class Storage
         var scope = Hash(entropy);
         sessionPath = Path.Combine(root, scope + ".session");
         preferencesPath = Path.Combine(root, scope + ".preferences");
+        exportReceiptsPath = Path.Combine(root, scope + ".exports");
         UpdaterRoot = Path.Combine(root, "updater", scope);
     }
 
@@ -180,5 +182,48 @@ internal sealed class Storage
             Folder = canonical,
             GroupIds = groupIds.OrderBy(id => id, StringComparer.Ordinal).ToArray()
         });
+    }
+
+    internal List<ExportReceipt> LoadExportReceipts() =>
+        Read<List<ExportReceipt>>(exportReceiptsPath) ?? new List<ExportReceipt>();
+
+    internal void RememberExportReceipt(ExportReceipt receipt)
+    {
+        if (receipt == null || !PackArchive.IsValidExportId(receipt.ExportId) ||
+            !PackArchive.IsValidExportMarkerName(receipt.MarkerFileName) ||
+            receipt.MarkerFileName != PackArchive.ExportMarkerPrefix + receipt.ExportId ||
+            receipt.Files == null || receipt.Files.Count == 0 || receipt.Files.Count > 2048)
+            throw new InvalidDataException("Некорректная запись экспорта сборки.");
+        if (receipt.OptionalGroupIds != null &&
+            (receipt.OptionalGroupIds.Length > 2048 || receipt.OptionalGroupIds.Any(id => !OptionalMods.ValidGroupId(id))))
+            throw new InvalidDataException("Некорректный список дополнительных модов в записи экспорта.");
+        var list = LoadExportReceipts()
+            .Where(existing => existing != null && !string.Equals(existing.ExportId, receipt.ExportId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        list.Insert(0, receipt);
+        if (list.Count > 32) list.RemoveRange(32, list.Count - 32);
+        Save(exportReceiptsPath, list);
+    }
+
+    internal ExportReceipt FindMatchingExportReceipt(string folder)
+    {
+        folder = Paths.Local(folder);
+        foreach (var receipt in LoadExportReceipts())
+        {
+            if (receipt == null || !PackArchive.IsValidExportId(receipt.ExportId) ||
+                !PackArchive.IsValidExportMarkerName(receipt.MarkerFileName) ||
+                receipt.MarkerFileName != PackArchive.ExportMarkerPrefix + receipt.ExportId ||
+                receipt.Files == null)
+                continue;
+            var markerPath = Path.Combine(folder, receipt.MarkerFileName);
+            try
+            {
+                if (Paths.Exists(markerPath) && File.Exists(markerPath))
+                    return receipt;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return null;
     }
 }

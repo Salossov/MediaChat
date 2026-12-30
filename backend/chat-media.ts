@@ -7,6 +7,12 @@ import {avifFrames} from './avif-frames'
 import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
 import {check,json,now,ok,permit,Problem,Store,str,uuid,type Routes,type User} from './core'
 import {PACK_BUDGET_LIMIT,canEditPack,canExceedPackBudget,packUsedPoints,performPackItemAction,validatePackFile} from './pack-items'
+import {
+  DEFAULT_CHAT_MEDIA_MAX_BYTES,
+  MAX_CHAT_IMAGE_OUTPUT_BYTES,
+  formatBytesLimit,
+  getChatMediaMaxBytes,
+} from './upload-settings'
 
 export type ChatChannelRow={
   id:string
@@ -60,7 +66,8 @@ export type ChatMediaDeps={
   getChannel:(userId:string,channelId:string)=>ChatChannelRow
 }
 
-export const MAX_CHAT_IMAGE_BYTES=8*1024*1024
+export const MAX_CHAT_IMAGE_BYTES=DEFAULT_CHAT_MEDIA_MAX_BYTES
+export {DEFAULT_CHAT_MEDIA_MAX_BYTES,MAX_CHAT_IMAGE_OUTPUT_BYTES}
 export const MAX_PACK_SOURCE_BYTES=16*1024*1024
 export const MAX_CHAT_IMAGE_DIM=2048
 export const MAX_CHAT_INPUT_DIM=4096
@@ -200,11 +207,12 @@ function removeFileQuiet(path:string){
   try{if(existsSync(path))unlinkSync(path)}catch{}
 }
 async function readBodyLimited(req:Request,maxBytes:number):Promise<Uint8Array>{
+  const limitLabel=formatBytesLimit(maxBytes)
   const rawLength=req.headers.get('content-length')
   if(rawLength!==null){
     const declared=Number(rawLength)
     check(Number.isSafeInteger(declared)&&declared>0,'Укажите непустой файл изображения.')
-    check(declared<=maxBytes,'Файл превышает лимит 8 МиБ.',413)
+    check(declared<=maxBytes,`Файл превышает лимит ${limitLabel}.`,413)
   }
   const reader=req.body?.getReader()
   check(reader,'Отсутствует тело запроса.')
@@ -216,7 +224,7 @@ async function readBodyLimited(req:Request,maxBytes:number):Promise<Uint8Array>{
     total+=value.byteLength
     if(total>maxBytes){
       await reader.cancel().catch(()=>{})
-      throw new Problem(413,'Файл превышает лимит 8 МиБ.')
+      throw new Problem(413,`Файл превышает лимит ${limitLabel}.`)
     }
     chunks.push(value)
   }
@@ -249,11 +257,11 @@ async function sanitizeChatImage(raw:Uint8Array):Promise<{bytes:Buffer,mime:'ima
       .resize({width:MAX_CHAT_IMAGE_DIM,height:MAX_CHAT_IMAGE_DIM,fit:'inside',withoutEnlargement:true})
     if(magic==='jpeg'&&format==='jpeg'){
       const out=await transformer.jpeg({quality:90}).toBuffer({resolveWithObject:true})
-      check(out.data.byteLength>0&&out.data.byteLength<=MAX_CHAT_IMAGE_BYTES,'Сжатое изображение превышает лимит 8 МиБ.',413)
+      check(out.data.byteLength>0&&out.data.byteLength<=MAX_CHAT_IMAGE_OUTPUT_BYTES,`Сжатое изображение превышает лимит ${formatBytesLimit(MAX_CHAT_IMAGE_OUTPUT_BYTES)}.`,413)
       return {bytes:out.data,mime:'image/jpeg',width:out.info.width,height:out.info.height}
     }
     const out=await transformer.png({compressionLevel:6}).toBuffer({resolveWithObject:true})
-    check(out.data.byteLength>0&&out.data.byteLength<=MAX_CHAT_IMAGE_BYTES,'Сжатое изображение превышает лимит 8 МиБ.',413)
+    check(out.data.byteLength>0&&out.data.byteLength<=MAX_CHAT_IMAGE_OUTPUT_BYTES,`Сжатое изображение превышает лимит ${formatBytesLimit(MAX_CHAT_IMAGE_OUTPUT_BYTES)}.`,413)
     return {bytes:out.data,mime:'image/png',width:out.info.width,height:out.info.height}
   }catch(error){
     if(error instanceof Problem)throw error
@@ -461,7 +469,8 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     pruneOrphanChatMedia(s)
     const pendingCount=s.one<{count:number}>('SELECT count(*) count FROM chat_media WHERE uploaderId=? AND messageId IS NULL',me.id)?.count??0
     check(pendingCount<MAX_PENDING_PER_USER,'Слишком много неотправленных вложений. Подождите немного.',429)
-    const rawBytes=await readBodyLimited(req,MAX_CHAT_IMAGE_BYTES)
+    const uploadLimit=getChatMediaMaxBytes(s)
+    const rawBytes=await readBodyLimited(req,uploadLimit)
     const sanitized=await sanitizeChatImage(rawBytes)
     const id=uuid()
     const name=normalizeExt(safeFileName(req.headers.get('x-file-name')),sanitized.mime)
@@ -471,14 +480,18 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     mkdirSync(chatMediaDir(s),{recursive:true})
     try{
       writeAtomic(target,sanitized.bytes)
-      const currentUser=deps.current(req)
-      permit(currentUser,'game.join')
-      permit(currentUser,'chat.send')
-      check(currentUser.id===me.id,'Аккаунт изменился.',403)
-      deps.getChannel(currentUser.id,channelId)
-      s.run(`INSERT INTO chat_media(id,channelId,uploaderId,name,mime,size,width,height,sha256,messageId,createdAt,expiresAt)
-        VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?)`,
-        id,channelId,me.id,name,sanitized.mime,sanitized.bytes.byteLength,sanitized.width,sanitized.height,sha256,now(),expiresAt)
+      s.atomic(()=>{
+        const currentUser=deps.current(req)
+        permit(currentUser,'game.join')
+        permit(currentUser,'chat.send')
+        check(currentUser.id===me.id,'Аккаунт изменился.',403)
+        deps.getChannel(currentUser.id,channelId)
+        const currentLimit=getChatMediaMaxBytes(s)
+        check(rawBytes.byteLength<=currentLimit,`Файл превышает лимит ${formatBytesLimit(currentLimit)}.`,413)
+        s.run(`INSERT INTO chat_media(id,channelId,uploaderId,name,mime,size,width,height,sha256,messageId,createdAt,expiresAt)
+          VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?)`,
+          id,channelId,me.id,name,sanitized.mime,sanitized.bytes.byteLength,sanitized.width,sanitized.height,sha256,now(),expiresAt)
+      })
     }catch(error){
       removeFileQuiet(target)
       throw error

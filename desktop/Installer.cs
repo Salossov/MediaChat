@@ -312,12 +312,13 @@ internal sealed class Installer
     }
 
     internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct,
-        bool livePacksOnly = false)
+        bool livePacksOnly = false, Action<OperationProgress> onProgress = null)
     {
         Validate(pack);
         folder = Paths.Local(folder);
         if (!livePacksOnly) EnsureGameClosed(folder);
         if (!HasEntries(pack)) return "Набор пуст. Файлы оставлены без изменений.";
+        onProgress?.Invoke(OperationProgress.Indeterminate());
         var managed = storage.Managed(folder);
         var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct);
         if (changes.Count == 0 && Same(next, managed))
@@ -329,7 +330,16 @@ internal sealed class Installer
 
         try
         {
-            foreach (var change in changes.Where(c => c.Mod != null))
+            var downloads = changes.Where(c => c.Mod != null).ToList();
+            var totalBytes = downloads.Sum(c => c.Mod.size);
+            var totalFiles = downloads.Count;
+            long completedBytes = 0;
+            int completedFiles = 0;
+            if (totalFiles > 0)
+                onProgress?.Invoke(OperationProgress.Bytes(0, totalBytes, 0, totalFiles));
+            else if (changes.Count > 0)
+                onProgress?.Invoke(OperationProgress.Items(0, changes.Count));
+            foreach (var change in downloads)
             {
                 ct.ThrowIfCancellationRequested();
                 var parent = Path.GetDirectoryName(change.Path);
@@ -337,18 +347,26 @@ internal sealed class Installer
                 Directory.CreateDirectory(parent);
                 Paths.Local(parent);
                 var temp = Path.Combine(parent, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
+                var baseBytes = completedBytes;
+                var currentFiles = completedFiles;
                 using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                 {
                     change.Staged = temp;
-                    await api.Download(change.Mod, token, output, ct).ConfigureAwait(false);
+                    await api.Download(change.Mod, token, output, ct,
+                        fileBytes => onProgress?.Invoke(OperationProgress.Bytes(baseBytes + fileBytes, totalBytes, currentFiles, totalFiles)))
+                        .ConfigureAwait(false);
                     output.Flush(true);
                 }
                 VerifyStaged(temp, change.Expected);
+                completedBytes += change.Mod.size;
+                completedFiles++;
+                onProgress?.Invoke(OperationProgress.Bytes(completedBytes, totalBytes, completedFiles, totalFiles));
             }
             ct.ThrowIfCancellationRequested();
             if (!livePacksOnly) EnsureGameClosed(folder);
             Paths.Local(folder);
             foreach (var change in changes) Check(change);
+            int appliedChanges = 0;
             foreach (var change in changes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -364,6 +382,9 @@ internal sealed class Installer
                     else File.Replace(change.Staged, change.Path, change.Backup);
                 }
                 change.Applied = true;
+                appliedChanges++;
+                if (totalFiles == 0)
+                    onProgress?.Invoke(OperationProgress.Items(appliedChanges, changes.Count));
                 if (change.Backup != null && Current(change.Backup) != change.Before)
                     throw new IOException("Файл был изменен во время обновления.");
             }
@@ -411,6 +432,58 @@ internal sealed class Installer
         folder = Paths.Local(folder);
         var files = managed.Where(file => file.Value != DeletedByUser).Select(file => Target(folder, file.Key)).ToArray();
         return files.Length > 0 && files.All(path => Paths.Exists(path) && File.Exists(path));
+    }
+
+    internal static ExportAdoption PreviewExportAdoption(string folder, ExportReceipt receipt)
+    {
+        folder = Paths.Local(folder);
+        if (receipt == null || !PackArchive.IsValidExportId(receipt.ExportId) ||
+            !PackArchive.IsValidExportMarkerName(receipt.MarkerFileName) ||
+            receipt.MarkerFileName != PackArchive.ExportMarkerPrefix + receipt.ExportId ||
+            receipt.Files == null || receipt.Files.Count > 2048)
+            throw new InvalidDataException("Некорректная запись экспорта сборки.");
+        var matched = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var preservedModified = 0;
+        var missing = 0;
+        foreach (var pair in receipt.Files)
+        {
+            if (string.IsNullOrEmpty(pair.Key) || string.IsNullOrEmpty(pair.Value) ||
+                !Regex.IsMatch(pair.Value, @"\A[a-fA-F0-9]{64}\z"))
+                throw new InvalidDataException("Некорректный файл или SHA-256 в записи экспорта.");
+            var name = pair.Key.Substring(pair.Key.LastIndexOf('/') + 1);
+            var isMod = pair.Key.StartsWith("mods/", StringComparison.Ordinal);
+            var relative = RelativePath(new Mod { name = name, path = pair.Key }, isMod);
+            var target = Target(folder, relative);
+            var expected = pair.Value.ToLowerInvariant();
+            if (!Paths.Exists(target) || !File.Exists(target))
+            {
+                missing++;
+                continue;
+            }
+            if (string.Equals(Storage.Digest(target), expected, StringComparison.OrdinalIgnoreCase))
+                matched[relative] = expected;
+            else
+                preservedModified++;
+        }
+        return new ExportAdoption(matched, preservedModified, missing);
+    }
+
+    internal static ExportAdoption AdoptExportReceipt(Storage storage, string folder, ExportReceipt receipt)
+    {
+        folder = Paths.Local(folder);
+        if (storage.Managed(folder).Count > 0)
+            throw new InvalidOperationException("В этой папке уже есть список управляемых файлов MediaChat.");
+        var preview = PreviewExportAdoption(folder, receipt);
+        var markerPath = Path.Combine(folder, receipt.MarkerFileName);
+        if (!Paths.Exists(markerPath) || !File.Exists(markerPath))
+            throw new FileNotFoundException("Маркер экспортированного архива MediaChat не найден.");
+        if (preview.Matched.Count > 0)
+            storage.Commit(folder, preview.Matched);
+        if (receipt.OptionalGroupIds != null &&
+            storage.LoadOptionalGroups(folder) == null)
+            storage.RememberOptionalGroups(folder, receipt.OptionalGroupIds);
+        Clean(markerPath);
+        return preview;
     }
 
     private static string Target(string folder, string relative)

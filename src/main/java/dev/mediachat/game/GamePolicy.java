@@ -1,7 +1,14 @@
 package dev.mediachat.game;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 public final class GamePolicy {
     public static final String LOGIN_NAMESPACE = "mediachat";
@@ -13,6 +20,9 @@ public final class GamePolicy {
     static final int MAX_DISPLAY_NAME_LENGTH = 64;
     static final int MAX_PENDING_ARCHIVES = 1024;
     static final int MAX_GAME_PROFILE_NAME_LENGTH = 16;
+    public static final int MAX_OFFICIAL_TEXTURE_FIELD_LENGTH = 8192;
+    private static final Pattern BASE64_PATTERN = Pattern.compile("^[A-Za-z0-9+/]+={0,2}$");
+    private static final Pattern OFFICIAL_TEXTURE_PATH = Pattern.compile("^/texture/[0-9a-fA-F]{1,128}$");
 
     private GamePolicy() {
     }
@@ -74,6 +84,83 @@ public final class GamePolicy {
 
     static boolean matchesMinecraftProfile(UUID serverProfileId, UUID verifiedProfileId) {
         return serverProfileId != null && serverProfileId.equals(verifiedProfileId);
+    }
+
+    public static boolean isAllowedOfficialTextureUrl(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 256) return false;
+        URI uri;
+        try {
+            uri = URI.create(raw);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        String path = uri.getRawPath();
+        if (scheme == null || host == null || path == null) return false;
+        boolean http = "http".equalsIgnoreCase(scheme);
+        boolean https = "https".equalsIgnoreCase(scheme);
+        if (!http && !https) return false;
+        if (uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) return false;
+        int port = uri.getPort();
+        if (port != -1 && !(http && port == 80) && !(https && port == 443)) return false;
+        if (!"textures.minecraft.net".equalsIgnoreCase(host)) return false;
+        return OFFICIAL_TEXTURE_PATH.matcher(path).matches();
+    }
+
+    public static boolean isValidOfficialTextures(String value, String signature, UUID expectedProfileId) {
+        if (expectedProfileId == null || !isValidBase64Field(value) || !isValidBase64Field(signature)) {
+            return false;
+        }
+        JsonObject decoded;
+        try {
+            byte[] bytes = Base64.getDecoder().decode(value);
+            JsonElement parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
+            if (!parsed.isJsonObject()) return false;
+            decoded = parsed.getAsJsonObject();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        if (decoded.has("profileId") && !decoded.get("profileId").isJsonNull()) {
+            JsonElement pidEl = decoded.get("profileId");
+            if (!pidEl.isJsonPrimitive() || !pidEl.getAsJsonPrimitive().isString()) return false;
+            String actual = pidEl.getAsString().replace("-", "").toLowerCase(java.util.Locale.ROOT);
+            String expected = expectedProfileId.toString().replace("-", "").toLowerCase(java.util.Locale.ROOT);
+            if (!expected.equals(actual)) return false;
+        }
+        if (!decoded.has("textures") || !decoded.get("textures").isJsonObject()) return false;
+        JsonObject textures = decoded.getAsJsonObject("textures");
+        for (String key : new String[]{"SKIN", "CAPE", "ELYTRA"}) {
+            if (!textures.has(key)) continue;
+            JsonElement entryEl = textures.get(key);
+            if (!entryEl.isJsonObject()) return false;
+            JsonObject entry = entryEl.getAsJsonObject();
+            if (entry.has("url")) {
+                JsonElement urlEl = entry.get("url");
+                if (!urlEl.isJsonPrimitive() || !urlEl.getAsJsonPrimitive().isString()) return false;
+                if (!isAllowedOfficialTextureUrl(urlEl.getAsString())) return false;
+            }
+            if ("SKIN".equals(key) && entry.has("metadata")) {
+                JsonElement metaEl = entry.get("metadata");
+                if (!metaEl.isJsonObject()) return false;
+                JsonObject meta = metaEl.getAsJsonObject();
+                if (meta.has("model")) {
+                    JsonElement modelEl = meta.get("model");
+                    if (!modelEl.isJsonPrimitive() || !modelEl.getAsJsonPrimitive().isString()) return false;
+                    String model = modelEl.getAsString();
+                    if (!"slim".equals(model) && !"default".equals(model)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidBase64Field(String raw) {
+        return raw != null
+                && !raw.isEmpty()
+                && raw.length() <= MAX_OFFICIAL_TEXTURE_FIELD_LENGTH
+                && raw.length() % 4 == 0
+                && BASE64_PATTERN.matcher(raw).matches();
     }
 
     static String sanitizeDisplayName(String raw) {
