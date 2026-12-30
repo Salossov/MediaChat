@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import sharp from 'sharp'
 import {createService} from './service'
+import {startHttpTestService} from './fixtures/http-test-service'
 import {totp} from './security'
 import {closeEvents} from './events'
 import {PostgresStoreDb,postgresSql} from './postgres'
@@ -884,30 +885,14 @@ if(testUrl){
     })
 
     test('real TCP HTTP server (Bun.serve) serves health, downloads, ranges, HEAD, and SSE events',async()=>{
-      const tcpService=createService({
+      const live=startHttpTestService({
         dir:dataDir,
-        origin:'http://127.0.0.1:0',
         serverKey:SERVER_KEY,
         mods:join(dataDir,'mods'),
         exe:join(dataDir,'MediaChat.exe'),
         newWorld:true,
       })
-      closeEvents(tcpService.db)
-      tcpService.db.db.close()
-
-      const probe=Bun.serve({port:0,hostname:'127.0.0.1',fetch:()=>new Response('ok')})
-      const port=probe.port
-      await probe.stop(true)
-      const tcpOrigin=`http://127.0.0.1:${port}`
-      const live=createService({
-        dir:dataDir,
-        origin:tcpOrigin,
-        serverKey:SERVER_KEY,
-        mods:join(dataDir,'mods'),
-        exe:join(dataDir,'MediaChat.exe'),
-        newWorld:true,
-      })
-      const server=Bun.serve({port,hostname:'127.0.0.1',fetch:live.app.fetch})
+      const {server,origin:tcpOrigin}=live
       try{
         const h=await fetch(tcpOrigin+'/api/health')
         expect(h.status).toBe(200)

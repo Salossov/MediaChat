@@ -2,7 +2,7 @@ import {afterEach,beforeEach,describe,expect,it} from 'bun:test'
 import {mkdtempSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {createService} from './service'
+import {startHttpTestService} from './fixtures/http-test-service'
 import {hash,secret,type Store} from './core'
 import {media} from './files'
 import type {Params,Routes} from './core'
@@ -17,18 +17,15 @@ let stop:(()=>Promise<void>)|null=null
 
 beforeEach(()=>{
   dir=mkdtempSync(join(tmpdir(),'mediachat-wm-http-'))
-  const port=40000+Math.floor(Math.random()*15000)
-  origin='http://127.0.0.1:'+port
-  const svc=createService({
+  const svc=startHttpTestService({
     dir:join(dir,'db'),
-    origin,
     serverKey:secret(),
     mods:join(dir,'mods'),
     exe:join(dir,'unused.exe')
   })
   db=svc.db
-  svc.app.listen({hostname:'127.0.0.1',port})
-  stop=async()=>{await svc.app.stop();db.db.close();Bun.gc(true);await Bun.sleep(25);rmSync(dir,{recursive:true,force:true,maxRetries:4,retryDelay:50})}
+  origin=svc.origin
+  stop=async()=>{await svc.server.stop(true);db.db.close();Bun.gc(true);await Bun.sleep(25);rmSync(dir,{recursive:true,force:true,maxRetries:4,retryDelay:50})}
 
   for(const [id,name,token] of [['owner','Owner',tokens.owner],['viewer','Viewer',tokens.viewer]] as const){
     db.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',id,name,id+'@example.test','pw')

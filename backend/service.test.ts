@@ -3,15 +3,13 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {resolve,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import sharp from 'sharp'
-import {createService} from './service'
+import {startHttpTestService} from './fixtures/http-test-service'
 import {hash,secret} from './core'
 import {source as animatedAvif} from './fixtures/animated-avif'
 
 const dir=mkdtempSync(join(tmpdir(),'mc-integration-'))
-const origin='http://127.0.0.1:'.concat(String(38000+Math.floor(Math.random()*15000)))
 const serverKey=secret(),exe=join(dir,'test.exe'),mods=join(dir,'mods')
-const service=createService({origin,dir,exe,mods,serverKey})
-const {app,db}=service
+const {server,origin,db}=startHttpTestService({dir,exe,mods,serverKey})
 const login={name:'AdminOne',email:'a@example.org',password:secret()}
 const guest={name:'PlayerOne',email:'b@example.org',password:secret()}
 let a:string,b:string,id:string,owner:string
@@ -33,14 +31,13 @@ async function api(url:string,auth='',data?:unknown,status=200,extra:Record<stri
   return {body:body as any,headers:response.headers,cookie:response.headers.get('set-cookie')?.split(';')[0]||''}
 }
 beforeAll(async()=>{
-  app.listen({hostname:'127.0.0.1',port:Number(new URL(origin).port)})
   const x=await api('/api/register','',login)
   a=x.cookie;owner=x.body.id
   const y=await api('/api/register','',guest)
   b=y.cookie;id=y.body.id
 })
 afterAll(async()=>{
-  await app.stop()
+  await server.stop(true)
   db.db.close()
   Bun.gc(true)
   await Bun.sleep(50)
