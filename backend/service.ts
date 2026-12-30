@@ -15,6 +15,7 @@ import {looks} from './looks'
 import {moderation} from './moderation'
 import {events} from './events'
 import {MAX_REQUEST_BODY_BYTES} from './upload-settings'
+import {outboundProxy} from './outbound-proxy'
 
 export function createService(config:Config){
   const db=new Store(config)
@@ -73,10 +74,12 @@ export function createService(config:Config){
     console.error('MediaChat:',code,err instanceof Error?err.name:'error')
     return error('Внутренняя ошибка сервиса.',500)
   })
+  let withOutbound=<T>(run:()=>T):T=>run()
   const route:Routes=(method,path,handler)=>{
     if(method==='HEAD')headRoutes.push({pattern:new URLPattern({pathname:path}),handler})
-    app.route(method,path,async({request,params})=>await handler(request,params),{parse:'none'})
+    app.route(method,path,async({request,params})=>await withOutbound(()=>handler(request,params)),{parse:'none'})
   }
+  withOutbound=outboundProxy(db,route)
   for(const path of ['/index.html','/generated/site/app.css','/generated/site/app.js','/generated/codecs.js']){
     route('GET',path==='/index.html'?'/':path,()=>{
       const file=Bun.file(join(root,'web',path))

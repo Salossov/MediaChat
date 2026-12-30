@@ -113,3 +113,5 @@ CREATE TABLE IF NOT EXISTS skin_history(
  lastUsedAt INTEGER NOT NULL,
  UNIQUE(userId,sha256,thin));
 CREATE INDEX IF NOT EXISTS skin_history_user_page ON skin_history(userId,lastUsedAt DESC,id DESC);
+CREATE TABLE IF NOT EXISTS outbound_proxy_settings(
+ id INTEGER PRIMARY KEY CHECK(id=1), node TEXT, routes TEXT NOT NULL);

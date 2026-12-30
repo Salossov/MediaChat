@@ -1,0 +1,83 @@
+# Opt-in outbound proxy sidecar for MediaChat (Mihomo).
+# Usage:
+#   docker compose -f compose.yaml -f compose.override.yaml -f compose.proxy.yaml up -d --wait
+# Or without an override file:
+#   docker compose -f compose.yaml -f compose.proxy.yaml up -d --wait
+#
+# Required host files before starting (outside storage/secrets so mediachat
+# never sees the subscription URL):
+#   ${MEDIA_CHAT_STORAGE:-./storage}/proxy-secrets/subscription-url  (single https:// URL, mode 0600)
+#   ${MEDIA_CHAT_STORAGE:-./storage}/proxy-secrets/token             (32-128 chars [A-Za-z0-9._~-], mode 0600/0640)
+#   ${MEDIA_CHAT_STORAGE:-./storage}/proxy                           (writable directory for cache.db, provider cache, and persisted device-id)
+# Optional .env overrides:
+#   MEDIA_CHAT_PROXY_USER_AGENT   (User-Agent sent only to subscription server; default mihomo/1.19.36)
+#   MEDIA_CHAT_PROXY_INTERVAL     (subscription refresh interval seconds; default 3600)
+#   MEDIA_CHAT_PROXY_SIZE_LIMIT   (max subscription response bytes; default 5242880)
+#
+# Per-backend device ID (HWID):
+#   Persisted at ${MEDIA_CHAT_STORAGE:-./storage}/proxy/device-id (mode 0600, auto-generated uppercase UUIDv4 on first start).
+#   Operators may pre-create that file with a registered ID for this backend server before first start.
+#   Sent only to the subscription server as x-hwid, X-Device-ID, and x-device-os: Linux.
+
+services:
+  outbound-proxy:
+    image: ${MEDIA_CHAT_PROXY_IMAGE:-metacubex/mihomo:v1.19.36}
+    user: "${MEDIA_CHAT_OWNER:-1000:1000}"
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/mediachat-proxy/entrypoint.sh"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PROXY_SUBSCRIPTION_INTERVAL: ${MEDIA_CHAT_PROXY_INTERVAL:-3600}
+      PROXY_PROVIDER_SIZE_LIMIT: ${MEDIA_CHAT_PROXY_SIZE_LIMIT:-5242880}
+      PROXY_SUBSCRIPTION_USER_AGENT: ${MEDIA_CHAT_PROXY_USER_AGENT:-mihomo/1.19.36}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /run/mihomo-config:rw,noexec,nosuid,nodev,size=1m,mode=1777
+    volumes:
+      - type: bind
+        source: ./ops/proxy/entrypoint.sh
+        target: /opt/mediachat-proxy/entrypoint.sh
+        read_only: true
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/proxy-secrets/subscription-url
+        target: /run/mediachat-proxy/subscription-url
+        read_only: true
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/proxy-secrets/token
+        target: /run/mediachat-proxy/token
+        read_only: true
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/proxy
+        target: /var/lib/mihomo
+    networks:
+      proxy-internal: {}
+      proxy-egress: {}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7890 && nc -z 127.0.0.1 9090"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  mediachat:
+    environment:
+      MEDIA_CHAT_PROXY_URL: http://outbound-proxy:7890
+      MEDIA_CHAT_PROXY_CONTROLLER_URL: http://outbound-proxy:9090
+      MEDIA_CHAT_PROXY_TOKEN_FILE: /run/mediachat-proxy/token
+    volumes:
+      - type: bind
+        source: ${MEDIA_CHAT_STORAGE:-./storage}/proxy-secrets/token
+        target: /run/mediachat-proxy/token
+        read_only: true
+    networks:
+      default: {}
+      proxy-internal: {}
+
+networks:
+  proxy-internal:
+    internal: true
+  proxy-egress: {}

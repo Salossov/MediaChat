@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { outboundFetch } from "./outbound-proxy";
 
 const oauthBase = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
 const xboxUserUrl = "https://user.auth.xboxlive.com/user/authenticate";
@@ -61,7 +62,7 @@ async function requestObject(
   const signal = AbortSignal.timeout(10_000);
   let response: Response;
   try {
-    response = await fetch(url, { ...request, redirect: "error", signal });
+    response = await outboundFetch("microsoft", url, { ...request, signal });
   } catch {
     throw new Error(signal.aborted ? `${service} не ответил вовремя.` : `Сбой запроса к ${service}.`);
   }

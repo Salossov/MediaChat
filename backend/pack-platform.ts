@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto'
 import {basename} from 'node:path'
 import {check,now,Problem,type Store} from './core'
+import {outboundFetch} from './outbound-proxy'
 
 export const MODRINTH_API='https://api.modrinth.com/v2'
 export const MODRINTH_UA='MediaChat/0.1'
@@ -299,7 +300,7 @@ export async function downloadModrinth(url:string,expectedSha512?:string,expecte
   const parsed=modrinthUrl(url)
   if(expectedSha512!==undefined)check(isSha512(expectedSha512),'Некорректный хеш SHA-512 Modrinth.',422)
   if(expectedSha1!==undefined)check(isSha1(expectedSha1),'Некорректный хеш SHA-1 Modrinth.',422)
-  const response=await fetch(parsed,{signal:AbortSignal.timeout(30000),redirect:'error',headers:{'user-agent':MODRINTH_UA}})
+  const response=await outboundFetch('modrinth',parsed,{signal:AbortSignal.timeout(30000),headers:{'user-agent':MODRINTH_UA}})
   check(response.ok,'Не удалось скачать файл с Modrinth.',502)
   const declared=Number(response.headers.get('content-length')||0)
   check(!declared||(Number.isSafeInteger(declared)&&declared>0&&declared<=MAX_PLATFORM_FILE),'Файл Modrinth превышает лимит.',413)
@@ -313,7 +314,7 @@ export async function downloadModrinth(url:string,expectedSha512?:string,expecte
 export async function downloadCurseForge(url:string,expectedSha1?:string,expectedSize?:number){
   const parsed=curseforgeUrl(url)
   if(expectedSha1!==undefined)check(isSha1(expectedSha1),'Некорректный хеш SHA-1 CurseForge.',422)
-  const response=await fetch(parsed,{signal:AbortSignal.timeout(30000),redirect:'error',headers:{'user-agent':MODRINTH_UA}})
+  const response=await outboundFetch('curseforge',parsed,{signal:AbortSignal.timeout(30000),headers:{'user-agent':MODRINTH_UA}})
   check(response.ok,'Не удалось скачать файл с CurseForge.',502)
   const declared=Number(response.headers.get('content-length')||0)
   check(!declared||(Number.isSafeInteger(declared)&&declared>0&&declared<=MAX_PLATFORM_FILE),'Файл CurseForge превышает лимит.',413)
@@ -428,7 +429,7 @@ async function mapLimit<T,R>(values:T[],limit:number,run:(value:T)=>Promise<R>):
 
 async function modrinthPostJson<T>(endpoint:string,payload:unknown):Promise<T|null>{
   try{
-    const response=await fetch(MODRINTH_API+endpoint,{
+    const response=await outboundFetch('modrinth',MODRINTH_API+endpoint,{
       method:'POST',
       signal:AbortSignal.timeout(15000),
       redirect:'error',
@@ -446,7 +447,7 @@ async function modrinthPostJson<T>(endpoint:string,payload:unknown):Promise<T|nu
 export async function fetchModrinthProjectVersions(projectId:string):Promise<ModrinthVersion[]|null>{
   if(!isModrinthId(projectId))return null
   try{
-    const response=await fetch(
+    const response=await outboundFetch('modrinth',
       MODRINTH_API+'/project/'+encodeURIComponent(projectId)+'/version?'+
         new URLSearchParams({game_versions:JSON.stringify([TARGET_GAME]),loaders:JSON.stringify([TARGET_LOADER])}),
       {signal:AbortSignal.timeout(10000),redirect:'error',headers:{'user-agent':MODRINTH_UA}},
@@ -520,7 +521,7 @@ function modrinthVersionType(value:unknown):VersionReleaseType{
 
 async function curseforgePostJson<T>(endpoint:string,payload:unknown,apiKey:string):Promise<T|null>{
   try{
-    const response=await fetch(CURSEFORGE_API+endpoint,{
+    const response=await outboundFetch('curseforge',CURSEFORGE_API+endpoint,{
       method:'POST',
       signal:AbortSignal.timeout(15000),
       redirect:'error',
@@ -543,7 +544,7 @@ export async function fetchCurseForgeModFiles(projectId:string,apiKey:string):Pr
       modLoaderType:String(CURSEFORGE_NEOFORGE_LOADER),
       pageSize:String(MAX_VERSION_OPTIONS),
     })
-    const response=await fetch(CURSEFORGE_API+'/mods/'+encodeURIComponent(projectId)+'/files?'+params,{
+    const response=await outboundFetch('curseforge',CURSEFORGE_API+'/mods/'+encodeURIComponent(projectId)+'/files?'+params,{
       signal:AbortSignal.timeout(10000),
       redirect:'error',
       headers:{'x-api-key':apiKey,'user-agent':MODRINTH_UA},

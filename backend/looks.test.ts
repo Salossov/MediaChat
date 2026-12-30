@@ -229,6 +229,7 @@ describe('game looks API',()=>{
     const officialCapePng=await makePng(32,240,140,20)
     const customCapePng=await makePng(32,120,40,220)
     const skinTexUrl='http://textures.minecraft.net/texture/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const skinDownloadUrl=skinTexUrl.replace('http:', 'https:')
     const capeTexUrl='https://textures.minecraft.net/texture/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     const encodedValue=Buffer.from(JSON.stringify({
       timestamp:1700000000000,
@@ -248,7 +249,7 @@ describe('game looks API',()=>{
       if(url===`https://sessionserver.mojang.com/session/minecraft/profile/${aliceUndashed}?unsigned=false`){
         return Response.json({id:aliceUndashed,name:'Alice',properties:[{name:'textures',value:encodedValue,signature}]})
       }
-      if(url===skinTexUrl)return new Response(officialSkinPng,{headers:{'Content-Type':'image/png'}})
+      if(url===skinDownloadUrl)return new Response(officialSkinPng,{headers:{'Content-Type':'image/png'}})
       if(url===capeTexUrl)return new Response(officialCapePng,{headers:{'Content-Type':'image/png'}})
       return new Response(null,{status:404})
     },{preconnect:fetch.preconnect}))
@@ -258,7 +259,7 @@ describe('game looks API',()=>{
     expect(official).toEqual({value:encodedValue,signature})
     expect(requestedUrls).toEqual([
       `https://sessionserver.mojang.com/session/minecraft/profile/${aliceUndashed}?unsigned=false`,
-      skinTexUrl,
+      skinDownloadUrl,
       capeTexUrl
     ])
     expect(fetchSpy).toHaveBeenCalledTimes(3)
@@ -420,6 +421,7 @@ describe('game looks API',()=>{
     const carolUndashed=ids.carolProfile.replaceAll('-','')
     const legacySkin=await makePng(32,90,210,130)
     const legacyUrl='http://textures.minecraft.net/texture/cccccccccccccccccccccccccccccccc'
+    const legacyDownloadUrl=legacyUrl.replace('http:', 'https:')
     const value=Buffer.from(JSON.stringify({
       profileId:carolUndashed,
       textures:{SKIN:{url:legacyUrl}}
@@ -431,7 +433,7 @@ describe('game looks API',()=>{
       if(url.startsWith('https://sessionserver.mojang.com/')){
         return Response.json({id:carolUndashed,name:'Carol',properties:[{name:'textures',value,signature}]})
       }
-      if(url===legacyUrl)return new Response(legacySkin,{headers:{'Content-Type':'image/png'}})
+      if(url===legacyDownloadUrl)return new Response(legacySkin,{headers:{'Content-Type':'image/png'}})
       return new Response(null,{status:404})
     },{preconnect:fetch.preconnect}))
 

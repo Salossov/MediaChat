@@ -4,6 +4,7 @@ import {open} from 'node:fs/promises'
 import {basename,join} from 'node:path'
 import {actor,check,json,now,Problem,type Routes,type Store} from './core'
 import {validatePackDependencies} from './pack-dependencies'
+import {outboundFetch} from './outbound-proxy'
 import {
   isApprovedPackPrefix,
   isMediaChatJarPath,
@@ -375,7 +376,7 @@ async function downloadModrinth(url:string,expectedSha512?:string,expectedSha1?:
   const parsed=modrinthUrl(url)
   if(expectedSha512!==undefined)check(isSha512(expectedSha512),'Некорректный хеш SHA-512 Modrinth.',422)
   if(expectedSha1!==undefined)check(isSha1(expectedSha1),'Некорректный хеш SHA-1 Modrinth.',422)
-  const response=await fetch(parsed,{signal:AbortSignal.timeout(30000),redirect:'error',headers:{'user-agent':MODRINTH_UA}})
+  const response=await outboundFetch('modrinth',parsed,{signal:AbortSignal.timeout(30000),headers:{'user-agent':MODRINTH_UA}})
   check(response.ok,'Не удалось скачать файл с Modrinth.',502)
   const declared=Number(response.headers.get('content-length')||0)
   check(!declared||(Number.isSafeInteger(declared)&&declared>0&&declared<=MAX_FILE),'Файл Modrinth превышает лимит.',413)
@@ -467,7 +468,7 @@ function batchArray<T>(values:T[],size:number):T[][]{
 }
 async function modrinthPostJson<T>(endpoint:string,payload:unknown):Promise<T|null>{
   try{
-    const response=await fetch(MODRINTH_API+endpoint,{
+    const response=await outboundFetch('modrinth',MODRINTH_API+endpoint,{
       method:'POST',
       signal:AbortSignal.timeout(15000),
       redirect:'error',
@@ -483,7 +484,7 @@ async function modrinthPostJson<T>(endpoint:string,payload:unknown):Promise<T|nu
 }
 async function fetchProjectVersions(projectId:string):Promise<ModrinthVersion[]|null>{
   try{
-    const response=await fetch(
+    const response=await outboundFetch('modrinth',
       MODRINTH_API+'/project/'+encodeURIComponent(projectId)+'/version?'+
         new URLSearchParams({game_versions:JSON.stringify([TARGET_GAME]),loaders:JSON.stringify([TARGET_LOADER])}),
       {signal:AbortSignal.timeout(10000),redirect:'error',headers:{'user-agent':MODRINTH_UA}},
@@ -1301,7 +1302,7 @@ export function registerPackAdmin(s:Store,route:Routes,onReleaseChanged:(userId?
   route('GET','/api/pack/admin/search',async req=>{
     const user=requireAdmin(req);const q=new URL(req.url).searchParams.get('q')?.trim()||''
     check(q.length>=2&&q.length<=100,'Введите от 2 до 100 символов.')
-    const response=await fetch(MODRINTH_API+'/search?'+new URLSearchParams({query:q,facets:JSON.stringify([['versions:'+TARGET_GAME],['categories:'+TARGET_LOADER]]),limit:'20'}),{signal:AbortSignal.timeout(10000),redirect:'error',headers:{'user-agent':MODRINTH_UA}})
+    const response=await outboundFetch('modrinth',MODRINTH_API+'/search?'+new URLSearchParams({query:q,facets:JSON.stringify([['versions:'+TARGET_GAME],['categories:'+TARGET_LOADER]]),limit:'20'}),{signal:AbortSignal.timeout(10000),headers:{'user-agent':MODRINTH_UA}})
     check(response.ok,'Modrinth временно недоступен.',502)
     const result=await response.json() as {hits?:Array<Record<string,unknown>>}
     const hits=await mapLimit((result.hits||[]),4,async hit=>{

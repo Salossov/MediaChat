@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Feather,
   Flag,
+  Globe,
   HardDrive,
   Lock,
   Menu,
@@ -27,6 +28,7 @@ import Servers from './Servers.vue'
 import Metrics from './Metrics.vue'
 import Moderation from './Moderation.vue'
 import MinecraftRolePermissions from './MinecraftRolePermissions.vue'
+import OutboundProxyAdmin from './OutboundProxyAdmin.vue'
 
 type Look = {
   skin: string | null
@@ -84,7 +86,7 @@ type UploadLimitsPayload = {
   sharedDrive?: { quota: number; used: number }
 }
 
-type Section = 'users' | 'roles' | 'files' | 'limits' | 'reports' | 'pack' | 'servers' | 'metrics' | 'moderation'
+type Section = 'users' | 'roles' | 'files' | 'limits' | 'reports' | 'pack' | 'servers' | 'metrics' | 'moderation' | 'proxy'
 type NavItem = { id: Section; label: string; icon: Component; count?: number }
 type NavGroup = { label: string; items: NavItem[] }
 
@@ -420,6 +422,7 @@ const navGroups = computed<NavGroup[]>(() => {
         { id: 'servers', label: 'Серверы', icon: Server },
         { id: 'metrics', label: 'Мониторинг', icon: Activity },
         { id: 'pack', label: 'Сборка игры', icon: Package },
+        { id: 'proxy', label: 'Прокси', icon: Globe },
       ]
     : []
   if (infra.length) groups.push({ label: 'Инфраструктура', items: infra })
@@ -1022,6 +1025,7 @@ onBeforeUnmount(() => {
 
           <Servers v-if="active === 'servers'" />
           <Metrics v-else-if="active === 'metrics'" />
+          <OutboundProxyAdmin v-else-if="active === 'proxy' && me.isOwner" />
           <Moderation
             v-else-if="active === 'moderation'"
             :owner="me.isOwner"

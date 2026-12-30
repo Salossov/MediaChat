@@ -2,6 +2,7 @@ import sharp from 'sharp'
 import {check,json,permit,session,Store,type Routes} from './core'
 import {publishLookEvent} from './events'
 import {canonical,license} from './identity'
+import {outboundFetch} from './outbound-proxy'
 
 export const MAX_LOOK_PROFILES=64
 export const MAX_LOOK_REQUEST_BYTES=8192
@@ -265,7 +266,8 @@ async function normalizeOfficialPng(data:Uint8Array,part:'skin'|'cape'|'wings'):
 async function downloadOfficialPng(url:string|null,part:'skin'|'cape'|'wings',timeoutMs:number):Promise<Uint8Array<ArrayBuffer>|null>{
   if(!url)return null
   if(!isAllowedOfficialTextureUrl(url))throw new Error('Disallowed official texture URL')
-  const response=await fetch(url,{
+  const httpsUrl=url.startsWith('http:')?'https:'+url.slice(5):url
+  const response=await outboundFetch('mojang',httpsUrl,{
     method:'GET',
     redirect:'error',
     headers:{accept:'image/png'},
@@ -279,7 +281,7 @@ async function downloadOfficialPng(url:string|null,part:'skin'|'cape'|'wings',ti
 export async function fetchOfficialTextures(undashedUuid:string,timeoutMs=OFFICIAL_TIMEOUT_MS):Promise<OfficialLook|null>{
   const normalized=undashedUuid.toLowerCase()
   if(!UNDASHED_UUID_RE.test(normalized))return null
-  const response=await fetch(MOJANG_SESSION_PROFILE_BASE+normalized+'?unsigned=false',{
+  const response=await outboundFetch('mojang',MOJANG_SESSION_PROFILE_BASE+normalized+'?unsigned=false',{
     method:'GET',
     redirect:'error',
     headers:{accept:'application/json'},
@@ -305,7 +307,7 @@ async function fetchOfficialAssets(
   timeoutMs=OFFICIAL_TIMEOUT_MS
 ):Promise<OfficialAssets>{
   const normalized=undashedUuid.toLowerCase()
-  const response=await fetch(MOJANG_SESSION_PROFILE_BASE+normalized+'?unsigned=false',{
+  const response=await outboundFetch('mojang',MOJANG_SESSION_PROFILE_BASE+normalized+'?unsigned=false',{
     method:'GET',
     redirect:'error',
     headers:{accept:'application/json'},
