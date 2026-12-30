@@ -10,7 +10,7 @@ $version = $file.VersionInfo.FileVersion
 if ($version -cne (Get-Content -Raw "$root/desktop/version.txt").Trim() -or $Tag -cne "v$version") {
     throw 'Tag, version.txt and EXE version must match exactly.'
 }
-$sources = 'Api','Profiles','Broker','SelfUpdate' | ForEach-Object { "$root/desktop/$_.cs" }
+$sources = 'Api','Profiles','Broker','OperationProgress','SelfUpdate' | ForEach-Object { "$root/desktop/$_.cs" }
 Add-Type -Path ($sources + "$PSScriptRoot/ReleaseBundle.cs") -CompilerOptions '/define:NET'
 $pin = [IO.File]::ReadAllBytes("$root/desktop/updater-public.json")
 $publicKey = [MediaChat.ReleaseBundle]::Inspect($bytes, [version]$version, $pin)

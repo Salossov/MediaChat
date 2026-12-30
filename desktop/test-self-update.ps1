@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ($Bundle) {
     $Bundle = (Resolve-Path -LiteralPath $Bundle).Path
-    $sources = 'Api','Profiles','Broker','SelfUpdate' | ForEach-Object { "$PSScriptRoot/$_.cs" }
+    $sources = 'Api','Profiles','Broker','OperationProgress','SelfUpdate' | ForEach-Object { "$PSScriptRoot/$_.cs" }
     Add-Type -Path ($sources + "$root/ops/ReleaseBundle.cs") -CompilerOptions '/define:NET'
     $version = [version](Get-Content -Raw -LiteralPath "$PSScriptRoot/version.txt").Trim()
     $bytes = [IO.File]::ReadAllBytes($Bundle)
@@ -34,7 +34,7 @@ try {
         $ref = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
     }
     $flags = @('/nologo','/nostdlib+','/noconfig','/langversion:latest','/utf8output','/codepage:65001','/deterministic+','/optimize+','/warnaserror+')
-    foreach ($lib in 'mscorlib','System','System.Core','System.Security','System.Net.Http','System.Windows.Forms','System.Drawing','System.Runtime.Serialization','System.Xml') {
+    foreach ($lib in 'mscorlib','System','System.Core','System.Security','System.Net.Http','System.Windows.Forms','System.Drawing','System.Runtime.Serialization','System.Xml','System.IO.Compression') {
         $flags += "/reference:$ref\$lib.dll"
     }
 
@@ -438,7 +438,9 @@ internal static class SelfUpdateTestMain
     $sources = @(
         (Join-Path $PSScriptRoot 'Api.cs'),
         (Join-Path $PSScriptRoot 'Installer.cs'),
+        (Join-Path $PSScriptRoot 'OperationProgress.cs'),
         (Join-Path $PSScriptRoot 'OptionalMods.cs'),
+        (Join-Path $PSScriptRoot 'PackArchive.cs'),
         (Join-Path $PSScriptRoot 'Profiles.cs'),
         (Join-Path $PSScriptRoot 'Storage.cs')
     )
