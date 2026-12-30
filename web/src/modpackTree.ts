@@ -40,8 +40,8 @@ export type PackFolderNode<T extends PackTreeItem = PackTreeItem> = {
 }
 
 export type PackTreeRow<T extends PackTreeItem = PackTreeItem> =
-  | { type: 'folder'; key: string; node: PackFolderNode<T>; expanded: boolean; depth: number }
-  | { type: 'file'; key: string; item: T; depth: number; folderPath: string }
+  | { type: 'folder'; key: string; node: PackFolderNode<T>; expanded: boolean; depth: number; isLast: boolean; guides: boolean[] }
+  | { type: 'file'; key: string; item: T; depth: number; folderPath: string; isLast: boolean; guides: boolean[] }
 
 const PATH_COMPONENT = /^[\p{L}\p{N}_+.,()\[\]!@ -]+$/u
 const CONFIG_EXT = /\.(?:toml|json|json5|snbt|cfg|ini|properties|yml|yaml|txt|md|css)$/i
@@ -280,26 +280,41 @@ export function flattenVisibleTree<T extends PackTreeItem>(
 ): PackTreeRow<T>[] {
   const rows: PackTreeRow<T>[] = []
   const baseDepth = options.baseDepth ?? 0
-  const visit = (nodes: PackFolderNode<T>[]) => {
-    for (const node of nodes) {
+  const visit = (nodes: PackFolderNode<T>[], ancestorGuides: boolean[], parentHasFiles = false) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!
       const depth = Math.max(0, node.depth - baseDepth)
+      const isLast = i === nodes.length - 1 && !parentHasFiles
       const isExpanded = Boolean(options.forceExpandAll) || expanded.has(node.path)
-      rows.push({ type: 'folder', key: `folder:${node.path}`, node, expanded: isExpanded, depth })
+      const guides = depth > 0 ? ancestorGuides.slice(0, depth - 1) : []
+      rows.push({
+        type: 'folder',
+        key: `folder:${node.path}`,
+        node,
+        expanded: isExpanded,
+        depth,
+        isLast,
+        guides,
+      })
       if (isExpanded) {
-        visit(node.folders)
-        for (const file of node.files) {
+        const childAncestorGuides = depth > 0 ? [...guides, !isLast] : []
+        visit(node.folders, childAncestorGuides, node.files.length > 0)
+        for (let j = 0; j < node.files.length; j++) {
+          const file = node.files[j]!
           rows.push({
             type: 'file',
             key: `file:${file.id}`,
             item: file,
             depth: depth + 1,
             folderPath: node.path,
+            isLast: j === node.files.length - 1,
+            guides: childAncestorGuides,
           })
         }
       }
     }
   }
-  visit(roots)
+  visit(roots, [])
   return rows
 }
 

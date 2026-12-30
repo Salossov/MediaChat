@@ -40,10 +40,12 @@ import {
   findFolderNode,
   flattenVisibleTree,
   normalizePackPath,
+  parentFolderOf,
   providerLabel,
   resolveTrackingStatus,
   validatePackPath,
   type CurseForgeMetaSummary,
+  type PackTreeRow,
   type PlatformMatchSummary,
   type PlatformProvider,
   type TrackingStatus,
@@ -231,8 +233,9 @@ const savedVersion = ref('')
 const neoForgeDraft = ref(NEOFORGE_DEFAULT_VERSION)
 const savedNeoForge = ref(NEOFORGE_DEFAULT_VERSION)
 const activeFolder = ref('')
+const uploadFolderPath = ref('')
 const expandedFolders = ref<Set<string>>(new Set())
-const initializedRoots = ref<Set<string>>(new Set())
+const treeEl = ref<HTMLElement>()
 const versionTarget = ref<Item>()
 const versionLoading = ref(false)
 const versionData = ref<ItemVersionsResponse | null>(null)
@@ -370,23 +373,25 @@ watch([query, filter, sort], () => {
 })
 watch(remoteQuery, () => { results.value = [] })
 watch(allFileRoots, roots => {
-  const nextExpanded = new Set(expandedFolders.value)
-  let changed = false
-  for (const node of roots) {
-    if (!initializedRoots.value.has(node.path)) {
-      initializedRoots.value.add(node.path)
-      nextExpanded.add(node.path)
-      changed = true
-    }
-  }
-  if (changed) expandedFolders.value = nextExpanded
   if (activeFolder.value && !findFolderNode(roots, activeFolder.value)) {
     activeFolder.value = ''
+  }
+  if (uploadFolderPath.value && !findFolderNode(roots, uploadFolderPath.value)) {
+    uploadFolderPath.value = activeFolder.value
   }
 }, { immediate: true })
 watch(pageCount, n => {
   page.value = Math.min(page.value, n - 1)
 })
+
+const pluralFiles = (count: number) => {
+  const mod100 = count % 100
+  const mod10 = count % 10
+  if (mod100 >= 11 && mod100 <= 14) return `${count} файлов`
+  if (mod10 === 1) return `${count} файл`
+  if (mod10 >= 2 && mod10 <= 4) return `${count} файла`
+  return `${count} файлов`
+}
 
 const bytes = (value: number) => {
   if (value < 1024) return `${value} Б`
@@ -657,6 +662,7 @@ function acceptDraft(next: Draft) {
 }
 
 function toggleFolder(folderPath: string) {
+  uploadFolderPath.value = folderPath
   const next = new Set(expandedFolders.value)
   if (next.has(folderPath)) next.delete(folderPath)
   else next.add(folderPath)
@@ -673,11 +679,72 @@ function collapseAllFolders() {
 
 function openFolder(folderPath: string) {
   activeFolder.value = folderPath
+  uploadFolderPath.value = folderPath
   if (folderPath) {
     const next = new Set(expandedFolders.value)
     const parts = folderPath.split('/')
     for (let i = 1; i <= parts.length; i++) next.add(parts.slice(0, i).join('/'))
     expandedFolders.value = next
+  }
+}
+
+function focusTreeTarget(target?: HTMLElement | null) {
+  target?.focus()
+}
+
+function onTreeKeydown(event: KeyboardEvent, row: PackTreeRow<Item>) {
+  const container = treeEl.value
+  if (!container) return
+  if (row.type === 'file' && event.target !== event.currentTarget) return
+  const key = event.key
+  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'ArrowRight' && key !== 'ArrowLeft' && key !== 'Home' && key !== 'End') {
+    return
+  }
+
+  const focusables = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-row]'))
+  const current = event.currentTarget as HTMLElement
+  const index = focusables.indexOf(current)
+  if (index === -1) return
+
+  if (key === 'ArrowDown') {
+    event.preventDefault()
+    focusTreeTarget(focusables[Math.min(focusables.length - 1, index + 1)])
+    return
+  }
+  if (key === 'ArrowUp') {
+    event.preventDefault()
+    focusTreeTarget(focusables[Math.max(0, index - 1)])
+    return
+  }
+  if (key === 'Home') {
+    event.preventDefault()
+    focusTreeTarget(focusables[0])
+    return
+  }
+  if (key === 'End') {
+    event.preventDefault()
+    focusTreeTarget(focusables[focusables.length - 1])
+    return
+  }
+  if (row.type === 'folder' && key === 'ArrowRight') {
+    event.preventDefault()
+    if (!isFilteringFiles.value && !row.expanded) {
+      toggleFolder(row.node.path)
+    } else {
+      focusTreeTarget(focusables[index + 1])
+    }
+    return
+  }
+  if (key === 'ArrowLeft') {
+    event.preventDefault()
+    if (row.type === 'folder' && row.expanded && !isFilteringFiles.value) {
+      toggleFolder(row.node.path)
+      return
+    }
+    const parentPath = row.type === 'folder' ? parentFolderOf(row.node.path) : row.folderPath
+    if (!parentPath) return
+    const parentEl = focusables.find(el => el.dataset.treeFolderPath === parentPath)
+    focusTreeTarget(parentEl)
   }
 }
 
@@ -781,7 +848,7 @@ async function importArchive() {
     closeDialog()
     query.value = ''
     filter.value = 'all'
-    activeFolder.value = ''
+    openFolder('')
     page.value = 0
     if (!mods.value.length && files.value.length) tab.value = 'files'
     notice.value = typeof next.imported === 'number'
@@ -797,7 +864,7 @@ function collectPendingUploads(fileList: Array<{ file: File; relativePath?: stri
     relativePath,
     path: detectTargetPath(
       { name: file.name, relativePath: relativePath || (file as File & { webkitRelativePath?: string }).webkitRelativePath },
-      { currentFolder: tab.value === 'files' ? activeFolder.value : '', filter: filter.value },
+      { currentFolder: tab.value === 'files' ? uploadFolderPath.value : '', filter: filter.value },
     ),
   }))
 }
@@ -886,7 +953,7 @@ function previewFile(file: File) {
   pendingUploads.value = []
   uploadPrefix.value = ''
   filePath.value = detectTargetPath(file, {
-    currentFolder: tab.value === 'files' ? activeFolder.value : '',
+    currentFolder: tab.value === 'files' ? uploadFolderPath.value : '',
     filter: filter.value,
   })
   void openDialog('upload')
@@ -1618,14 +1685,14 @@ onBeforeUnmount(() => {
         >
           <FilePlus2 :size="19" aria-hidden="true" />
           <span v-if="tab === 'mods'"><strong>Добавить файл</strong> или перетащить JAR сюда</span>
-          <span v-else><strong>Добавить файл</strong> или перетащить файлы и папки{{ activeFolder ? ' в ' + activeFolder + '/' : '' }}</span>
+          <span v-else><strong>Добавить файл</strong> или перетащить файлы и папки{{ uploadFolderPath ? ' в ' + uploadFolderPath + '/' : '' }}</span>
         </button>
 
-        <div class="pack-list-head" :class="{ mods: tab === 'mods' }">
+        <div v-if="tab === 'mods'" class="pack-list-head mods">
           <span>Файл и путь</span>
-          <span>{{ tab === 'mods' ? 'Распознавание и хеш' : 'Источник и хеш' }}</span>
+          <span>Распознавание и хеш</span>
           <span>Размер</span>
-          <span v-if="tab === 'mods'">Установка</span>
+          <span>Установка</span>
           <span>Действия</span>
         </div>
 
@@ -1635,106 +1702,126 @@ onBeforeUnmount(() => {
             <span>{{ query || filter !== 'all' ? 'Ничего не найдено' : 'В сборке пока нет файлов' }}</span>
           </div>
 
-          <template v-for="row in fileTreeRows" :key="row.key">
-            <article
-              v-if="row.type === 'folder'"
-              class="pack-folder-row"
-              :style="{ '--tree-depth': row.depth }"
-            >
-              <button
-                type="button"
-                class="pack-folder-toggle"
-                :aria-expanded="isFilteringFiles ? true : row.expanded"
-                :aria-label="(row.expanded ? 'Свернуть папку ' : 'Развернуть папку ') + row.node.path"
-                @click="toggleFolder(row.node.path)"
-              >
-                <ChevronDown v-if="row.expanded || isFilteringFiles" :size="15" aria-hidden="true" />
-                <ChevronRight v-else :size="15" aria-hidden="true" />
-                <FolderOpen v-if="row.expanded || isFilteringFiles" :size="15" aria-hidden="true" />
-                <Folder v-else :size="15" aria-hidden="true" />
-                <strong :title="row.node.path">{{ row.node.name }}/</strong>
-                <span class="pack-folder-meta">{{ row.node.fileCount }} файлов</span>
-              </button>
-              <span class="pack-size">{{ bytes(row.node.totalSize) }}</span>
-              <div class="pack-file-actions">
-                <button
-                  v-if="activeFolder !== row.node.path"
-                  type="button"
-                  class="pack-button quiet small"
-                  @click="openFolder(row.node.path)"
-                >
-                  Открыть
-                </button>
-              </div>
-            </article>
+          <div v-else ref="treeEl" class="pack-tree" role="group" aria-label="Дерево файлов сборки">
+            <div class="pack-tree-head" aria-hidden="true">
+              <span>Файл и путь</span>
+              <span>Источник и хеш</span>
+              <span class="pack-size-head">Размер</span>
+              <span class="pack-actions-head">Действия</span>
+            </div>
 
-            <article
-              v-else
-              class="pack-file tree-file"
-              :style="{ '--tree-depth': row.depth }"
-            >
-              <div class="pack-file-name">
-                <span class="pack-file-icon">
-                  <FileText v-if="row.item.kind === 'config'" :size="15" aria-hidden="true" />
-                  <Layers3 v-else :size="15" aria-hidden="true" />
-                </span>
-                <div>
-                  <strong :title="row.item.path">{{ row.item.filename }}</strong>
-                  <code :title="row.item.path">{{ row.item.path }}</code>
+            <template v-for="row in fileTreeRows" :key="row.key">
+              <button
+                v-if="row.type === 'folder'"
+                type="button"
+                class="pack-folder-row"
+                :class="{ 'is-root': row.depth === 0, 'is-expanded': row.expanded || isFilteringFiles, 'is-filter-locked': isFilteringFiles }"
+                :style="{ '--tree-depth': row.depth }"
+                data-tree-row
+                :data-tree-folder-path="row.node.path"
+                :data-depth="row.depth"
+                :aria-expanded="isFilteringFiles ? true : row.expanded"
+                :aria-disabled="isFilteringFiles || undefined"
+                :aria-label="(row.expanded || isFilteringFiles ? 'Папка открыта: ' : 'Развернуть папку ') + row.node.path + ', ' + pluralFiles(row.node.fileCount) + ', ' + bytes(row.node.totalSize)"
+                @click="!isFilteringFiles && toggleFolder(row.node.path)"
+                @keydown="onTreeKeydown($event, row)"
+              >
+                <div class="pack-folder-main">
+                  <span v-if="row.depth > 0" class="pack-tree-guides" aria-hidden="true">
+                    <span v-for="(cont, gi) in row.guides" :key="gi" class="pack-tree-guide" :class="{ continue: cont }" />
+                    <span class="pack-tree-branch" :class="{ last: row.isLast }" />
+                  </span>
+                  <span class="pack-folder-chevron" aria-hidden="true">
+                    <ChevronDown v-if="row.expanded || isFilteringFiles" :size="14" />
+                    <ChevronRight v-else :size="14" />
+                  </span>
+                  <span class="pack-folder-icon" aria-hidden="true">
+                    <FolderOpen v-if="row.expanded || isFilteringFiles" :size="15" />
+                    <Folder v-else :size="15" />
+                  </span>
+                  <strong class="pack-folder-name" :title="row.node.path">{{ row.node.name }}/</strong>
+                  <span class="pack-folder-meta">{{ pluralFiles(row.node.fileCount) }}</span>
                 </div>
-              </div>
-              <div class="pack-source">
-                <a v-if="row.item.modrinthUrl || row.item.sourceUrl" :href="row.item.modrinthUrl || row.item.sourceUrl" target="_blank" rel="noopener noreferrer">
-                  {{ row.item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
-                </a>
-                <span v-else>{{ row.item.source === 'modrinth' ? 'Modrinth' : row.item.source === 'upload' ? 'Загрузка' : 'Вручную' }}</span>
-                <code :title="row.item.sha512">SHA-512 {{ row.item.sha512.slice(0, 12) }}</code>
-              </div>
-              <span class="pack-size">{{ bytes(row.item.size) }}</span>
-              <div class="pack-file-actions">
-                <button
-                  v-if="row.item.updateAvailable && confirmDeleteItemId !== row.item.id"
-                  type="button"
-                  class="pack-button small update"
-                  :disabled="busy"
-                  :title="'Обновить до ' + row.item.updateAvailable.version"
-                  @click="update(row.item)"
-                >
-                  <ArrowDownToLine :size="14" aria-hidden="true" />
-                  Обновить
-                </button>
-                <span v-else-if="confirmDeleteItemId !== row.item.id" class="pack-current">{{ row.item.modrinthUrl ? 'Зеркало' : 'На сервере' }}</span>
-                <template v-if="confirmDeleteItemId === row.item.id">
+                <span class="pack-size">{{ bytes(row.node.totalSize) }}</span>
+                <span class="pack-folder-spacer" aria-hidden="true" />
+              </button>
+
+              <article
+                v-else
+                class="pack-tree-file"
+                :style="{ '--tree-depth': row.depth }"
+                data-tree-row
+                :data-depth="row.depth"
+                tabindex="-1"
+                @keydown="onTreeKeydown($event, row)"
+              >
+                <div class="pack-file-name">
+                  <span v-if="row.depth > 0" class="pack-tree-guides" aria-hidden="true">
+                    <span v-for="(cont, gi) in row.guides" :key="gi" class="pack-tree-guide" :class="{ continue: cont }" />
+                    <span class="pack-tree-branch" :class="{ last: row.isLast }" />
+                  </span>
+                  <span class="pack-tree-file-icon" aria-hidden="true">
+                    <FileText v-if="row.item.kind === 'config'" :size="15" />
+                    <Layers3 v-else :size="15" />
+                  </span>
+                  <div class="pack-file-text">
+                    <strong :title="row.item.path">{{ row.item.filename }}</strong>
+                    <code :title="row.item.path">{{ row.item.path }}</code>
+                  </div>
+                </div>
+                <div class="pack-source">
+                  <a v-if="row.item.modrinthUrl || row.item.sourceUrl" :href="row.item.modrinthUrl || row.item.sourceUrl" target="_blank" rel="noopener noreferrer">
+                    {{ row.item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
+                  </a>
+                  <span v-else>{{ row.item.source === 'modrinth' ? 'Modrinth' : row.item.source === 'upload' ? 'Загрузка' : 'Вручную' }}</span>
+                  <code :title="row.item.sha512">SHA-512 {{ row.item.sha512.slice(0, 12) }}</code>
+                </div>
+                <span class="pack-size">{{ bytes(row.item.size) }}</span>
+                <div class="pack-file-actions">
                   <button
+                    v-if="row.item.updateAvailable && confirmDeleteItemId !== row.item.id"
                     type="button"
-                    class="pack-button small danger"
+                    class="pack-button small update"
                     :disabled="busy"
-                    @click="remove(row.item)"
+                    :title="'Обновить до ' + row.item.updateAvailable.version"
+                    @click="update(row.item)"
                   >
-                    Удалить
+                    <ArrowDownToLine :size="14" aria-hidden="true" />
+                    Обновить
                   </button>
+                  <span v-else-if="confirmDeleteItemId !== row.item.id" class="pack-current">{{ row.item.modrinthUrl ? 'Зеркало' : 'На сервере' }}</span>
+                  <template v-if="confirmDeleteItemId === row.item.id">
+                    <button
+                      type="button"
+                      class="pack-button small danger"
+                      :disabled="busy"
+                      @click="remove(row.item)"
+                    >
+                      Удалить
+                    </button>
+                    <button
+                      type="button"
+                      class="pack-button quiet small"
+                      :disabled="busy"
+                      @click="confirmDeleteItemId = ''"
+                    >
+                      Отмена
+                    </button>
+                  </template>
                   <button
+                    v-else
                     type="button"
-                    class="pack-button quiet small"
+                    class="pack-icon-button danger"
+                    :aria-label="'Удалить ' + row.item.filename"
                     :disabled="busy"
-                    @click="confirmDeleteItemId = ''"
+                    @click="confirmDeleteItemId = row.item.id"
                   >
-                    Отмена
+                    <Trash2 :size="15" />
                   </button>
-                </template>
-                <button
-                  v-else
-                  type="button"
-                  class="pack-icon-button danger"
-                  :aria-label="'Удалить ' + row.item.filename"
-                  :disabled="busy"
-                  @click="confirmDeleteItemId = row.item.id"
-                >
-                  <Trash2 :size="15" />
-                </button>
-              </div>
-            </article>
-          </template>
+                </div>
+              </article>
+            </template>
+          </div>
         </template>
 
         <template v-else>

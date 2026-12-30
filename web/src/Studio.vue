@@ -2,7 +2,7 @@
 import {ref,shallowRef,computed,watch,onMounted,onUnmounted,nextTick} from 'vue'
 import {Sticker,Plus,Type,Music2,Layers,Play,Pause,SkipBack,SkipForward,FolderOpen,Upload,Download,CloudUpload,LoaderCircle,Undo2,ChevronLeft,ChevronRight,Clapperboard,Save,FolderClock,X,SlidersHorizontal,ImagePlus,Maximize2,Menu,Scissors,Images} from 'lucide-vue-next'
 import {useSite} from './store'
-import {uploadFile,errorText,get,editorFile,type FileItem} from './api'
+import {uploadFile,errorText,editorFile} from './api'
 import {renderProject} from './render'
 import {clamp,time,round,newClip,defaults,inspect,renderData,type Asset,type Clip,type Lane} from './cut'
 import {
@@ -22,15 +22,22 @@ import MovieMonitor from './MovieMonitor.vue'
 import CutTracks from './CutTracks.vue'
 import Converter from './Converter.vue'
 import FrameTools from './FrameTools.vue'
+import DriveFilePicker from './DriveFilePicker.vue'
+import type {DrivePickerAccept,DrivePickerFile} from './drivePicker'
 import './cut.css'
 const props=defineProps<{source?:File}>()
 const emit=defineEmits<{saved:[id:string]}>()
 const site=useSite()
 const quick=ref(!!props.source?.type.startsWith('image/'))
 const quickFile=shallowRef<File|undefined>(quick.value?props.source:undefined)
-const input=ref<HTMLInputElement>(),disk=ref<HTMLDialogElement>(),delivery=ref<HTMLDialogElement>()
-const diskFiles=ref<FileItem[]>([]),diskSearch=ref('')
-const matchingFiles=computed(()=>diskFiles.value.filter(f=>f.name.toLowerCase().includes(diskSearch.value.toLowerCase())))
+const input=ref<HTMLInputElement>(),delivery=ref<HTMLDialogElement>()
+const driveOpen=ref(false),driveBusy=ref(false),driveError=ref('')
+const STUDIO_DRIVE_ACCEPT:DrivePickerAccept={
+  mimePrefixes:['video/','image/','audio/'],
+  extensions:['mp4','mov','webm','mkv','avi','m4v','png','jpg','jpeg','webp','avif','apng','mp3','wav','m4a','ogg','flac','aac'],
+  maxBytes:64*1024*1024,
+  hint:'Видео, изображения и аудио · до 64 МиБ. Файл остается приватным.',
+}
 const assets=shallowRef<Asset[]>([])
 const items=ref<Clip[]>([])
 const selected=ref(''),head=ref(0),playing=ref(false)
@@ -228,17 +235,19 @@ function incoming(e:Event){
   const el=e.target as HTMLInputElement
   void load(Array.from(el.files??[]));el.value=''
 }
-async function showDisk(){
-  pause();diskSearch.value='';error.value=''
-  try{
-    const data=await get<{files:FileItem[]}>('/api/drive')
-    diskFiles.value=data.files.filter(f=>!(f as FileItem&{trashedAt?:string}).trashedAt&&/^(video|image|audio)\//.test(f.mime))
-    disk.value?.showModal()
-  }catch(e){error.value=errorText(e)}
+function showDisk(){
+  pause();error.value='';driveError.value=''
+  driveOpen.value=true
 }
-async function fromDisk(f:FileItem){
-  disk.value?.close()
-  try{await load([await editorFile(f)])}catch(e){error.value=errorText(e)}
+async function fromDisk(f:DrivePickerFile){
+  if(driveBusy.value)return
+  driveBusy.value=true;driveError.value=''
+  try{
+    const file=await editorFile(f,{maxBytes:64*1024*1024})
+    driveOpen.value=false
+    await load([file])
+  }catch(e){driveError.value=errorText(e)}
+  finally{driveBusy.value=false}
 }
 async function render(){
   if(!hasPicture.value||busy.value)return
@@ -312,7 +321,7 @@ async function localDraft(open:boolean){
   finally{busy.value=''}
 }
 function keys(e:KeyboardEvent){
-  if(e.defaultPrevented||e.isComposing||quick.value||delivery.value?.open||disk.value?.open)return
+  if(e.defaultPrevented||e.isComposing||quick.value||delivery.value?.open||driveOpen.value)return
   if(e.key==='Escape'&&sheet.value){e.preventDefault();closeSheet();return}
   const target=e.target as HTMLElement
   if(busy.value||target?.closest('input,textarea,select,[contenteditable]'))return
@@ -368,7 +377,7 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       <input hidden ref="input" type="file" multiple aria-label="Медиа для монтажа" accept=".mp4,.mov,.webm,.mkv,.avi,.m4v,.png,.jpg,.jpeg,.webp,.avif,.mp3,.wav,.m4a,.ogg,.flac,.aac" @change="incoming">
       <div class="cut-imports">
         <button class="cut-import" :disabled="!!busy" @click="input?.click()"><Plus/>Импорт медиа</button>
-        <button v-if="site.user" class="cut-import" title="Добавить с диска MediaChat" :disabled="!!busy" @click="showDisk"><FolderOpen/>С диска MediaChat</button>
+        <button v-if="site.user" class="cut-import" data-action="pick-drive-file" title="Добавить с диска MediaChat" :disabled="!!busy" @click="showDisk"><FolderOpen/>С диска MediaChat</button>
       </div>
       <div class="cut-library">
         <p v-if="!assets.length" class="cut-empty-list">Перетащите видео, фото или звук в редактор.</p>
@@ -467,12 +476,17 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       <input ref="soundInput" hidden type="file" aria-label="Звук для монтажа" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac" multiple @change="incoming">
     </div>
     <div v-if="error&&!delivery?.open" class="cut-warning" role="alert">{{error}}<button @click="error=''"><X/></button></div>
-    <dialog ref="disk" class="cut-dialog" aria-labelledby="cut-disk-heading">
-      <div class="cut-bar"><strong id="cut-disk-heading">Диск MediaChat</strong><div class="cut-flex"/><button title="Закрыть" @click="disk?.close()"><X/></button></div>
-      <input v-model="diskSearch" type="search" placeholder="Поиск по имени" aria-label="Поиск медиа по имени" autofocus>
-      <p v-if="!matchingFiles.length" role="status">{{diskSearch.trim()?'Файлы не найдены.':'Доступных медиафайлов нет.'}}</p>
-      <button class="cut-file" v-for="f in matchingFiles" :key="f.id" @click="fromDisk(f)"><Plus/>{{f.name}}</button>
-    </dialog>
+    <DriveFilePicker
+      v-if="site.user"
+      v-model:open="driveOpen"
+      title="Добавить медиа с диска MediaChat"
+      confirm-label="Добавить"
+      :accept="STUDIO_DRIVE_ACCEPT"
+      :busy="driveBusy"
+      :error="driveError"
+      @select="fromDisk"
+      @update:open="!$event&&(driveError='')"
+    />
     <dialog @close="delivery?.querySelector('video')?.pause()" ref="delivery" class="cut-dialog" @cancel="busy&&$event.preventDefault()">
       <div class="cut-bar"><strong>Экспорт видео</strong><div class="cut-flex"/><button title="Закрыть" :disabled="!!busy" @click="delivery?.close()"><X/></button></div>
       <div class="cut-fields">

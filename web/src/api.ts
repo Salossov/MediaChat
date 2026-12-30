@@ -132,10 +132,32 @@ export async function lookImage(path: string) {
   return createImageBitmap(await (await request(url)).blob())
 }
 
-export async function editorFile(item: FileItem) {
+export interface EditorFileOptions {
+  maxBytes?: number
+  allowedMimes?: readonly string[]
+}
+
+export function isEditorContentPath(pathname: string) {
+  return /^\/api\/(content|shared-drive\/files)\/[^/]+$/.test(pathname)
+}
+
+export async function editorFile(item: FileItem, options?: EditorFileOptions) {
   const url = siteUrl(item.url)
-  if (!url || !new URL(url).pathname.startsWith('/api/content/')) throw new Error('Недопустимый адрес файла.')
-  if (item.size > 64 * 1024 ** 2) throw new Error('Для редактора нужен файл до 64 МиБ.')
+  const parsed = url ? new URL(url) : null
+  if (!url || !parsed || !isEditorContentPath(parsed.pathname) || parsed.search || parsed.hash) {
+    throw new Error('Недопустимый адрес файла.')
+  }
+  const maxBytes = options?.maxBytes ?? 64 * 1024 ** 2
+  if (item.size > maxBytes) {
+    const limit = maxBytes % (1024 * 1024) === 0 ? `${maxBytes / (1024 * 1024)} МиБ` : `${Math.ceil(maxBytes / 1024)} КиБ`
+    throw new Error(`Нужен файл до ${limit}.`)
+  }
+  if (options?.allowedMimes?.length) {
+    const mime = (item.mime || '').toLowerCase()
+    if (!options.allowedMimes.some(entry => entry.toLowerCase() === mime)) {
+      throw new Error('Неподдерживаемый формат файла.')
+    }
+  }
   return new File([await (await request(url)).blob()], item.name, {type:item.mime})
 }
 

@@ -42,9 +42,51 @@ describe('modpackTree', () => {
       'folder:shaderpacks',
     ])
 
+    // Root folders have depth 0 and no branch guides
+    expect(collapsedRows[0]).toMatchObject({ depth: 0, guides: [] })
+    // config/create is followed by sibling file config/archive.toml, so isLast is false
+    expect(collapsedRows[1]).toMatchObject({ depth: 1, guides: [], isLast: false })
+    // config/archive.toml is the last entry inside config
+    expect(collapsedRows[2]).toMatchObject({ depth: 1, guides: [], isLast: true })
+
+    // Expanding config/create adds ancestor continuation guide for its child file
+    const deepRows = flattenVisibleTree(tree, new Set(['config', 'config/create']))
+    const clientRow = deepRows.find(row => row.key === 'file:2')
+    expect(clientRow).toMatchObject({ depth: 2, guides: [true], isLast: true })
+
+    // Scoped flattening under config/create keeps depth relative to baseDepth
+    const scopedRows = flattenVisibleTree([config.folders[0]!], new Set(['config/create']), { baseDepth: 1 })
+    expect(scopedRows.map(row => ({ key: row.key, depth: row.depth, guides: row.guides, isLast: row.isLast }))).toEqual([
+      { key: 'folder:config/create', depth: 0, guides: [], isLast: true },
+      { key: 'file:2', depth: 1, guides: [], isLast: true },
+    ])
+
+    // Default collapsed state shows only canonical root folders (no config files as siblings)
+    const rootsOnly = flattenVisibleTree(tree, new Set())
+    expect(rootsOnly.map(row => row.key)).toEqual([
+      'folder:config',
+      'folder:kubejs',
+      'folder:tacz',
+      'folder:shaderpacks',
+    ])
+
     const expandedSearch = flattenVisibleTree(tree, new Set(), { forceExpandAll: true })
     expect(expandedSearch.some(row => row.key === 'file:2')).toBe(true)
     expect(expandedSearch.some(row => row.key === 'file:4')).toBe(true)
+  })
+
+  it('keeps backslash config paths nested under config and preserves other canonical roots', () => {
+    const mixed = [
+      { id: 'c1', path: 'config\\sodium-options.json', filename: 'sodium-options.json', size: 10, updatedAt: '2026-01-01T00:00:00Z' },
+      { id: 'c2', path: 'config\\jei\\jei-client.ini', filename: 'jei-client.ini', size: 20, updatedAt: '2026-01-01T00:00:00Z' },
+      { id: 'd1', path: 'defaultconfigs/forge-server.toml', filename: 'forge-server.toml', size: 30, updatedAt: '2026-01-01T00:00:00Z' },
+      { id: 'r1', path: 'resourcepacks/Faithful.zip', filename: 'Faithful.zip', size: 40, updatedAt: '2026-01-01T00:00:00Z' },
+    ]
+    const tree = buildFolderTree(mixed)
+    expect(tree.map(node => node.name)).toEqual(['config', 'defaultconfigs', 'resourcepacks'])
+    expect(tree[0]!.fileCount).toBe(2)
+    expect(tree[0]!.folders.map(node => node.path)).toEqual(['config/jei'])
+    expect(tree[0]!.files.map(file => file.filename)).toEqual(['sodium-options.json'])
   })
 
   it('preserves hierarchical paths for resource, config, kubejs, and tacz uploads', () => {

@@ -5,7 +5,9 @@ import './editor.css'
 import Timeline from './Timeline.vue'
 import FrameTools from './FrameTools.vue'
 import { useSite } from './store'
-import { errorText, uploadFile } from './api'
+import { errorText, editorFile, uploadFile } from './api'
+import DriveFilePicker from './DriveFilePicker.vue'
+import type { DrivePickerAccept, DrivePickerFile } from './drivePicker'
 import {
   ASPECT_PRESETS,
   EMOTE_LIMITS,
@@ -75,6 +77,15 @@ const error = ref('')
 const over = ref(false)
 const saving = ref(false)
 const saved = ref(false)
+const driveOpen = ref(false)
+const driveBusy = ref(false)
+const driveError = ref('')
+const CONVERTER_DRIVE_ACCEPT: DrivePickerAccept = {
+  mimes: ['image/png', 'image/apng', 'image/webp', 'image/avif', 'image/jpeg', 'video/mp4', 'video/x-matroska', 'video/x-msvideo'],
+  extensions: ['avif', 'webp', 'png', 'apng', 'jpg', 'jpeg', 'mp4', 'mkv', 'avi'],
+  maxBytes: 64 * 1024 * 1024,
+  hint: 'PNG, APNG, WebP, AVIF, JPEG, MP4, MKV, AVI · до 64 МиБ. Файл остается приватным.',
+}
 
 const playhead = ref(0)
 const playing = ref(false)
@@ -517,6 +528,27 @@ function select(e: Event) {
   target.value = ''
 }
 
+function openDrivePicker() {
+  if (locked.value || !site.user) return
+  driveError.value = ''
+  driveOpen.value = true
+}
+
+async function selectFromDrive(item: DrivePickerFile) {
+  if (driveBusy.value || locked.value) return
+  driveBusy.value = true
+  driveError.value = ''
+  try {
+    const loaded = await editorFile(item, { maxBytes: 64 * 1024 * 1024 })
+    driveOpen.value = false
+    await load(loaded)
+  } catch (cause) {
+    driveError.value = errorText(cause)
+  } finally {
+    driveBusy.value = false
+  }
+}
+
 async function load(source?: File) {
   over.value = false
   if (!source || saving.value) return
@@ -677,7 +709,10 @@ async function saveCopy() {
           <small v-if="info">{{ info.width }} × {{ info.height }} · {{ bytes(file.size) }}{{ duration ? ' · ' + duration.toFixed(2) + ' с' : '' }}</small>
         </div>
         <button v-if="status" class="secondary" @click="reset">Отменить</button>
-        <button v-else class="secondary" :disabled="saving" @click="input?.click()"><RefreshCw :size="15" />Заменить</button>
+        <div v-else class="row" style="gap:6px;flex-wrap:wrap">
+          <button v-if="site.user" type="button" class="secondary" data-action="pick-drive-file" :disabled="saving" @click="openDrivePicker"><FolderOpen :size="15" />С диска</button>
+          <button class="secondary" :disabled="saving" @click="input?.click()"><RefreshCw :size="15" />Заменить</button>
+        </div>
       </div>
       <div class="artboard" :class="{ over, blank: !file }" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="load($event.dataTransfer?.files[0])">
         <div class="board" :style="boardStyle">
@@ -719,7 +754,7 @@ async function saveCopy() {
         <FrameTools v-if="!duration" :disabled="locked" :flipped="opts.flip" v-on="frameActions" />
       </div>
       <button v-if="result" class="link text-sm" :disabled="saving" @click="clear(); error = ''"><Undo2 :size="16" />Вернуться к редактированию</button>
-      <button v-if="!file && site.user" class="link" @click="site.page = 'files'"><FolderOpen :size="18" />Открыть с диска MediaChat</button>
+      <button v-if="!file && site.user" type="button" class="link" data-action="pick-drive-file" @click="openDrivePicker"><FolderOpen :size="18" />Открыть с диска MediaChat</button>
       <span class="error" role="alert">{{ error }}</span>
     </section>
 
@@ -882,5 +917,16 @@ async function saveCopy() {
       <button v-else class="primary encode" data-action="encode" :disabled="!info || tooBig" @click="convert">Конвертировать<ArrowRight :size="19" /></button>
       <small class="work-hint"><ShieldCheck :size="16" />Обработка в браузере{{ site.user ? '. В хранилище попадет только сохраненная копия.' : '. Файл остается на устройстве.' }}</small>
     </fieldset>
+    <DriveFilePicker
+      v-if="site.user"
+      v-model:open="driveOpen"
+      title="Открыть файл с диска MediaChat"
+      confirm-label="Открыть"
+      :accept="CONVERTER_DRIVE_ACCEPT"
+      :busy="driveBusy"
+      :error="driveError"
+      @select="selectFromDrive"
+      @update:open="!$event && (driveError = '')"
+    />
   </div>
 </template>

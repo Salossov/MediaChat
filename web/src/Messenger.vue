@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown,
   ChevronLeft,
+  FolderOpen,
   Globe,
   ImagePlus,
   Link2,
@@ -27,7 +28,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import './messenger.css'
-import { ApiError, errorText } from './api'
+import { ApiError, editorFile, errorText } from './api'
 import { useSite } from './store'
 import {
   chatImageUrl,
@@ -46,6 +47,8 @@ import { useMessenger } from './messengerState'
 import MessengerAvatar from './MessengerAvatar.vue'
 import MessengerAttachment from './MessengerAttachment.vue'
 import MessengerDialogs from './MessengerDialogs.vue'
+import DriveFilePicker from './DriveFilePicker.vue'
+import type { DrivePickerAccept, DrivePickerFile } from './drivePicker'
 
 type StagedAttachment =
   | { kind: 'image'; mediaId: string; name: string; size: number; url: string }
@@ -69,6 +72,7 @@ interface TextSegment {
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const ALLOWED_IMAGE_LIST = Array.from(ALLOWED_IMAGE_TYPES)
 const MAX_INLINE_EMOJIS = 24
 const MENTION_TOKEN_RE = /@([A-Za-z0-9_]{3,16})/g
 
@@ -134,6 +138,15 @@ const mobileView = ref<'list' | 'chat'>('list')
 const channelQuery = ref('')
 const composerError = ref('')
 const uploading = ref(false)
+const drivePickerOpen = ref(false)
+const drivePickerBusy = ref(false)
+const drivePickerError = ref('')
+const driveTargetChannelId = ref<string | null>(null)
+const chatDriveAccept = computed<DrivePickerAccept>(() => ({
+  mimes: ALLOWED_IMAGE_LIST,
+  maxBytes: chatMediaMaxBytes.value,
+  hint: `PNG, JPEG, WebP или GIF до ${formatLimit(chatMediaMaxBytes.value)}.`,
+}))
 const fileInput = ref<HTMLInputElement>()
 const composerInput = ref<HTMLTextAreaElement>()
 const scroller = ref<HTMLElement>()
@@ -746,21 +759,16 @@ function triggerFilePick() {
   fileInput.value?.click()
 }
 
-async function onFileSelected(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  const chId = messenger.activeChannelId.value
-  if (!file || !chId) return
+async function stageImageFile(file: File, chId: string): Promise<boolean> {
   composerError.value = ''
 
   if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
     composerError.value = 'Поддерживаются только изображения PNG, JPEG, WebP и GIF.'
-    return
+    return false
   }
   if (file.size > chatMediaMaxBytes.value) {
     composerError.value = `Размер изображения не должен превышать ${formatLimit(chatMediaMaxBytes.value)}.`
-    return
+    return false
   }
 
   const prev = stagedByChannel.value[chId]
@@ -780,13 +788,58 @@ async function onFileSelected(event: Event) {
         url: chatImageUrl(uploaded.id),
       },
     }
+    return true
   } catch (err) {
     composerError.value = errorText(err)
     if (err instanceof ApiError && err.status === 413) {
       void messenger.refresh()
     }
+    return false
   } finally {
     uploading.value = false
+  }
+}
+
+async function onFileSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const chId = messenger.activeChannelId.value
+  if (!file || !chId) return
+  await stageImageFile(file, chId)
+}
+
+function openDrivePicker() {
+  const chId = messenger.activeChannelId.value
+  if (!chId || !site.user || composerDisabled.value || uploading.value) return
+  driveTargetChannelId.value = chId
+  drivePickerError.value = ''
+  packPopoverOpen.value = false
+  closeMention()
+  drivePickerOpen.value = true
+}
+
+async function onDriveFileSelected(item: DrivePickerFile) {
+  const chId = driveTargetChannelId.value ?? messenger.activeChannelId.value
+  if (!chId || drivePickerBusy.value || uploading.value) return
+  drivePickerBusy.value = true
+  drivePickerError.value = ''
+  try {
+    const file = await editorFile(item, {
+      maxBytes: chatMediaMaxBytes.value,
+      allowedMimes: ALLOWED_IMAGE_LIST,
+    })
+    const ok = await stageImageFile(file, chId)
+    if (ok) {
+      drivePickerOpen.value = false
+      driveTargetChannelId.value = null
+    } else if (composerError.value) {
+      drivePickerError.value = composerError.value
+    }
+  } catch (err) {
+    drivePickerError.value = errorText(err)
+  } finally {
+    drivePickerBusy.value = false
   }
 }
 
@@ -1658,6 +1711,18 @@ onBeforeUnmount(() => {
                   <ImagePlus :size="18" aria-hidden="true" />
                 </button>
                 <button
+                  v-if="site.user"
+                  type="button"
+                  class="msg-btn-icon"
+                  data-action="pick-drive-file"
+                  :disabled="composerDisabled || uploading"
+                  aria-label="Выбрать изображение с диска MediaChat"
+                  :title="'С диска MediaChat (PNG, JPEG, WebP, GIF до ' + formatLimit(chatMediaMaxBytes) + ')'"
+                  @click="openDrivePicker"
+                >
+                  <FolderOpen :size="18" aria-hidden="true" />
+                </button>
+                <button
                   type="button"
                   class="msg-btn-icon"
                   :disabled="composerDisabled"
@@ -1738,6 +1803,18 @@ onBeforeUnmount(() => {
       @reject-request="handleRejectRequest"
       @remove-member="handleRemoveMember"
       @leave-group="handleLeaveGroup"
+    />
+
+    <DriveFilePicker
+      v-if="site.user"
+      v-model:open="drivePickerOpen"
+      title="Выбрать изображение с диска"
+      confirm-label="Прикрепить"
+      :accept="chatDriveAccept"
+      :busy="drivePickerBusy"
+      :error="drivePickerError"
+      @select="onDriveFileSelected"
+      @update:open="!$event && (drivePickerError = '', driveTargetChannelId = null)"
     />
   </section>
 </template>
