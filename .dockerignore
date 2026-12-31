@@ -39,6 +39,7 @@ ops/*
 **/.env
 **/.env.*
 build/*
+!build/web/
 !build/MediaChat.exe
 !build/libs/
 build/libs/*

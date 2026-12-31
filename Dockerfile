@@ -1,9 +1,16 @@
+ARG WEB_STAGE=web-build
+
 FROM node:24-alpine AS web-build
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
+
+FROM scratch AS web-prebuilt
+COPY build/web/ /src/web/
+
+FROM ${WEB_STAGE} AS web-assets
 
 FROM alpine:3.24 AS avif-build
 RUN apk add --no-cache build-base dav1d-dev libvpx-dev nasm pkgconf xz
@@ -40,9 +47,9 @@ COPY backend/*.ts backend/schema.sql backend/package.json ./
 COPY LICENSE /app/LICENSE
 COPY desktop/updater-public.json /app/desktop/updater-public.json
 COPY desktop/version.txt /app/desktop/version.txt
-COPY --from=web-build /src/web/index.html /app/web/index.html
-COPY --from=web-build /src/web/generated/ /app/web/generated/
-COPY --from=web-build /src/web/src/OFL.txt /app/web/src/OFL.txt
+COPY --from=web-assets /src/web/index.html /app/web/index.html
+COPY --from=web-assets /src/web/generated/ /app/web/generated/
+COPY --from=web-assets /src/web/src/OFL.txt /app/web/src/OFL.txt
 COPY build/MediaChat.exe /app/build/MediaChat.exe
 COPY build/libs/mediachat.jar /app/build/libs/mediachat.jar
 RUN mkdir -p /var/lib/mediachat && chown -R bun:bun /var/lib/mediachat
