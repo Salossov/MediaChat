@@ -57,6 +57,8 @@ export const useSite = defineStore('site',()=>{
   const locale=ref<Locale>(loadLocale())
   const theme=ref<Theme>(loadTheme())
   const messengerView=ref<MessengerView>('chats')
+  const chatTarget=ref<{channelId:string;messageId:string|null;nonce:number}|null>(null)
+  let chatTargetSeq=0
   const day=computed({
     get:()=>theme.value==='light',
     set:(value:boolean)=>{theme.value=value?'light':'dark'}
@@ -102,6 +104,15 @@ export const useSite = defineStore('site',()=>{
     return ''
   }
   function can(permission:string){return user.value?.permissions.includes(permission)??false}
+  function openChat(channelId:string,messageId:string|null=null){
+    if(!channelId)return
+    messengerView.value='chats'
+    page.value='messenger'
+    chatTarget.value={channelId,messageId,nonce:++chatTargetSeq}
+  }
+  function clearChatTarget(nonce:number){
+    if(chatTarget.value?.nonce===nonce)chatTarget.value=null
+  }
   function updateUser(profile:User){
     if(user.value?.id!==profile.id)return
     const changed=lookSignature(user.value)!==lookSignature(profile)
@@ -365,7 +376,7 @@ export const useSite = defineStore('site',()=>{
     page.value='login'
   }
   return {
-    online,accounts,account,page,locale,theme,day,t,setLocale,setTheme,toggleTheme,toggleLocale,messengerView,toast,note,open,openOnline,conflict,user,config,loading,startupError,callbackError,configError,
+    online,accounts,account,page,locale,theme,day,t,setLocale,setTheme,toggleTheme,toggleLocale,messengerView,chatTarget,openChat,clearChatTarget,toast,note,open,openOnline,conflict,user,config,loading,startupError,callbackError,configError,
     microsoftRegistration,deviceCode,device,deviceError,deviceLoading,lookError,lookLoading,lookRefreshing,can,updateUser,
     restoreLook,refreshLook,saveLook,dismissDevice,loadDevice,approveDevice,loadConfig,loadSession,init,microsoft,authenticate,signOut
   }

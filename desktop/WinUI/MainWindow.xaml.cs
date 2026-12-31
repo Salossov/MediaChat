@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
     private const int ConnectHeight = 196;
     private const int SignInHeight = 244;
     private const int PendingLoginHeight = 300;
+    private const int UpdateFeedbackHeight = 60;
 
     private SettingsWindow settings;
     private bool loginStartedHere;
@@ -166,9 +167,11 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(Address, string.IsNullOrWhiteSpace(Address.Text) ? null : Address.Text);
 
     private int DesiredHeight() =>
-        Controller.IsAuthenticated ? (Controller.HasProgress ? AccountBusyHeight : AccountHeight) :
+        (Controller.IsAuthenticated ? (Controller.HasProgress ? AccountBusyHeight : AccountHeight) + 52 +
+            (PrimaryPlayDetail.Visibility == Visibility.Visible ? 36 : 0) :
         loginStartedHere ? PendingLoginHeight :
-        MatchesVerifiedAddress ? SignInHeight : ConnectHeight;
+        MatchesVerifiedAddress ? SignInHeight : ConnectHeight) +
+        (UpdateFeedback.Visibility == Visibility.Visible ? UpdateFeedbackHeight : 0);
 
     private void FitStage(bool center = false, bool force = false)
     {
@@ -215,6 +218,7 @@ public sealed partial class MainWindow : Window
                     OperationStatusText.Text = Controller.Status;
                     Announce(OperationStatusText);
                 }
+                RefreshPrimaryAction();
                 break;
             case nameof(DesktopController.IsBusy):
             case nameof(DesktopController.HasProgress):
@@ -224,6 +228,12 @@ public sealed partial class MainWindow : Window
             case nameof(DesktopController.ServerReady):
             case nameof(DesktopController.IsAuthenticated):
             case nameof(DesktopController.CanApplyOrigin):
+            case nameof(DesktopController.HasPackUpdate):
+            case nameof(DesktopController.HasMediaChatUpdate):
+            case nameof(DesktopController.HasAppUpdate):
+            case nameof(DesktopController.PrimaryAction):
+            case nameof(DesktopController.IsLoaderMismatch):
+            case nameof(DesktopController.PackFailure):
                 RefreshVisibleState();
                 break;
             case nameof(DesktopController.ConnectionStatus):
@@ -232,6 +242,7 @@ public sealed partial class MainWindow : Window
                 break;
             case nameof(DesktopController.IsGameRunning):
                 RefreshGameRunning();
+                RefreshPrimaryAction();
                 Announce(GameRunningIndicator);
                 break;
         }
@@ -249,6 +260,15 @@ public sealed partial class MainWindow : Window
         if (signedIn) loginStartedHere = false;
         Onboarding.Visibility = signedIn ? Visibility.Collapsed : Visibility.Visible;
         AccountCard.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        PrimaryPlayAction.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        RefreshPrimaryAction();
+        var showPackUpdate = signedIn && Controller.HasPackUpdate;
+        var showMediaChatUpdate = signedIn && Controller.HasMediaChatUpdate;
+        PackUpdateLink.Visibility = showPackUpdate ? Visibility.Visible : Visibility.Collapsed;
+        MediaChatUpdateLink.Visibility = showMediaChatUpdate ? Visibility.Visible : Visibility.Collapsed;
+        AppUpdateLink.Visibility = Controller.HasAppUpdate ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFeedback.Visibility = showPackUpdate || showMediaChatUpdate || Controller.HasAppUpdate
+            ? Visibility.Visible : Visibility.Collapsed;
         SignIn.Visibility = MatchesVerifiedAddress ? Visibility.Visible : Visibility.Collapsed;
         SignInFeedback.Visibility = loginStartedHere ? Visibility.Visible : Visibility.Collapsed;
         var busy = loginPendingHere && Controller.IsBusy;
@@ -273,6 +293,31 @@ public sealed partial class MainWindow : Window
 
     private void RefreshGameRunning() =>
         GameRunningIndicator.Visibility = Controller.IsGameRunning ? Visibility.Visible : Visibility.Collapsed;
+
+    private void RefreshPrimaryAction()
+    {
+        PrimaryPlayAction.IsEnabled = Controller.IsReady && !Controller.IsGameRunning;
+        var detail = Controller.PackFailure;
+        if (string.IsNullOrEmpty(detail) && Controller.IsLoaderMismatch) detail = Controller.LoaderNoticeTitle;
+        PrimaryPlayDetail.Text = detail;
+        ToolTipService.SetToolTip(PrimaryPlayDetail, detail);
+        PrimaryPlayDetail.Visibility = Controller.IsAuthenticated && !string.IsNullOrEmpty(detail)
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void ActivatePlayAction(object sender, RoutedEventArgs args)
+    {
+        switch (Controller.PrimaryAction)
+        {
+            case "Играть": await Controller.PlayAsync(); break;
+            case "Восстановить сборку": await Controller.InstallAsync(repairMissing: true); break;
+            case "Продолжить загрузку":
+            case "Установить сборку":
+            case "Обновить сборку": await Controller.InstallAsync(); break;
+            case "Выбрать лаунчер": ShowSettings("launcher"); break;
+            case "Выбрать сборку": ShowSettings("build"); break;
+        }
+    }
 
     private void RefreshConnectionState()
     {
@@ -332,12 +377,17 @@ public sealed partial class MainWindow : Window
 
     private void Cancel(object sender, RoutedEventArgs args) => Controller.Cancel();
     private void OpenSettings(object sender, RoutedEventArgs args) => ShowSettings();
+    private void OpenUpdateSettings(object sender, RoutedEventArgs args)
+    {
+        if (sender is HyperlinkButton { Tag: string section }) ShowSettings(section);
+    }
 
-    internal void ShowSettings()
+    internal void ShowSettings(string updateSection = null)
     {
         if (settings != null)
         {
             settings.Restore();
+            if (updateSection != null) settings.ShowUpdate(updateSection);
             return;
         }
         if (!Controller.IsReady) return;
@@ -352,6 +402,7 @@ public sealed partial class MainWindow : Window
         };
         current.Root.Loaded += (_, _) => MarkSettingsOpen();
         current.Activate();
+        if (updateSection != null) current.ShowUpdate(updateSection);
         MarkSettingsOpen();
 
         void MarkSettingsOpen()

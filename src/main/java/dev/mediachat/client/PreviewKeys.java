@@ -6,13 +6,15 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.StringWidget;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -38,7 +40,6 @@ public final class PreviewKeys {
     private static long lastCommandKeyNanos;
     private static WeakReference<PauseScreen> pauseScreenRef = new WeakReference<>(null);
     private static WeakReference<Button> pauseChatButtonRef = new WeakReference<>(null);
-    private static WeakReference<StringWidget> pauseStatusRef = new WeakReference<>(null);
     private static ChatConnectionStatus.StatusInfo lastPauseStatus;
 
     @SubscribeEvent
@@ -129,19 +130,16 @@ public final class PreviewKeys {
     public static void onMenu(ScreenEvent.Init.Post event) {
         var font = Minecraft.getInstance().font;
         if (event.getScreen() instanceof TitleScreen menu) {
-            Component label = Component.literal(profile.signedIn ? profile.name : "Войти в MediaChat");
-            int width = Math.max(108, font.width(label) + 16);
-            event.addListener(Button.builder(label, button ->
-                    Minecraft.getInstance().setScreen(new AccountPreview(menu, profile)))
-                    .bounds(menu.width - width - 6, 6, width, 20).build());
+            event.addListener(new AccountButton(menu.width, false, () ->
+                    Minecraft.getInstance().setScreen(new AccountPreview(menu, profile))));
         } else if (event.getScreen() instanceof PauseScreen menu) {
             Component chatLabel = Component.literal("Чат MediaChat");
-            Component settingsLabel = Component.translatable("screen.mediachat.settings");
-            int maxWidth = Math.max(88, menu.width - 12);
-            int width = Math.min(maxWidth, Math.max(120, Math.max(font.width(chatLabel), font.width(settingsLabel)) + 16));
+            int width = Math.min(menu.width - 12, Math.max(120, font.width(chatLabel) + 16));
             int x = menu.width - width - 6;
             ChatConnectionStatus.StatusInfo info = ChatConnectionStatus.current();
 
+            event.addListener(new AccountButton(menu.width, true, () ->
+                    Minecraft.getInstance().setScreen(new AccountPreview(menu, profile))));
             Button chatButton = Button.builder(chatLabel, button -> {
                 var client = Minecraft.getInstance();
                 if (ChatNetwork.available()) {
@@ -150,29 +148,67 @@ public final class PreviewKeys {
                     showUnavailableHint(client, "pause_menu");
                     client.setScreen(null);
                 }
-            }).bounds(x, 6, width, 20).tooltip(Tooltip.create(Component.literal(info.message()))).build();
+            }).bounds(x, 28, width, 20).tooltip(Tooltip.create(Component.literal(info.message()))).build();
             event.addListener(chatButton);
-
-            event.addListener(Button.builder(settingsLabel, button ->
-                    Minecraft.getInstance().setScreen(new ChatSettingsScreen(menu)))
-                    .bounds(x, 28, width, 20).build());
-
-            Component statusText = statusComponent(info);
-            int statusWidth = Math.min(maxWidth, Math.max(width, font.width(statusText)));
-            StringWidget statusWidget = new StringWidget(
-                    menu.width - statusWidth - 6, 51, statusWidth, 10, statusText, font).alignRight();
-            event.addListener(statusWidget);
 
             pauseScreenRef = new WeakReference<>(menu);
             pauseChatButtonRef = new WeakReference<>(chatButton);
-            pauseStatusRef = new WeakReference<>(statusWidget);
             lastPauseStatus = info;
+        } else if (event.getScreen() instanceof JoinMultiplayerScreen menu) {
+            TrustedServerList.addMissing(menu);
         }
     }
 
-    private static Component statusComponent(ChatConnectionStatus.StatusInfo info) {
-        return Component.literal("● MediaChat: " + info.shortLabel())
-                .withColor(info.state().color() & 0xFFFFFF);
+    private static final class AccountButton extends Button {
+        private final boolean inGame;
+        private boolean signedIn;
+
+        AccountButton(int screenWidth, boolean inGame, Runnable open) {
+            super(screenWidth - Math.min(120, screenWidth - 12) - 6, 6,
+                    Math.min(120, screenWidth - 12), 20,
+                    Component.empty(), button -> open.run(), DEFAULT_NARRATION);
+            this.inGame = inGame;
+            updateStatus();
+        }
+
+        private void updateStatus() {
+            boolean next = inGame ? GameSession.connectedToNetwork() : GameSession.hasGameSession();
+            if (next == signedIn && !getMessage().getString().isEmpty()) return;
+            signedIn = next;
+            Component status = Component.translatable(signedIn
+                    ? "screen.mediachat.login.signed_in" : "screen.mediachat.login.signed_out");
+            setMessage(status);
+            setTooltip(Tooltip.create(status));
+        }
+
+        @Override
+        protected void renderWidget(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+            updateStatus();
+            super.renderWidget(graphics, mouseX, mouseY, partialTick);
+        }
+
+        @Override
+        public void renderString(GuiGraphics graphics, Font font, int color) {
+            Component label = Component.translatable("screen.mediachat.login");
+            int labelWidth = font.width(label);
+            int left = getX() + (getWidth() - labelWidth - 13) / 2;
+            int top = getY() + (getHeight() - font.lineHeight) / 2;
+            graphics.drawString(font, label, left, top, color);
+            int x = left + labelWidth + 5;
+            int y = top + 1;
+            int markColor = signedIn ? 0xff7be088 : 0xffff8f8f;
+            if (signedIn) {
+                for (int i = 0; i < 3; i++)
+                    graphics.fill(x + i, y + 3 + i, x + i + 2, y + 5 + i, markColor);
+                for (int i = 1; i < 6; i++)
+                    graphics.fill(x + 2 + i, y + 5 - i, x + 3 + i, y + 7 - i, markColor);
+            } else {
+                for (int i = 0; i < 6; i++) {
+                    graphics.fill(x + 1 + i, y + i, x + 3 + i, y + i + 2, markColor);
+                    graphics.fill(x + 6 - i, y + i, x + 8 - i, y + i + 2, markColor);
+                }
+            }
+        }
     }
 
     private static void updatePauseStatus(Minecraft client) {
@@ -184,15 +220,6 @@ public final class PreviewKeys {
         Button chatButton = pauseChatButtonRef.get();
         if (chatButton != null) {
             chatButton.setTooltip(Tooltip.create(Component.literal(info.message())));
-        }
-        StringWidget statusWidget = pauseStatusRef.get();
-        if (statusWidget != null) {
-            Component statusText = statusComponent(info);
-            int maxWidth = Math.max(88, pause.width - 12);
-            int statusWidth = Math.min(maxWidth, client.font.width(statusText));
-            statusWidget.setMessage(statusText);
-            statusWidget.setWidth(Math.max(1, statusWidth));
-            statusWidget.setX(pause.width - statusWidget.getWidth() - 6);
         }
     }
 

@@ -21,7 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-vue-next'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 import './admin.css'
 import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'

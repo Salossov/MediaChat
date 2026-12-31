@@ -4,7 +4,7 @@
   --ed-well: var(--well, #1d1d1d);
   --ed-line: var(--line, #333333);
   --ed-accent: var(--accent, #247650);
-  --ed-accent-text: var(--fw-accent-text, #91d4ad);
+  --ed-accent-text: var(--workspace-accent-text, #91d4ad);
   --ed-text: var(--text, #eeeeee);
   --ed-dim: var(--dim, #a5a5a5);
 
@@ -230,7 +230,7 @@
 .studio .artboard .board {
   width: min(100%, clamp(280px, 58dvh, 640px));
   border-radius: 6px;
-  background: repeating-conic-gradient(var(--fw-checker-a) 0 25%, var(--fw-checker-b) 0 50%) 0 / 24px 24px;
+  background: repeating-conic-gradient(var(--workspace-checker-a) 0 25%, var(--workspace-checker-b) 0 50%) 0 / 24px 24px;
   box-shadow: none;
 }
 
@@ -281,7 +281,7 @@
 
 .studio .stamp,
 .studio .working {
-  background: var(--fw-overlay-bg);
+  background: var(--workspace-overlay-bg);
   color: var(--ed-text);
 }
 
@@ -631,7 +631,7 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  background: var(--fw-overlay-bg);
+  background: var(--workspace-overlay-bg);
   pointer-events: none;
 }
 
@@ -1033,7 +1033,7 @@
 }
 
 .studio-source-drop.over {
-  border-color: var(--fw-accent-text);
+  border-color: var(--workspace-accent-text);
   background: var(--control-bg);
 }
 
@@ -1065,7 +1065,7 @@
   flex: none;
   object-fit: contain;
   border-radius: 6px;
-  background: repeating-conic-gradient(var(--fw-checker-a) 0 25%, var(--fw-checker-b) 0 50%) 0 / 16px 16px;
+  background: repeating-conic-gradient(var(--workspace-checker-a) 0 25%, var(--workspace-checker-b) 0 50%) 0 / 16px 16px;
 }
 
 .studio-pack-meta {
@@ -1101,7 +1101,7 @@
 
 .studio-field input:focus-visible,
 .studio-field select:focus-visible {
-  outline: 2px solid var(--fw-accent-text);
+  outline: 2px solid var(--workspace-accent-text);
   outline-offset: 1px;
 }
 

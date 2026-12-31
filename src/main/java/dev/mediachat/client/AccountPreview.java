@@ -116,7 +116,7 @@ final class AccountPreview extends Screen {
     private static final int SIDE = 129;
     private static final int RIGHT = 169;
     private static final int LOGIN_WIDTH = 232;
-    private static final int LOGIN_HEIGHT = 120;
+    private static final int LOGIN_HEIGHT = 140;
     private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
     private static final int MAX_CAPE_WIDTH = 1024;
     private static final int MAX_CAPE_HEIGHT = 512;
@@ -214,7 +214,8 @@ final class AccountPreview extends Screen {
         if (minecraftSkin == null) {
             minecraftSkin = minecraft.getSkinManager().lookupInsecure(minecraft.getGameProfile());
         }
-        if (!initialSyncDone) {
+        if (!initialSyncDone || screenClosed) {
+            screenClosed = false;
             initialSyncDone = true;
             if (GameSession.hasGameSession()) {
                 refreshAccount(false);
@@ -228,12 +229,19 @@ final class AccountPreview extends Screen {
         } else {
             action(205, 7, 20, "×", this::onClose).setTooltip(Tooltip.create(Component.literal("Закрыть")));
             addLoginButton(85, loginPending ? "Ожидание браузера…" : "Войти через браузер");
+            settingsButton(14, 111, 204);
         }
     }
 
     private Button action(int left, int top, int w, String label, Runnable click) {
         return addRenderableWidget(Button.builder(Component.literal(label), b -> click.run())
                 .bounds(x + left, y + top, w, 20).build());
+    }
+
+    private void settingsButton(int left, int top, int width) {
+        addRenderableWidget(Button.builder(Component.translatable("screen.mediachat.account.settings"),
+                        button -> minecraft.setScreen(new ChatSettingsScreen(this)))
+                .bounds(x + left, y + top, width, 20).build());
     }
 
     private void addLoginButton(int top, String label) {
@@ -489,6 +497,8 @@ final class AccountPreview extends Screen {
         }
         action(11, 153, 22, "<", () -> yaw -= 45);
         action(96, 153, 22, ">", () -> yaw += 45);
+        action(8, 182, 51, "Закрыть", this::onClose);
+        settingsButton(62, 182, 59);
         if (tab == Tab.PROFILE) {
             action(SIDE, 44, RIGHT, "Сменить ник на сайте", this::openSite);
             if (!profile.linked) {
@@ -497,7 +507,6 @@ final class AccountPreview extends Screen {
             Button refresh = action(SIDE, 153, RIGHT, accountLoading ? "Обновление…" : "Обновить с сайта",
                     () -> refreshAccount(true));
             refresh.active = !accountLoading && GameSession.hasGameSession();
-            action(8, 182, 113, "Закрыть", this::onClose);
             action(SIDE, 182, RIGHT, "Выйти из аккаунта", this::logout);
         } else {
             int i = tab.ordinal();
@@ -518,7 +527,6 @@ final class AccountPreview extends Screen {
                     rebuildWidgets();
                 });
             }
-            action(8, 182, 113, "Закрыть", this::onClose);
             Button refresh = action(SIDE, 182, RIGHT, accountLoading ? "Обновление…" : "Обновить с сайта",
                     () -> refreshAccount(true));
             refresh.active = !accountLoading && GameSession.hasGameSession();
@@ -654,7 +662,7 @@ final class AccountPreview extends Screen {
 
     @Override
     public void renderBackground(GuiGraphics g, int mx, int my, float tick) {
-        renderPanorama(g, tick);
+        if (minecraft.level == null) renderPanorama(g, tick);
         g.fill(0, 0, width, height, 0x63081019);
         if (page == Page.WARDROBE) renderWardrobe(g);
         else renderLoginDialog(g);

@@ -149,6 +149,47 @@ it('pins the configurable pack name separately from version across publish and r
 })
 
 describe('pack release channels',()=>{
+  it('counts completed test installations and promotes the exact test release with stable rollback',async()=>{
+    await addDraftFile('config/common.toml','stable')
+    const stableId=(await publish('1.0','stable')).channels.stable.activeReleaseId!
+    await addDraftFile('config/common.toml','candidate')
+    await addDraftFile('config/new.toml','new file')
+    const testId=(await publish('1.1','test')).channels.test.activeReleaseId!
+    const access='/api/pack/admin/access'
+    await call('POST',access,webReq(access,'POST',{userId:'tester-user',channel:'test'}))
+    const manifest=(token:string)=>call<{releaseId:string}>('GET','/api/pack',desktopReq('/api/pack?optional=1',token))
+    const tested=await manifest(testerDesktop)
+    expect(tested.releaseId).toBe(testId)
+
+    const reportPath='/api/pack/install-report'
+    const report=(token:string)=>call('POST',reportPath,new Request('http://localhost'+reportPath,{
+      method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+      body:JSON.stringify({releaseId:testId}),
+    }))
+    await problem(()=>report(stableDesktop),403)
+    await report(testerDesktop)
+    await report(testerDesktop)
+
+    const diffPath='/api/pack/admin/releases/'+testId+'/diff'
+    const diff=await call('GET','/api/pack/admin/releases/:id/diff',webReq(diffPath),{id:testId})
+    expect(diff).toMatchObject({stable:{id:stableId},summary:{added:1,changed:1,removed:0}})
+
+    const promote='/api/pack/admin/promote'
+    await problem(()=>call('POST',promote,webReq(promote,'POST',{releaseId:testId},memberWeb)),403)
+    const promoted=await call('POST',promote,webReq(promote,'POST',{releaseId:testId}))
+    expect(promoted).toMatchObject({
+      channels:{stable:{activeReleaseId:testId,installedCount:1},test:{activeReleaseId:testId,installedCount:1}},
+    })
+    expect(await manifest(stableDesktop)).toEqual(tested)
+
+    const rollback='/api/pack/admin/rollback'
+    for(const releaseId of [stableId,testId]){
+      await call('POST',rollback,webReq(rollback,'POST',{channel:'stable',releaseId}))
+      expect((await manifest(stableDesktop)).releaseId).toBe(releaseId)
+      expect((await manifest(testerDesktop)).releaseId).toBe(testId)
+    }
+  })
+
   it('isolates test releases from stable players and serves assigned channel via unchanged API',async()=>{
     const d1=await addDraftFile('mods/Common.jar','common-v1')
     const commonV1Sha=d1.items.find(item=>item.path==='mods/Common.jar')!.sha256

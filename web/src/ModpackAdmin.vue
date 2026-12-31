@@ -143,10 +143,12 @@ type ChannelSummary = {
   updatedBy: string | null
   updatedByName: string | null
   isCurrentDraft: boolean
+  installedCount?: number
 }
 type ReleaseSummary = {
   id: string
   channel: Channel
+  channels?: Channel[]
   version: string
   name?: string | null
   neoForgeVersion?: string | null
@@ -158,6 +160,51 @@ type ReleaseSummary = {
   createdBy: string | null
   createdByName: string | null
   active: boolean
+  promotedAt?: string | null
+  promotedByName?: string | null
+  installedCount?: number
+}
+type DiffChange = 'added' | 'removed' | 'changed'
+type DiffEntry = {
+  path: string
+  kind: string
+  change: DiffChange
+  title?: string
+  version?: string
+  oldSha256?: string
+  newSha256?: string
+  oldSize?: number
+  newSize?: number
+  oldVersion?: string
+  newVersion?: string
+  oldTitle?: string
+  newTitle?: string
+}
+type ReleaseDiff = {
+  release: {
+    id: string
+    channel: Channel
+    channels: Channel[]
+    version: string
+    name?: string | null
+    neoForgeVersion?: string | null
+    revision: number
+    note: string
+    fileCount: number
+    totalSize: number
+    createdAt: string
+    createdByName: string | null
+  }
+  stable: {
+    id: string
+    version: string
+    name?: string | null
+    neoForgeVersion?: string | null
+    revision: number
+    createdAt: string
+  } | null
+  summary: { added: number; removed: number; changed: number; unchanged: number }
+  entries: DiffEntry[]
 }
 type AccessEntry = {
   userId: string
@@ -231,7 +278,12 @@ const publishChannel = ref<Channel>('stable')
 const releaseNote = ref('')
 const releaseFilter = ref<'all' | Channel>('all')
 const confirmRollbackId = ref('')
+const confirmPromoteId = ref('')
 const confirmDeleteItemId = ref('')
+const diffData = ref<ReleaseDiff | null>(null)
+const diffLoading = ref(false)
+const diffError = ref('')
+let diffRequestSeq = 0
 const pickerPlayerId = ref('')
 const fallbackPlayers = ref<PlayerHit[]>([])
 const savedVersion = ref('')
@@ -384,8 +436,11 @@ const canApplySelectedVersion = computed(() => {
 })
 const stableChannel = computed(() => draft.value?.channels?.stable ?? null)
 const testChannel = computed(() => draft.value?.channels?.test ?? null)
+const testActiveReleaseId = computed(() => testChannel.value?.activeReleaseId ?? null)
+const stableActiveReleaseId = computed(() => stableChannel.value?.activeReleaseId ?? null)
+const canPromoteTest = computed(() => Boolean(testActiveReleaseId.value && testActiveReleaseId.value !== stableActiveReleaseId.value))
 const filteredReleases = computed(() =>
-  (draft.value?.releases ?? []).filter(item => releaseFilter.value === 'all' || item.channel === releaseFilter.value)
+  (draft.value?.releases ?? []).filter(item => releaseFilter.value === 'all' || (item.channels?.length ? item.channels : [item.channel]).includes(releaseFilter.value as Channel))
 )
 const testAccess = computed(() => draft.value?.testAccess ?? [])
 const testUserIds = computed(() => new Set(testAccess.value.map(item => item.userId)))
@@ -413,10 +468,19 @@ watch(tab, () => {
   query.value = ''
   filter.value = 'all'
   confirmRollbackId.value = ''
+  confirmPromoteId.value = ''
   confirmDeleteGroupId.value = ''
   dragging.value = false
   page.value = 0
 })
+watch([tab, testActiveReleaseId, stableActiveReleaseId], ([nextTab]) => {
+  if (nextTab === 'history') {
+    void refreshDiff()
+  } else {
+    diffRequestSeq++
+    diffLoading.value = false
+  }
+}, { immediate: true })
 watch([query, filter, sort, page], () => { confirmDeleteItemId.value = '' })
 watch([query, filter, sort], () => {
   page.value = 0
@@ -441,6 +505,15 @@ const pluralFiles = (count: number) => {
   if (mod10 === 1) return `${count} файл`
   if (mod10 >= 2 && mod10 <= 4) return `${count} файла`
   return `${count} файлов`
+}
+
+const pluralPlayers = (count: number) => {
+  const mod100 = count % 100
+  const mod10 = count % 10
+  if (mod100 >= 11 && mod100 <= 14) return `${count} игроков`
+  if (mod10 === 1) return `${count} игрок`
+  if (mod10 >= 2 && mod10 <= 4) return `${count} игрока`
+  return `${count} игроков`
 }
 
 const bytes = (value: number) => {
@@ -1302,17 +1375,65 @@ async function publish() {
   }
 }
 
-async function rollback(release: ReleaseSummary) {
-  const next = await action(`Откат ${release.channel} на ${release.version}…`, () =>
+async function refreshDiff() {
+  const releaseId = testActiveReleaseId.value
+  const seq = ++diffRequestSeq
+  if (!releaseId) {
+    diffData.value = null
+    diffError.value = ''
+    diffLoading.value = false
+    return
+  }
+  diffLoading.value = true
+  diffError.value = ''
+  diffData.value = null
+  try {
+    const data = await request<ReleaseDiff>('/api/pack/admin/releases/' + encodeURIComponent(releaseId) + '/diff')
+    if (seq !== diffRequestSeq || testActiveReleaseId.value !== releaseId) return
+    diffData.value = data
+  } catch (e) {
+    if (seq !== diffRequestSeq) return
+    diffData.value = null
+    diffError.value = e instanceof Error ? e.message : 'Не удалось сравнить релизы'
+  } finally {
+    if (seq === diffRequestSeq) diffLoading.value = false
+  }
+}
+
+function rollbackChannelsFor(release: ReleaseSummary): Channel[] {
+  const channels = release.channels?.length ? release.channels : [release.channel]
+  return channels.filter(channel => (channel === 'stable' ? stableActiveReleaseId.value : testActiveReleaseId.value) !== release.id)
+}
+
+async function promoteTest(releaseId: string) {
+  if (!releaseId) return
+  const release = draft.value?.releases?.find(item => item.id === releaseId)
+  const next = await action(`Продвижение ${release?.version ?? 'релиза'} в stable…`, () =>
+    request<Draft>('/api/pack/admin/promote', {
+      method: 'POST',
+      body: JSON.stringify({ releaseId }),
+    })
+  )
+  confirmPromoteId.value = ''
+  if (next) {
+    acceptDraft(next)
+    notice.value = release?.version
+      ? `Релиз ${release.version} продвинут в stable без изменений`
+      : 'Релиз продвинут в stable без изменений'
+  }
+}
+
+async function rollback(release: ReleaseSummary, channel: Channel) {
+  const next = await action(`Откат ${channel} на ${release.version}…`, () =>
     request<Draft>('/api/pack/admin/rollback', {
       method: 'POST',
-      body: JSON.stringify({ channel: release.channel, releaseId: release.id }),
+      body: JSON.stringify({ channel, releaseId: release.id }),
     })
   )
   confirmRollbackId.value = ''
   if (next) {
     acceptDraft(next)
-    notice.value = `Канал ${release.channel} переключен на ${release.version}`
+    notice.value = `Канал ${channel} переключен на ${release.version}`
   }
 }
 
@@ -1531,17 +1652,89 @@ onBeforeUnmount(() => {
               <span>{{ ch.fileCount }} файлов · {{ bytes(ch.totalSize) }}<template v-if="ch.neoForgeVersion"> · NeoForge {{ ch.neoForgeVersion }}</template></span>
               <span>Ревизия {{ ch.revision }} · {{ formatDate(ch.updatedAt) }}</span>
               <span v-if="ch.updatedByName">{{ ch.updatedByName }}</span>
+              <span>Установили: {{ ch.installedCount ?? 0 }} {{ pluralPlayers(ch.installedCount ?? 0) }}</span>
             </div>
-            <button
-              type="button"
-              class="pack-button quiet small"
-              :disabled="publishChannel === ch.channel"
-              @click="publishChannel = ch.channel"
-            >
-              {{ publishChannel === ch.channel ? 'Выбран' : 'Выбрать' }}
-            </button>
+            <div class="pack-actions pack-channel-actions">
+              <button
+                type="button"
+                class="pack-button quiet small"
+                :disabled="publishChannel === ch.channel"
+                @click="publishChannel = ch.channel"
+              >
+                {{ publishChannel === ch.channel ? 'Выбран' : 'Выбрать' }}
+              </button>
+              <template v-if="ch.channel === 'test' && ch.activeReleaseId && ch.activeReleaseId !== stableActiveReleaseId">
+                <template v-if="confirmPromoteId === ch.activeReleaseId">
+                  <button type="button" class="pack-button small publish" :disabled="busy" @click="promoteTest(ch.activeReleaseId)">
+                    Подтвердить
+                  </button>
+                  <button type="button" class="pack-button quiet small" :disabled="busy" @click="confirmPromoteId = ''">
+                    Отмена
+                  </button>
+                </template>
+                <button v-else type="button" class="pack-button small" :disabled="busy" @click="confirmPromoteId = ch.activeReleaseId">
+                  <Send :size="13" aria-hidden="true" /> Продвинуть в stable
+                </button>
+              </template>
+            </div>
+            <p v-if="ch.channel === 'test' && ch.activeReleaseId && confirmPromoteId === ch.activeReleaseId" class="pack-promote-note">
+              В stable перейдет этот же неизменяемый релиз test. Откат stable останется доступен в истории.
+            </p>
           </article>
         </div>
+
+        <section v-if="testActiveReleaseId" class="pack-diff" aria-label="Отличия test от stable">
+          <div class="pack-section-title">
+            <div class="pack-inline-title">
+              <GitBranch :size="15" aria-hidden="true" />
+              <h3>Отличия test от stable</h3>
+              <span v-if="diffData">+{{ diffData.summary.added }} / −{{ diffData.summary.removed }} / ~{{ diffData.summary.changed }}</span>
+            </div>
+            <button type="button" class="pack-button quiet small" :disabled="diffLoading" @click="refreshDiff()">
+              <RefreshCw :size="13" :class="{ 'pack-spin': diffLoading }" aria-hidden="true" /> Обновить
+            </button>
+          </div>
+          <div v-if="diffLoading && !diffData" class="pack-dialog-status" role="status">
+            <LoaderCircle :size="15" class="pack-spin" aria-hidden="true" />
+            <span>Сравнение с stable…</span>
+          </div>
+          <p v-else-if="diffError" class="pack-warn-note">{{ diffError }}</p>
+          <template v-else-if="diffData">
+            <p v-if="!diffData.stable" class="pack-dialog-status">stable еще не опубликован: показаны все файлы test.</p>
+            <div v-if="!diffData.entries.length" class="pack-empty compact">Файлы test совпадают с stable</div>
+            <template v-else>
+              <div class="pack-diff-summary">
+                <span class="pack-tracking-badge ok">Добавлено {{ diffData.summary.added }}</span>
+                <span class="pack-tracking-badge danger">Удалено {{ diffData.summary.removed }}</span>
+                <span class="pack-tracking-badge warn">Изменено {{ diffData.summary.changed }}</span>
+                <span class="pack-tracking-badge muted">Без изменений {{ diffData.summary.unchanged }}</span>
+              </div>
+              <div class="pack-diff-list">
+                <article v-for="entry in diffData.entries" :key="entry.change + ':' + entry.path" class="pack-diff-row" :class="entry.change">
+                  <span class="pack-diff-change">
+                    {{ entry.change === 'added' ? 'Добавлен' : entry.change === 'removed' ? 'Удалён' : 'Изменён' }}
+                  </span>
+                  <div class="pack-diff-main">
+                    <strong :title="entry.path">{{ entry.title || entry.newTitle || entry.oldTitle || entry.path.split('/').pop() || entry.path }}</strong>
+                    <code :title="entry.path">{{ entry.path }}</code>
+                    <span class="pack-diff-meta">
+                      <template v-if="entry.change === 'changed'">
+                        {{ entry.oldVersion || (entry.oldSha256 ? entry.oldSha256.slice(0, 8) : '—') }} → {{ entry.newVersion || (entry.newSha256 ? entry.newSha256.slice(0, 8) : '—') }}
+                        <template v-if="entry.oldSize !== undefined && entry.newSize !== undefined"> · {{ bytes(entry.oldSize) }} → {{ bytes(entry.newSize) }}</template>
+                      </template>
+                      <template v-else-if="entry.change === 'added'">
+                        {{ entry.version || (entry.newSha256 ? entry.newSha256.slice(0, 8) : '—') }}<template v-if="entry.newSize !== undefined"> · {{ bytes(entry.newSize) }}</template>
+                      </template>
+                      <template v-else>
+                        {{ entry.version || (entry.oldSha256 ? entry.oldSha256.slice(0, 8) : '—') }}<template v-if="entry.oldSize !== undefined"> · {{ bytes(entry.oldSize) }}</template>
+                      </template>
+                    </span>
+                  </div>
+                </article>
+              </div>
+            </template>
+          </template>
+        </section>
 
         <div class="pack-channel-subgrid">
           <div class="pack-releases-box">
@@ -1562,7 +1755,7 @@ onBeforeUnmount(() => {
               <article v-for="rel in filteredReleases" :key="rel.id" class="pack-release-row" :class="{ active: rel.active }">
                 <div class="pack-release-main">
                   <div class="pack-release-title">
-                    <span class="pack-channel-badge" :class="rel.channel">{{ rel.channel }}</span>
+                    <span v-for="channel in (rel.channels?.length ? rel.channels : [rel.channel])" :key="channel" class="pack-channel-badge" :class="channel">{{ channel }}</span>
                     <strong v-if="rel.name">{{ rel.name }}</strong>
                     <strong>{{ rel.version }}</strong>
                     <span v-if="rel.active" class="pack-active-pill">Активен</span>
@@ -1571,22 +1764,26 @@ onBeforeUnmount(() => {
                     <span>{{ rel.fileCount }} файлов · {{ bytes(rel.totalSize) }}<template v-if="rel.neoForgeVersion"> · NeoForge {{ rel.neoForgeVersion }}</template></span>
                     <span>{{ formatDate(rel.createdAt) }}</span>
                     <span v-if="rel.createdByName">{{ rel.createdByName }}</span>
+                    <span>Установили: {{ rel.installedCount ?? 0 }} {{ pluralPlayers(rel.installedCount ?? 0) }}</span>
+                    <span v-if="rel.promotedAt">Продвинут в stable {{ formatDate(rel.promotedAt) }}<template v-if="rel.promotedByName"> · {{ rel.promotedByName }}</template></span>
                   </div>
                   <p v-if="rel.note" class="pack-release-note">{{ rel.note }}</p>
                 </div>
-                <div v-if="!rel.active" class="pack-release-actions">
-                  <template v-if="confirmRollbackId === rel.id">
-                    <button type="button" class="pack-button small publish" :disabled="busy" @click="rollback(rel)">
-                      Подтвердить
-                    </button>
-                    <button type="button" class="pack-button quiet small" :disabled="busy" @click="confirmRollbackId = ''">
-                      Отмена
+                <div v-if="rollbackChannelsFor(rel).length" class="pack-release-actions">
+                  <template v-for="channel in rollbackChannelsFor(rel)" :key="rel.id + ':' + channel">
+                    <template v-if="confirmRollbackId === rel.id + ':' + channel">
+                      <button type="button" class="pack-button small publish" :disabled="busy" @click="rollback(rel, channel)">
+                        Подтвердить
+                      </button>
+                      <button type="button" class="pack-button quiet small" :disabled="busy" @click="confirmRollbackId = ''">
+                        Отмена
+                      </button>
+                    </template>
+                    <button v-else type="button" class="pack-button quiet small" :disabled="busy" @click="confirmRollbackId = rel.id + ':' + channel">
+                      <RotateCcw :size="13" aria-hidden="true" />
+                      Откатить {{ channel }}
                     </button>
                   </template>
-                  <button v-else type="button" class="pack-button quiet small" :disabled="busy" @click="confirmRollbackId = rel.id">
-                    <RotateCcw :size="13" aria-hidden="true" />
-                    Откатить
-                  </button>
                 </div>
               </article>
             </div>

@@ -26,6 +26,21 @@ export interface ChatChannel {
   isOwner?: boolean
   memberCount?: number
   requestCount?: number
+  firstUnreadId?: string | null
+  unreadCount?: number
+  lastReadId?: string | null
+}
+
+export interface ChatReplyPreview {
+  id: string
+  senderName: string
+  text: string
+}
+
+export interface ChatReadPosition {
+  firstUnreadId: string | null
+  unreadCount: number
+  lastReadId: string | null
 }
 
 export interface ChatReaction {
@@ -111,6 +126,8 @@ export interface ChatMessage {
   senderSkinUrl: string | null
   senderProfileId: string | null
   reactions: ChatReaction[]
+  replyToId?: string | null
+  reply?: ChatReplyPreview | null
 }
 
 export interface MessengerMessage extends ChatMessage {
@@ -211,6 +228,7 @@ export interface ChatHistoryResponse {
   messages: ChatMessage[]
   hasMore: boolean
   nextBefore: string | null
+  hasNewer?: boolean
 }
 
 export interface ChatJoinGroupResponse {
@@ -224,6 +242,7 @@ export interface ChatSendInput {
   text: string
   clientId: string
   media?: ChatSendMedia | null
+  replyToId?: string | null
 }
 
 export interface ChatCreateGroupInput {
@@ -261,6 +280,9 @@ export interface RawChatChannel {
   isOwner?: boolean
   memberCount?: number
   requestCount?: number
+  firstUnreadId?: string | null
+  unreadCount?: number | string
+  lastReadId?: string | null
 }
 
 export interface RawChatMessage {
@@ -278,6 +300,8 @@ export interface RawChatMessage {
   senderSkinUrl?: string | null
   senderProfileId?: string | null
   reactions?: RawChatReaction[]
+  replyToId?: string | null
+  reply?: { id?: unknown; senderName?: unknown; text?: unknown } | null
 }
 
 export interface RawChatSnapshot {
@@ -290,7 +314,8 @@ export interface RawChatSnapshot {
 
 export interface MessengerApi {
   snapshot(): Promise<ChatSnapshot>
-  history(channelId: string, before?: string | null): Promise<ChatHistoryResponse>
+  history(channelId: string, before?: string | null, around?: string | null, after?: string | null): Promise<ChatHistoryResponse>
+  markRead(channelId: string, messageId: string): Promise<ChatReadPosition>
   send(input: ChatSendInput): Promise<{ message: ChatMessage }>
   players(input?: ChatPlayersQuery): Promise<{ players: ChatPlayer[] }>
   dm(userId: string): Promise<{ channel: ChatChannel; messages: ChatMessage[] }>
@@ -437,6 +462,7 @@ export function normalizeReaction(raw: RawChatReaction): ChatReaction {
 }
 
 export function normalizeChannel(raw: RawChatChannel): ChatChannel {
+  const unreadCount = Number(raw.unreadCount ?? 0)
   return {
     id: raw.id,
     kind: raw.kind,
@@ -448,6 +474,19 @@ export function normalizeChannel(raw: RawChatChannel): ChatChannel {
     ...(raw.isOwner !== undefined ? { isOwner: Boolean(raw.isOwner) } : {}),
     ...(raw.memberCount !== undefined ? { memberCount: Number(raw.memberCount) } : {}),
     ...(raw.requestCount !== undefined ? { requestCount: Number(raw.requestCount) } : {}),
+    firstUnreadId: raw.firstUnreadId ?? null,
+    unreadCount: Number.isFinite(unreadCount) && unreadCount > 0 ? Math.floor(unreadCount) : 0,
+    lastReadId: raw.lastReadId ?? null,
+  }
+}
+
+function normalizeReply(raw: RawChatMessage['reply']): ChatReplyPreview | null {
+  if (!raw || typeof raw !== 'object') return null
+  if (typeof raw.id !== 'string' || typeof raw.senderName !== 'string') return null
+  return {
+    id: raw.id,
+    senderName: raw.senderName,
+    text: typeof raw.text === 'string' ? raw.text : '',
   }
 }
 
@@ -468,6 +507,8 @@ export function normalizeMessage(raw: RawChatMessage): ChatMessage {
     senderSkinUrl: raw.senderSkinUrl ?? null,
     senderProfileId: raw.senderProfileId ?? null,
     reactions: Array.isArray(raw.reactions) ? raw.reactions.map(normalizeReaction) : [],
+    replyToId: raw.replyToId ?? null,
+    reply: normalizeReply(raw.reply),
   }
 }
 
@@ -502,24 +543,46 @@ export const messengerApi: MessengerApi = {
     }
   },
 
-  async history(channelId, before) {
-    const body: { channelId: string; before?: string } = { channelId }
-    if (before) body.before = before
-    const raw = await post<{ messages: RawChatMessage[]; hasMore: boolean; nextBefore: string | null }>('/api/chat/history', body)
+  async history(channelId, before, around, after) {
+    const body: { channelId: string; before?: string; around?: string; after?: string } = { channelId }
+    if (around) body.around = around
+    else if (before) body.before = before
+    else if (after) body.after = after
+    const raw = await post<{
+      messages: RawChatMessage[]
+      hasMore: boolean
+      nextBefore: string | null
+      hasNewer?: boolean
+    }>('/api/chat/history', body)
     return {
       messages: raw.messages.map(normalizeMessage),
       hasMore: Boolean(raw.hasMore),
       nextBefore: raw.nextBefore ?? null,
+      ...(raw.hasNewer !== undefined ? { hasNewer: Boolean(raw.hasNewer) } : {}),
+    }
+  },
+
+  async markRead(channelId, messageId) {
+    const raw = await post<{ firstUnreadId?: string | null; unreadCount?: number | string; lastReadId?: string | null }>('/api/chat/read', {
+      channelId,
+      messageId,
+    })
+    const unreadCount = Number(raw.unreadCount ?? 0)
+    return {
+      firstUnreadId: raw.firstUnreadId ?? null,
+      unreadCount: Number.isFinite(unreadCount) && unreadCount > 0 ? Math.floor(unreadCount) : 0,
+      lastReadId: raw.lastReadId ?? null,
     }
   },
 
   async send(input) {
-    const body: { channelId: string; text: string; clientId: string; media?: ChatSendMedia } = {
+    const body: { channelId: string; text: string; clientId: string; media?: ChatSendMedia; replyToId?: string } = {
       channelId: input.channelId,
       text: input.text,
       clientId: input.clientId,
     }
     if (input.media) body.media = input.media
+    if (input.replyToId) body.replyToId = input.replyToId
     const raw = await post<{ message: RawChatMessage }>('/api/chat/send', body)
     return { message: normalizeMessage(raw.message) }
   },

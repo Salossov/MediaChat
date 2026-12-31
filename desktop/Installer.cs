@@ -324,7 +324,7 @@ internal sealed class Installer
 
     private static (Dictionary<string, string> Ledger, List<Change> Changes, int Preserved) Plan(string folder,
         Pack pack, IReadOnlyDictionary<string, string> managed, bool livePacksOnly, CancellationToken ct,
-        IReadOnlyDictionary<string, string> independentManaged = null)
+        IReadOnlyDictionary<string, string> independentManaged = null, bool repairMissing = false)
     {
         var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var changes = new List<Change>();
@@ -347,19 +347,19 @@ internal sealed class Installer
             var target = Target(folder, relative);
             var before = Current(target);
             bool tracked = managed.TryGetValue(relative, out var saved);
-            if (tracked && saved == DeletedByUser)
+            if (tracked && saved == DeletedByUser && !(repairMissing && before == null))
             {
                 next[relative] = saved;
                 preserved++;
                 continue;
             }
-            if (tracked && before == null)
+            if (tracked && before == null && !repairMissing)
             {
                 next[relative] = DeletedByUser;
                 preserved++;
                 continue;
             }
-            if (tracked && saved != before)
+            if (tracked && before != null && saved != before)
             {
                 next[relative] = saved;
                 preserved++;
@@ -445,7 +445,7 @@ internal sealed class Installer
     }
 
     internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct,
-        bool livePacksOnly = false, Action<OperationProgress> onProgress = null)
+        bool livePacksOnly = false, Action<OperationProgress> onProgress = null, bool repairMissing = false)
     {
         Validate(pack);
         folder = Paths.Local(folder);
@@ -455,7 +455,7 @@ internal sealed class Installer
         var managed = storage.Managed(folder);
         var independent = storage.MediaChatManaged(folder);
         var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct,
-            independent.Count == 0 ? null : independent);
+            independent.Count == 0 ? null : independent, repairMissing && !livePacksOnly);
         if (changes.Count == 0 && Same(next, managed))
         {
             var status = livePacksOnly ? "Ресурспаки и шейдерпаки актуальны." :
@@ -508,6 +508,10 @@ internal sealed class Installer
             {
                 var tracker = new DownloadProgressTracker(onProgress, totalBytes, totalFiles);
                 var dirGate = new object();
+                var cache = Paths.Local(storage.DownloadRoot, false);
+                Directory.CreateDirectory(cache);
+                foreach (var old in Directory.EnumerateFiles(cache, "*.download"))
+                    if (File.GetLastWriteTimeUtc(old) < DateTime.UtcNow.AddDays(-7)) Clean(old);
 
                 async Task DownloadChangeAsync(Change change, CancellationToken workerCt)
                 {
@@ -519,22 +523,51 @@ internal sealed class Installer
                         Paths.Local(parent);
                     }
                     var temp = Path.Combine(parent, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
+                    var saved = Path.Combine(cache, change.Expected + ".download");
                     var handle = tracker.Start(change.Mod);
                     var downloaded = false;
+                    string sourceLabel = "зеркало";
                     try
                     {
-                        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
+                        change.Staged = temp;
+                        if (Paths.Exists(saved) && new FileInfo(saved).Length == change.Mod.size && Current(saved) == change.Expected)
                         {
-                            change.Staged = temp;
-                            await api.Download(change.Mod, token, output, workerCt,
-                                fileBytes => tracker.SetBytes(handle, fileBytes, change.Mod.size),
-                                source => tracker.SetSource(handle, source)).ConfigureAwait(false);
-                            output.Flush(true);
+                            File.Copy(saved, temp);
+                            tracker.SetSource(handle, DownloadSource.Cache);
+                        }
+                        else
+                        {
+                            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
+                            {
+                                await api.Download(change.Mod, token, output, workerCt,
+                                    fileBytes => tracker.SetBytes(handle, fileBytes, change.Mod.size), source =>
+                                    {
+                                        sourceLabel = DownloadProgressTracker.FormatSource(source);
+                                        tracker.SetSource(handle, source);
+                                    }).ConfigureAwait(false);
+                                output.Flush(true);
+                            }
+                            VerifyStaged(temp, change.Expected);
+                            var stagedCache = Path.Combine(cache, Guid.NewGuid().ToString("N") + ".tmp");
+                            try
+                            {
+                                File.Copy(temp, stagedCache);
+                                lock (dirGate)
+                                {
+                                    if (Paths.Exists(saved)) File.Replace(stagedCache, saved, null);
+                                    else File.Move(stagedCache, saved);
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                            finally { Clean(stagedCache); }
                         }
                         VerifyStaged(temp, change.Expected);
                         tracker.Complete(handle, change.Mod.size);
                         downloaded = true;
                     }
+                    catch (Exception ex) when (ex is IOException || ex is System.Net.Http.HttpRequestException || ex is TimeoutException ||
+                        ex is ApiError error && error.Status != System.Net.HttpStatusCode.Unauthorized)
+                    { throw new IOException($"Не удалось загрузить {change.Mod.name} ({sourceLabel}). {ex.Message}", ex); }
                     finally
                     {
                         if (!downloaded) tracker.Cancel(handle);
@@ -583,6 +616,8 @@ internal sealed class Installer
                     throw new IOException("Файл был изменен во время обновления.");
             }
             commit(next);
+            foreach (var digest in downloads.Select(change => change.Expected).Distinct())
+                Clean(Path.Combine(storage.DownloadRoot, digest + ".download"));
         }
         catch (Exception original)
         {
@@ -619,6 +654,18 @@ internal sealed class Installer
     }
 
     private static string PreservedFiles(int count) => count > 0 ? $" Сохранено личных или удаленных файлов: {count}." : "";
+
+    internal static bool MatchesPack(string folder, Pack pack, CancellationToken ct)
+    {
+        return HasEntries(pack) && pack.mods.Select(mod => (Mod: mod, IsMod: true))
+            .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false)))
+            .All(entry =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var path = Target(folder, RelativePath(entry.Mod, entry.IsMod));
+                return string.Equals(Current(path), entry.Mod.sha256, StringComparison.OrdinalIgnoreCase);
+            });
+    }
 
     internal static bool HasInstalledPack(string folder, IReadOnlyDictionary<string, string> managed,
         IReadOnlyDictionary<string, string> independentManaged = null)

@@ -83,6 +83,28 @@ public sealed partial class SettingsWindow : Window
         Activate();
     }
 
+    internal void ShowUpdate(string section)
+    {
+        if (section == "launcher")
+        {
+            Navigation.SelectedItem = LauncherNav;
+            return;
+        }
+        var (item, action) = section switch
+        {
+            "build" => (BuildNav, PackUpdateAction),
+            "mediachat" => (MediaChatNav, MediaChatUpdateAction),
+            _ => (UpdatesNav, AppUpdateAction)
+        };
+        Navigation.SelectedItem = item;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (closed || !ReferenceEquals(Navigation.SelectedItem, item)) return;
+            action.Focus(FocusState.Programmatic);
+            action.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+        });
+    }
+
     internal void CloseFromMain()
     {
         closingWithMain = true;
@@ -373,7 +395,7 @@ public sealed partial class SettingsWindow : Window
     private async void ExportArchive(object sender, RoutedEventArgs args) => await Controller.ExportArchiveAsync();
     private async void InstallJava(object sender, RoutedEventArgs args) => await Controller.InstallJavaAsync();
     private async void Play(object sender, RoutedEventArgs args) => await Controller.PlayAsync();
-    private async void Install(object sender, RoutedEventArgs args) => await Controller.InstallAsync();
+    private async void Install(object sender, RoutedEventArgs args) => await Controller.InstallAsync(repairMissing: Controller.CanRepairPack);
     private async void InstallMediaChat(object sender, RoutedEventArgs args) => await Controller.InstallMediaChatAsync();
     private async void ConfigureOptional(object sender, RoutedEventArgs args) => await Controller.ConfigureOptionalAsync();
     private async void ChooseLauncher(object sender, RoutedEventArgs args) => await Controller.ChooseLauncherAsync();

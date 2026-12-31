@@ -18,18 +18,20 @@ import {
   MessageSquare,
   Plus,
   RefreshCw,
+  Reply,
   RotateCcw,
   Search,
   Send,
   Server,
   Settings2,
   Smile,
+  Sticker,
   Trash2,
   UserCheck,
   Users,
   X,
 } from 'lucide-vue-next'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 import './messenger.css'
 import { ApiError, editorFile, errorText } from './api'
 import { useSite } from './store'
@@ -43,11 +45,13 @@ import {
   type ChatPack,
   type ChatPackItem,
   type ChatPlayer,
+  type ChatReplyPreview,
   type ChatSendInlineEmojiSpan,
   type ChatSendMedia,
   type MessengerMessage,
 } from './messengerApi'
 import { useMessenger } from './messengerState'
+import { fetchImageFile, isStickerImageSource, prepareStickerSource } from './stickerSource'
 import MessengerAvatar from './MessengerAvatar.vue'
 import MessengerAttachment from './MessengerAttachment.vue'
 import MessengerDialogs from './MessengerDialogs.vue'
@@ -125,7 +129,7 @@ const REACTION_GLYPHS = new Map<string, string>([
 const REACTION_LABELS = new Map<string, string>(QUICK_REACTIONS.map(r => [r.code, r.label]))
 
 const site = useSite()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; 'make-sticker': [payload: { file: File; channelId: string }] }>()
 const messenger = useMessenger()
 const chatMediaMaxBytes = messenger.chatMediaMaxBytes
 const incomingRequests = ref(0)
@@ -168,9 +172,29 @@ const scroller = ref<HTMLElement>()
 const streamContent = ref<HTMLElement>()
 const stickToBottom = ref(true)
 const showScrollBottom = ref(false)
+const jumpingUnread = ref(false)
+const readCheckBlocked = ref(false)
+const replyToByChannel = ref<Record<string, ChatReplyPreview | null>>({})
+const highlightedMessageId = ref<string | null>(null)
+const attachmentMenu = ref<{
+  x: number
+  y: number
+  channelId: string
+  url: string
+  name: string
+  mime?: string
+  image: boolean
+} | null>(null)
+const attachmentMenuEl = ref<HTMLElement>()
 let loadingOlderActive = false
 let streamObserver: ResizeObserver | null = null
 let pinRafId = 0
+let readCheckRaf = 0
+let highlightTimer = 0
+let handledChatTargetNonce = 0
+let chatTargetBusy = false
+const readCandidateByChannel = new Map<string, string>()
+const readRetryAfterByChannel = new Map<string, number>()
 
 // Per-channel staged attachments and inline emoji tokens
 const stagedByChannel = ref<Record<string, StagedAttachment | null>>({})
@@ -204,6 +228,14 @@ const currentStaged = computed(() => {
   const id = messenger.activeChannelId.value
   return id ? (stagedByChannel.value[id] ?? null) : null
 })
+
+const currentReply = computed<ChatReplyPreview | null>(() => {
+  const id = messenger.activeChannelId.value
+  return id ? (replyToByChannel.value[id] ?? null) : null
+})
+
+const activeUnreadCount = computed(() => messenger.activeChannel.value?.unreadCount ?? 0)
+const activeFirstUnreadId = computed(() => messenger.activeChannel.value?.firstUnreadId ?? null)
 
 const isSlashCommand = computed(() => currentDraft.value.startsWith('/'))
 
@@ -499,6 +531,7 @@ function scrollToBottom(behavior: ScrollBehavior = 'auto') {
   }
   stickToBottom.value = true
   showScrollBottom.value = false
+  scheduleReadCheck()
 }
 
 function schedulePinToBottom() {
@@ -519,11 +552,291 @@ function onStreamScroll() {
   const distance = el.scrollHeight - el.scrollTop - el.clientHeight
   stickToBottom.value = distance <= 48
   showScrollBottom.value = distance > 180
+  scheduleReadCheck()
 }
 
 function onMediaLoad() {
   if (!stickToBottom.value || loadingOlderActive) return
   schedulePinToBottom()
+}
+
+function findMessageElement(messageId: string): HTMLElement | null {
+  const el = scroller.value
+  if (!el) return null
+  return Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find(node => node.dataset.messageId === messageId) ?? null
+}
+
+function canMarkReadNow(): boolean {
+  if (readCheckBlocked.value) return false
+  if (site.messengerView !== 'chats') return false
+  if (!messenger.activeChannel.value) return false
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false
+  if (typeof window !== 'undefined' && window.matchMedia('(max-width: 959px)').matches && mobileView.value !== 'chat') return false
+  return true
+}
+
+function isMessageAtOrBeforeRead(messageId: string): boolean {
+  const channel = messenger.activeChannel.value
+  if (!channel?.lastReadId) return false
+  if (channel.lastReadId === messageId) return true
+  const list = messenger.messages.value
+  const candidateIdx = list.findIndex(m => m.id === messageId)
+  const readIdx = list.findIndex(m => m.id === channel.lastReadId)
+  return candidateIdx >= 0 && readIdx >= 0 && candidateIdx <= readIdx
+}
+
+function visibleReadCandidate(): string | null {
+  const el = scroller.value
+  if (!el) return null
+  const confirmed = messenger.messages.value.filter(m => m.status === 'sent' && m.id)
+  if (!confirmed.length) return null
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64
+  if (nearBottom) return confirmed[confirmed.length - 1].id
+  const nodes = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]'))
+  const limit = el.getBoundingClientRect().bottom - 12
+  let candidate: string | null = null
+  for (const node of nodes) {
+    const rect = node.getBoundingClientRect()
+    if (rect.top > limit) break
+    if (node.dataset.messageId) candidate = node.dataset.messageId
+  }
+  return candidate
+}
+
+async function maybeMarkRead() {
+  if (!canMarkReadNow()) return
+  const channel = messenger.activeChannel.value
+  if (!channel) return
+  const candidate = visibleReadCandidate()
+  if (!candidate) return
+  if (isMessageAtOrBeforeRead(candidate)) return
+  if (readCandidateByChannel.get(channel.id) === candidate) return
+  if ((readRetryAfterByChannel.get(channel.id) ?? 0) > Date.now()) return
+  readCandidateByChannel.set(channel.id, candidate)
+  const result = await messenger.markRead(channel.id, candidate)
+  if (result) {
+    readRetryAfterByChannel.delete(channel.id)
+  } else {
+    if (readCandidateByChannel.get(channel.id) === candidate) readCandidateByChannel.delete(channel.id)
+    readRetryAfterByChannel.set(channel.id, Date.now() + 5_000)
+  }
+}
+
+function scheduleReadCheck() {
+  if (readCheckRaf) return
+  readCheckRaf = window.requestAnimationFrame(() => {
+    readCheckRaf = 0
+    void maybeMarkRead()
+  })
+}
+
+async function ensureMessageVisible(
+  channelId: string,
+  messageId: string,
+  opts?: { highlight?: boolean; behavior?: ScrollBehavior }
+): Promise<boolean> {
+  if (messenger.activeChannelId.value !== channelId) messenger.select(channelId)
+  let node = findMessageElement(messageId)
+  if (!node && !messenger.messages.value.some(m => m.id === messageId)) {
+    await messenger.loadAround(channelId, messageId)
+    await nextTick()
+    node = findMessageElement(messageId)
+  }
+  if (!node) return false
+  stickToBottom.value = false
+  node.scrollIntoView({ block: 'center', behavior: opts?.behavior ?? 'auto' })
+  if (opts?.highlight !== false) {
+    highlightedMessageId.value = messageId
+    window.clearTimeout(highlightTimer)
+    highlightTimer = window.setTimeout(() => {
+      if (highlightedMessageId.value === messageId) highlightedMessageId.value = null
+    }, 2400)
+  }
+  scheduleReadCheck()
+  return true
+}
+
+async function scrollToMessage(channelId: string, messageId: string) {
+  const ok = await ensureMessageVisible(channelId, messageId)
+  if (!ok) site.note(site.t('Сообщение не найдено или недоступно.', 'Message was not found or is unavailable.'))
+}
+
+async function jumpToFirstUnread() {
+  const channel = messenger.activeChannel.value
+  if (!channel || !channel.firstUnreadId || jumpingUnread.value) return
+  jumpingUnread.value = true
+  readCheckBlocked.value = true
+  try {
+    const ok = await ensureMessageVisible(channel.id, channel.firstUnreadId)
+    if (!ok) composerError.value = site.t('Не удалось найти первое непрочитанное сообщение.', 'Could not find the first unread message.')
+  } finally {
+    jumpingUnread.value = false
+    readCheckBlocked.value = false
+    scheduleReadCheck()
+  }
+}
+
+function startReply(msg: MessengerMessage) {
+  const chId = messenger.activeChannelId.value
+  if (!chId || msg.status !== 'sent' || !msg.id) return
+  replyToByChannel.value = {
+    ...replyToByChannel.value,
+    [chId]: {
+      id: msg.id,
+      senderName: msg.senderMinecraftName || msg.senderName,
+      text: msg.text.slice(0, 200),
+    },
+  }
+  reactionPickerFor.value = null
+  closeAttachmentMenu()
+  void nextTick(() => composerInput.value?.focus())
+}
+
+function cancelReply() {
+  const chId = messenger.activeChannelId.value
+  if (!chId) return
+  replyToByChannel.value = { ...replyToByChannel.value, [chId]: null }
+}
+
+function attachmentTarget(msg: MessengerMessage): { url: string; name: string; mime?: string; image: boolean } | null {
+  const media = msg.parsedMedia
+  if (!media || msg.status !== 'sent' || !msg.id) return null
+  if (media.kind === 'image') {
+    if (media.mime.startsWith('video/')) return null
+    if (!isStickerImageSource(media.mime, media.name)) return null
+    return { url: chatImageUrl(media.mediaId), name: media.name || 'image.png', mime: media.mime, image: true }
+  }
+  if (media.kind === 'pack_sticker' || media.kind === 'pack_emoji') {
+    const label = media.itemName || (media.kind === 'pack_sticker' ? 'sticker' : 'emoji')
+    return {
+      url: chatPackItemUrl(media.itemId, msg.channelId, msg.id),
+      name: label + '.png',
+      mime: 'image/png',
+      image: true,
+    }
+  }
+  return null
+}
+
+function onAttachmentMenuPointerDown(event: PointerEvent) {
+  if (!attachmentMenuEl.value?.contains(event.target as Node)) closeAttachmentMenu()
+}
+
+function onAttachmentMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeAttachmentMenu()
+  }
+}
+
+function onAttachmentMenuDismiss() {
+  closeAttachmentMenu()
+}
+
+function onAttachmentMenuScroll(event: Event) {
+  if (!attachmentMenuEl.value?.contains(event.target as Node)) closeAttachmentMenu()
+}
+
+function detachAttachmentMenuListeners() {
+  window.removeEventListener('pointerdown', onAttachmentMenuPointerDown, true)
+  window.removeEventListener('keydown', onAttachmentMenuKeydown, true)
+  window.removeEventListener('resize', onAttachmentMenuDismiss)
+  window.removeEventListener('scroll', onAttachmentMenuScroll, true)
+}
+
+function attachAttachmentMenuListeners() {
+  window.addEventListener('pointerdown', onAttachmentMenuPointerDown, true)
+  window.addEventListener('keydown', onAttachmentMenuKeydown, true)
+  window.addEventListener('resize', onAttachmentMenuDismiss)
+  window.addEventListener('scroll', onAttachmentMenuScroll, true)
+}
+
+function closeAttachmentMenu() {
+  if (!attachmentMenu.value) return
+  attachmentMenu.value = null
+  detachAttachmentMenuListeners()
+}
+
+function openAttachmentMenu(event: MouseEvent, msg: MessengerMessage) {
+  const target = attachmentTarget(msg)
+  if (!target) return
+  event.preventDefault()
+  event.stopPropagation()
+  const isPointer = event.clientX !== 0 || event.clientY !== 0
+  const trigger = event.currentTarget as HTMLElement | null
+  const rect = trigger?.getBoundingClientRect()
+  const x = isPointer ? event.clientX : (rect?.left ?? 8) + 12
+  const y = isPointer ? event.clientY : (rect?.bottom ?? 8) + 4
+  closeAttachmentMenu()
+  attachmentMenu.value = { x, y, channelId: msg.channelId, ...target }
+  attachAttachmentMenuListeners()
+  void nextTick(() => {
+    const menu = attachmentMenuEl.value
+    if (!menu || !attachmentMenu.value) return
+    const bounds = menu.getBoundingClientRect()
+    attachmentMenu.value.x = Math.max(8, Math.min(attachmentMenu.value.x, window.innerWidth - bounds.width - 8))
+    attachmentMenu.value.y = Math.max(8, Math.min(attachmentMenu.value.y, window.innerHeight - bounds.height - 8))
+    menu.querySelector<HTMLButtonElement>('button[role="menuitem"]')?.focus({ preventScroll: true })
+  })
+}
+
+async function makeStickerFromAttachment() {
+  const menu = attachmentMenu.value
+  if (!menu) return
+  const channelId = menu.channelId
+  const url = menu.url
+  const name = menu.name
+  const mime = menu.mime
+  closeAttachmentMenu()
+  try {
+    const raw = await fetchImageFile(url, name, mime)
+    const file = await prepareStickerSource(raw)
+    emit('make-sticker', { file, channelId })
+  } catch (err) {
+    site.note(errorText(err))
+  }
+}
+
+async function handleChatTarget() {
+  const target = site.chatTarget
+  if (!target || chatTargetBusy || target.nonce === handledChatTargetNonce) return
+  chatTargetBusy = true
+  try {
+    let channel = messenger.channels.value.find(c => c.id === target.channelId)
+    if (!channel) {
+      if (messenger.loading.value) return
+      await messenger.refresh()
+      channel = messenger.channels.value.find(c => c.id === target.channelId)
+      if (!channel) {
+        handledChatTargetNonce = target.nonce
+        site.clearChatTarget(target.nonce)
+        site.note(site.t('Чат недоступен.', 'Chat is unavailable.'))
+        return
+      }
+    }
+    handledChatTargetNonce = target.nonce
+    const wasActive = messenger.activeChannelId.value === target.channelId
+    site.messengerView = 'chats'
+    mobileView.value = 'chat'
+    if (target.messageId) readCheckBlocked.value = true
+    messenger.select(target.channelId)
+    if (target.messageId) {
+      stickToBottom.value = false
+      try {
+        const ok = await ensureMessageVisible(target.channelId, target.messageId)
+        if (!ok) site.note(site.t('Сообщение не найдено или недоступно.', 'Message was not found or is unavailable.'))
+      } finally {
+        readCheckBlocked.value = false
+        scheduleReadCheck()
+      }
+    } else if (wasActive) {
+      await nextTick()
+      if ((channel.unreadCount ?? 0) > 0 && channel.firstUnreadId) await jumpToFirstUnread()
+    }
+    site.clearChatTarget(target.nonce)
+  } finally {
+    chatTargetBusy = false
+  }
 }
 
 function disconnectStreamObserver() {
@@ -553,18 +866,49 @@ watch([scroller, streamContent], ([el, content]) => {
 watch(() => messenger.activeChannelId.value, () => {
   reactionPickerFor.value = null
   packPopoverOpen.value = false
+  closeAttachmentMenu()
+  highlightedMessageId.value = null
   closeMention()
   composerError.value = ''
-  stickToBottom.value = true
+  const channel = messenger.activeChannel.value
+  const target = site.chatTarget
+  const hasExplicitTarget = Boolean(target && (target.messageId || target.channelId !== messenger.activeChannelId.value))
+  const shouldJumpUnread = Boolean(channel && (channel.unreadCount ?? 0) > 0 && channel.firstUnreadId)
+  stickToBottom.value = !shouldJumpUnread && !hasExplicitTarget
   showScrollBottom.value = false
-  void nextTick(() => schedulePinToBottom())
+  if (shouldJumpUnread && !hasExplicitTarget) {
+    void nextTick(async () => {
+      await nextTick()
+      await jumpToFirstUnread()
+    })
+  } else if (!hasExplicitTarget) {
+    readCheckBlocked.value = false
+    void nextTick(() => schedulePinToBottom())
+  }
+  scheduleReadCheck()
 })
 
 watch(() => messenger.messages.value.length, (newLen, oldLen) => {
   if (newLen > oldLen && stickToBottom.value && !loadingOlderActive) {
     void nextTick(() => schedulePinToBottom())
   }
+  if (newLen !== oldLen) void nextTick(() => scheduleReadCheck())
 })
+
+watch(
+  () => [
+    messenger.activeChannel.value?.lastReadId ?? '',
+    messenger.activeChannel.value?.unreadCount ?? 0,
+    messenger.activeChannel.value?.firstUnreadId ?? '',
+  ],
+  () => { void nextTick(() => scheduleReadCheck()) }
+)
+
+watch(
+  () => [site.chatTarget?.nonce ?? 0, messenger.channels.value.length, messenger.loading.value],
+  () => { void handleChatTarget() },
+  { immediate: true }
+)
 
 // Actions
 function openMessengerView(view: 'chats' | 'friends' | 'reports') {
@@ -573,13 +917,24 @@ function openMessengerView(view: 'chats' | 'friends' | 'reports') {
 }
 
 watch(() => site.messengerView, view => {
-  if (view !== 'chats') mobileView.value = 'chat'
+  if (view !== 'chats') {
+    mobileView.value = 'chat'
+    closeAttachmentMenu()
+  }
+  scheduleReadCheck()
 })
 
+watch(mobileView, () => { scheduleReadCheck() })
+
 function selectChannel(id: string) {
+  const channel = messenger.channels.value.find(c => c.id === id)
+  const wasActive = messenger.activeChannelId.value === id
   site.messengerView = 'chats'
   messenger.select(id)
   mobileView.value = 'chat'
+  if (wasActive && channel && (channel.unreadCount ?? 0) > 0 && channel.firstUnreadId) {
+    void nextTick(() => jumpToFirstUnread())
+  }
 }
 
 function backToList() {
@@ -603,6 +958,22 @@ async function loadOlderMessages() {
     window.requestAnimationFrame(() => {
       loadingOlderActive = false
     })
+  }
+}
+
+const loadingNewerHistory = ref(false)
+
+async function loadNewerMessages() {
+  const channel = messenger.activeChannel.value
+  if (!channel || loadingNewerHistory.value) return
+  loadingNewerHistory.value = true
+  stickToBottom.value = false
+  try {
+    await messenger.loadNewer(channel.id)
+    await nextTick()
+    if (channel.id === messenger.activeChannelId.value) scheduleReadCheck()
+  } finally {
+    loadingNewerHistory.value = false
   }
 }
 
@@ -756,6 +1127,7 @@ async function submitMessage() {
   const text = currentDraft.value
   const staged = stagedByChannel.value[chId] ?? null
   const inline = buildInlineSpans(chId, text)
+  const replyToId = currentReply.value?.id ?? null
 
   let media: ChatSendMedia | null = null
   if (staged?.kind === 'image') {
@@ -770,9 +1142,12 @@ async function submitMessage() {
     media = { kind: 'inline_emoji', inline }
   }
 
-  // Clear staged, inline, and draft state before awaiting so double-send cannot reuse them
+  // Clear staged, inline, reply, and draft state before awaiting so double-send cannot reuse them
   stagedByChannel.value = { ...stagedByChannel.value, [chId]: null }
   inlineTokensByChannel.value = { ...inlineTokensByChannel.value, [chId]: [] }
+  if (replyToId) {
+    replyToByChannel.value = { ...replyToByChannel.value, [chId]: null }
+  }
   if (messenger.drafts.value[chId] === text) {
     messenger.setDraft(chId, '')
   }
@@ -780,7 +1155,7 @@ async function submitMessage() {
   closeMention()
   stickToBottom.value = true
 
-  const sent = await messenger.send({ channelId: chId, text, media })
+  const sent = await messenger.send({ channelId: chId, text, media, replyToId })
   void nextTick(() => {
     autoResize()
     if (sent) schedulePinToBottom()
@@ -1138,6 +1513,10 @@ async function handleCollectPack(packId: string, added: boolean) {
   await messenger.collectPack(packId, added)
 }
 
+function onDocumentVisibilityChange() {
+  if (document.visibilityState !== 'hidden') scheduleReadCheck()
+}
+
 function updateVisualViewport() {
   const vv = window.visualViewport
   if (!vv) {
@@ -1174,14 +1553,22 @@ onMounted(() => {
   updateVisualViewport()
   window.visualViewport?.addEventListener('resize', updateVisualViewport)
   window.visualViewport?.addEventListener('scroll', updateVisualViewport)
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  window.addEventListener('focus', onDocumentVisibilityChange)
+  scheduleReadCheck()
 })
 
 onBeforeUnmount(() => {
   window.clearTimeout(mentionTimer)
   window.clearTimeout(focusPinTimer)
+  window.clearTimeout(highlightTimer)
   window.cancelAnimationFrame(pinRafId)
+  window.cancelAnimationFrame(readCheckRaf)
+  detachAttachmentMenuListeners()
   window.visualViewport?.removeEventListener('resize', updateVisualViewport)
   window.visualViewport?.removeEventListener('scroll', updateVisualViewport)
+  document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+  window.removeEventListener('focus', onDocumentVisibilityChange)
   disconnectStreamObserver()
 })
 </script>
@@ -1303,7 +1690,7 @@ onBeforeUnmount(() => {
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id, 'has-unread': (ch.unreadCount ?? 0) > 0 }"
                 :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
@@ -1319,7 +1706,12 @@ onBeforeUnmount(() => {
                 <span class="messenger-channel-copy">
                   <span class="messenger-channel-top">
                     <span class="messenger-channel-name">{{ ch.title }}</span>
-                    <span v-if="channelLastMessage(ch.id)" class="messenger-channel-time">
+                    <span
+                      v-if="(ch.unreadCount ?? 0) > 0"
+                      class="messenger-badge"
+                      :aria-label="site.t(`Непрочитанных: ${ch.unreadCount}`, `Unread: ${ch.unreadCount}`)"
+                    >{{ (ch.unreadCount ?? 0) > 99 ? '99+' : ch.unreadCount }}</span>
+                    <span v-else-if="channelLastMessage(ch.id)" class="messenger-channel-time">
                       {{ formatShortTime(channelLastMessage(ch.id)!.createdAt) }}
                     </span>
                   </span>
@@ -1338,7 +1730,7 @@ onBeforeUnmount(() => {
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id, 'has-unread': (ch.unreadCount ?? 0) > 0 }"
                 :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
@@ -1348,7 +1740,12 @@ onBeforeUnmount(() => {
                 <span class="messenger-channel-copy">
                   <span class="messenger-channel-top">
                     <span class="messenger-channel-name">{{ ch.title }}</span>
-                    <span v-if="ch.isOwner && ch.requestCount" class="messenger-badge" :title="site.t(`Заявок: ${ch.requestCount}`, `Requests: ${ch.requestCount}`)">
+                    <span
+                      v-if="(ch.unreadCount ?? 0) > 0"
+                      class="messenger-badge"
+                      :aria-label="site.t(`Непрочитанных: ${ch.unreadCount}`, `Unread: ${ch.unreadCount}`)"
+                    >{{ (ch.unreadCount ?? 0) > 99 ? '99+' : ch.unreadCount }}</span>
+                    <span v-else-if="ch.isOwner && ch.requestCount" class="messenger-badge" :title="site.t(`Заявок: ${ch.requestCount}`, `Requests: ${ch.requestCount}`)">
                       {{ ch.requestCount }}
                     </span>
                     <span v-else-if="channelLastMessage(ch.id)" class="messenger-channel-time">
@@ -1370,7 +1767,7 @@ onBeforeUnmount(() => {
                 :key="ch.id"
                 type="button"
                 class="messenger-channel-item"
-                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id }"
+                :class="{ 'is-active': site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id, 'has-unread': (ch.unreadCount ?? 0) > 0 }"
                 :aria-current="site.messengerView === 'chats' && messenger.activeChannelId.value === ch.id ? 'true' : undefined"
                 @click="selectChannel(ch.id)"
               >
@@ -1389,7 +1786,12 @@ onBeforeUnmount(() => {
                 <span class="messenger-channel-copy">
                   <span class="messenger-channel-top">
                     <span class="messenger-channel-name">{{ dmPeerInfo(ch)?.minecraftName || ch.title }}</span>
-                    <span v-if="channelLastMessage(ch.id)" class="messenger-channel-time">
+                    <span
+                      v-if="(ch.unreadCount ?? 0) > 0"
+                      class="messenger-badge"
+                      :aria-label="site.t(`Непрочитанных: ${ch.unreadCount}`, `Unread: ${ch.unreadCount}`)"
+                    >{{ (ch.unreadCount ?? 0) > 99 ? '99+' : ch.unreadCount }}</span>
+                    <span v-else-if="channelLastMessage(ch.id)" class="messenger-channel-time">
                       {{ formatShortTime(channelLastMessage(ch.id)!.createdAt) }}
                     </span>
                   </span>
@@ -1471,6 +1873,18 @@ onBeforeUnmount(() => {
             </div>
             <div class="messenger-chat-head-actions">
               <button
+                v-if="activeUnreadCount > 0"
+                type="button"
+                class="msg-btn-secondary msg-btn-compact messenger-unread-jump"
+                :disabled="jumpingUnread || !activeFirstUnreadId"
+                :aria-label="site.t(`Перейти к непрочитанным: ${activeUnreadCount}`, `Jump to unread: ${activeUnreadCount}`)"
+                :title="site.t(`Непрочитанных: ${activeUnreadCount}`, `Unread: ${activeUnreadCount}`)"
+                @click="jumpToFirstUnread"
+              >
+                <ArrowDown :size="14" aria-hidden="true" />
+                <span>{{ site.t(`Непрочитанные: ${activeUnreadCount}`, `Unread: ${activeUnreadCount}`) }}</span>
+              </button>
+              <button
                 v-if="messenger.activeChannel.value.kind === 'group'"
                 type="button"
                 class="msg-btn-secondary msg-btn-compact"
@@ -1522,14 +1936,25 @@ onBeforeUnmount(() => {
                     <span>{{ formatDayLabel(msg.createdAt) }}</span>
                   </div>
 
+                  <div
+                    v-if="msg.id && msg.id === activeFirstUnreadId"
+                    class="messenger-unread-divider"
+                    role="separator"
+                    :aria-label="site.t('Начало непрочитанных', 'Start of unread messages')"
+                  >
+                    <span>{{ site.t('Непрочитанные', 'Unread') }}</span>
+                  </div>
+
                   <article
                     class="messenger-msg"
+                    :data-message-id="msg.id || undefined"
                     :class="{
                       'is-outgoing': isOutgoingMessage(msg),
                       'is-grouped': isGrouped(index),
                       'is-pending': msg.status === 'sending',
                       'is-failed': msg.status === 'failed',
                       'is-mention': isMentioningMe(msg),
+                      'is-highlighted': highlightedMessageId === msg.id,
                       'has-picker': reactionPickerFor === msg.key,
                     }"
                   >
@@ -1556,6 +1981,21 @@ onBeforeUnmount(() => {
                         </time>
                       </div>
 
+                      <button
+                        v-if="msg.reply || msg.replyToId"
+                        type="button"
+                        class="messenger-msg-reply"
+                        :disabled="!msg.reply"
+                        :aria-label="msg.reply ? site.t(`Перейти к сообщению от ${msg.reply.senderName}`, `Go to message from ${msg.reply.senderName}`) : undefined"
+                        @click="msg.reply && scrollToMessage(msg.channelId, msg.reply.id)"
+                      >
+                        <Reply :size="13" aria-hidden="true" />
+                        <span class="messenger-msg-reply-copy">
+                          <strong>{{ msg.reply?.senderName || site.t('Ответ', 'Reply') }}</strong>
+                          <span>{{ msg.reply?.text || site.t('Сообщение недоступно', 'Message unavailable') }}</span>
+                        </span>
+                      </button>
+
                       <p v-if="msg.text" class="messenger-msg-text">
                         <template v-for="seg in messageSegments(msg)" :key="seg.key">
                           <span v-if="seg.kind === 'mention'" class="messenger-inline-mention">{{ seg.value }}</span>
@@ -1571,14 +2011,19 @@ onBeforeUnmount(() => {
                         </template>
                       </p>
 
-                      <MessengerAttachment
+                      <div
                         v-if="msg.parsedMedia || msg.pendingMedia"
-                        :channel-id="msg.channelId"
-                        :message-id="msg.id || undefined"
-                        :attachment="msg.parsedMedia"
-                        :pending-media="msg.pendingMedia"
-                        @open-image="dialogs?.openLightbox($event)"
-                      />
+                        class="messenger-attach-wrap"
+                        @contextmenu="openAttachmentMenu($event, msg)"
+                      >
+                        <MessengerAttachment
+                          :channel-id="msg.channelId"
+                          :message-id="msg.id || undefined"
+                          :attachment="msg.parsedMedia"
+                          :pending-media="msg.pendingMedia"
+                          @open-image="dialogs?.openLightbox($event)"
+                        />
+                      </div>
 
                       <!-- Reactions only on confirmed existing messages -->
                       <div
@@ -1639,20 +2084,39 @@ onBeforeUnmount(() => {
                           <X :size="13" aria-hidden="true" />
                         </button>
                       </template>
-                      <button
-                        v-else
-                        type="button"
-                        class="messenger-tool-btn"
-                        aria-label="Добавить реакцию"
-                        title="Реакция"
-                        @click="reactionPickerFor = msg.key"
-                      >
-                        <Smile :size="14" aria-hidden="true" />
-                      </button>
+                      <template v-else>
+                        <button
+                          type="button"
+                          class="messenger-tool-btn"
+                          :aria-label="site.t('Ответить', 'Reply')"
+                          :title="site.t('Ответить', 'Reply')"
+                          @click="startReply(msg)"
+                        >
+                          <Reply :size="14" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          class="messenger-tool-btn"
+                          aria-label="Добавить реакцию"
+                          title="Реакция"
+                          @click="reactionPickerFor = msg.key"
+                        >
+                          <Smile :size="14" aria-hidden="true" />
+                        </button>
+                      </template>
                     </div>
                   </article>
                 </template>
               </template>
+                <button
+                  v-if="messenger.hasNewer.value"
+                  type="button"
+                  class="msg-btn-secondary msg-btn-compact messenger-load-older"
+                  :disabled="loadingNewerHistory"
+                  @click="loadNewerMessages"
+                >
+                  {{ loadingNewerHistory ? site.t('Загружаем', 'Loading') : site.t('Загрузить следующие сообщения', 'Load newer messages') }}
+                </button>
               </div>
             </div>
 
@@ -1790,6 +2254,24 @@ onBeforeUnmount(() => {
               </template>
             </div>
 
+            <!-- Reply preview -->
+            <div v-if="currentReply" class="messenger-reply-bar">
+              <Reply :size="15" aria-hidden="true" />
+              <div class="messenger-reply-copy">
+                <strong>{{ site.t('Ответ', 'Reply') }} · {{ currentReply.senderName }}</strong>
+                <span>{{ currentReply.text || site.t('Вложение', 'Attachment') }}</span>
+              </div>
+              <button
+                type="button"
+                class="msg-btn-icon"
+                :aria-label="site.t('Отменить ответ', 'Cancel reply')"
+                :title="site.t('Отменить ответ', 'Cancel reply')"
+                @click="cancelReply"
+              >
+                <X :size="15" aria-hidden="true" />
+              </button>
+            </div>
+
             <!-- Staged attachment preview -->
             <div v-if="currentStaged" class="messenger-staged">
               <img
@@ -1916,6 +2398,22 @@ onBeforeUnmount(() => {
           <p v-if="!messenger.loading.value">{{ site.t('Выберите канал, группу или личную переписку слева.', 'Choose a channel, group, or direct message on the left.') }}</p>
         </div>
       </section>
+    </div>
+
+    <div
+      v-if="attachmentMenu"
+      ref="attachmentMenuEl"
+      class="messenger-context-menu"
+      role="menu"
+      :aria-label="site.t('Действия с вложением', 'Attachment actions')"
+      :style="{ left: attachmentMenu.x + 'px', top: attachmentMenu.y + 'px' }"
+      @contextmenu.prevent
+      @keydown="onAttachmentMenuKeydown"
+    >
+      <button type="button" role="menuitem" @click="makeStickerFromAttachment">
+        <Sticker :size="16" aria-hidden="true" />
+        {{ site.t('Сделать стикер', 'Make sticker') }}
+      </button>
     </div>
 
     <MessengerDialogs

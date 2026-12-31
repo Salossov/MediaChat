@@ -215,7 +215,7 @@ export function pack(s:Store,route:Routes){
           modrinthProjectId:mrId,
         })
       }
-      return {name:snapshot.name,version:snapshot.version,neoForgeVersion:snapshot.neoForgeVersion,mods,files,optionalGroups:[...groups.values()]}
+      return {name:snapshot.name,version:snapshot.version,releaseId:snapshot.releaseId,neoForgeVersion:snapshot.neoForgeVersion,mods,files,optionalGroups:[...groups.values()]}
     }
     const mods=(await manifest()).map(({path,...entry})=>entry)
     const version=hash(JSON.stringify(mods)).slice(0,16)

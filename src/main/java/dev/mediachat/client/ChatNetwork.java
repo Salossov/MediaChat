@@ -126,16 +126,51 @@ final class ChatNetwork {
         return post("/api/chat/history", body);
     }
 
+    static CompletableFuture<JsonObject> historyAround(String channelId, String around) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channelId", channelId);
+        body.addProperty("around", around);
+        return post("/api/chat/history", body);
+    }
+
+    static CompletableFuture<JsonObject> historyAfter(String channelId, String after) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channelId", channelId);
+        body.addProperty("after", after);
+        return post("/api/chat/history", body);
+    }
+
+    static CompletableFuture<JsonObject> read(String channelId, String messageId) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channelId", channelId);
+        body.addProperty("messageId", messageId);
+        return post("/api/chat/read", body);
+    }
+
+    static CompletableFuture<JsonObject> player(String userId) {
+        return get("/api/chat/player?userId=" + URLEncoder.encode(userId == null ? "" : userId, StandardCharsets.UTF_8));
+    }
+
+    static CompletableFuture<JsonObject> me() {
+        return get("/api/me");
+    }
+
     static CompletableFuture<JsonObject> send(String channelId, String text, JsonObject media) {
-        return send(channelId, UUID.randomUUID().toString(), text, media);
+        return send(channelId, UUID.randomUUID().toString(), text, media, null);
     }
 
     static CompletableFuture<JsonObject> send(String channelId, String clientId, String text, JsonObject media) {
+        return send(channelId, clientId, text, media, null);
+    }
+
+    static CompletableFuture<JsonObject> send(String channelId, String clientId, String text, JsonObject media,
+                                              String replyToId) {
         JsonObject body = new JsonObject();
         body.addProperty("channelId", channelId);
         body.addProperty("clientId", clientId);
         body.addProperty("text", text);
         if (media != null) body.add("media", media);
+        if (replyToId != null && !replyToId.isBlank()) body.addProperty("replyToId", replyToId);
         return post("/api/chat/send", body);
     }
 

@@ -43,6 +43,7 @@ public sealed class Login
 public sealed class Pack
 {
     public string name { get; set; }
+    public string releaseId { get; set; }
     public string version { get; set; }
     public string neoForgeVersion { get; set; }
     public Mod[] mods { get; set; }
@@ -111,6 +112,7 @@ internal sealed class ApiError : Exception
 
 internal enum DownloadSource
 {
+    Cache,
     Modrinth,
     Mirror,
     MirrorFallback

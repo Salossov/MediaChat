@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { effectScope } from 'vue'
 import {
   canonicalMessageKey,
+  normalizeChannel,
   normalizeMessage,
   normalizeReaction,
   parseChatMedia,
@@ -135,6 +136,7 @@ function createMockApi(overrides: Partial<MessengerApi> = {}): MessengerApi {
   return {
     snapshot: async () => defaultSnapshot,
     history: async () => ({ messages: [], hasMore: false, nextBefore: null }),
+    markRead: async () => ({ firstUnreadId: null, unreadCount: 0, lastReadId: null }),
     send: async input => ({
       message: makeMsg({
         id: 'srv-' + input.clientId,
@@ -258,6 +260,112 @@ describe('messengerApi helpers', () => {
     expect(merged.find(m => m.id === 'm1')?.reactions).toEqual([{ emoji: ':ok:', count: 1, me: true }])
     expect(merged.find(m => m.id === 'm2')?.senderId).toBe('u2')
     expect(merged.find(m => m.id === 'm3')?.clientId).toBe('other')
+  })
+})
+
+describe('useMessenger shared read cursor and replies', () => {
+  it('normalizes read cursor and reply fields', () => {
+    const channel = normalizeChannel({
+      id: 'global',
+      kind: 'global',
+      title: 'Общий',
+      ownerId: null,
+      access: 'invite',
+      fullHistory: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      firstUnreadId: 'm2',
+      unreadCount: '3',
+      lastReadId: 'm1',
+    })
+    expect(channel.firstUnreadId).toBe('m2')
+    expect(channel.unreadCount).toBe(3)
+    expect(channel.lastReadId).toBe('m1')
+
+    const message = normalizeMessage({
+      id: 'm3',
+      channelId: 'global',
+      senderId: 'u2',
+      senderName: 'Bob',
+      clientId: 'c3',
+      text: 'reply',
+      media: null,
+      createdAt: '2026-01-01T00:00:03.000Z',
+      replyToId: 'm1',
+      reply: { id: 'm1', senderName: 'Alice', text: 'hello' },
+    })
+    expect(message.replyToId).toBe('m1')
+    expect(message.reply).toEqual({ id: 'm1', senderName: 'Alice', text: 'hello' })
+  })
+
+  it('anchors history around a message and updates the read cursor', async () => {
+    const historyCalls: Array<{ channelId: string; before?: string | null; around?: string | null }> = []
+    const api = createMockApi({
+      snapshot: async () => ({
+        user: makeUser('u1', 'Alice'),
+        serverStatus: 'legacy',
+        activeServerId: null,
+        channels: [{
+          channel: makeChannel('global', { firstUnreadId: 'm2', unreadCount: 2, lastReadId: 'm1' }),
+          messages: [],
+        }],
+      }),
+      history: async (channelId, before, around) => {
+        historyCalls.push({ channelId, before, around })
+        return {
+          messages: [
+            makeMsg({ id: 'm2', createdAt: '2026-01-01T00:00:02.000Z' }),
+            makeMsg({ id: 'm3', createdAt: '2026-01-01T00:00:03.000Z' }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+          hasNewer: false,
+        }
+      },
+      markRead: async (_channelId, messageId) => ({ firstUnreadId: null, unreadCount: 0, lastReadId: messageId }),
+    })
+    const m = useMessenger({ api, autoStart: false, autoConnect: false })
+    await m.refresh()
+    expect(m.channels.value[0].unreadCount).toBe(2)
+
+    expect(await m.loadAround('global', 'm2')).toBe(true)
+    expect(historyCalls).toEqual([{ channelId: 'global', before: null, around: 'm2' }])
+    expect(m.messages.value.map(message => message.id)).toEqual(['m2', 'm3'])
+
+    const position = await m.markRead('global', 'm3')
+    expect(position?.lastReadId).toBe('m3')
+    expect(m.channels.value[0].unreadCount).toBe(0)
+    expect(m.channels.value[0].firstUnreadId).toBeNull()
+  })
+
+  it('keeps distant unread history contiguous across live snapshots', async () => {
+    const message = (index: number) => makeMsg({
+      id: 'm' + index,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    })
+    const api = createMockApi({
+      snapshot: async () => ({
+        user: makeUser('u1', 'Alice'),
+        serverStatus: 'legacy',
+        activeServerId: null,
+        channels: [{ channel: makeChannel('global'), messages: [message(4), message(5)] }],
+      }),
+      history: async (_channelId, _before, around, after) => {
+        if (around) return { messages: [message(1), message(2)], hasMore: false, nextBefore: null, hasNewer: true }
+        expect(after).toBe('m2')
+        return { messages: [message(3), message(4), message(5)], hasMore: false, nextBefore: null, hasNewer: false }
+      },
+    })
+    const messenger = useMessenger({ api, autoStart: false, autoConnect: false })
+    await messenger.refresh()
+    await messenger.loadAround('global', 'm1')
+    await messenger.refresh()
+    expect(messenger.hasNewer.value).toBe(true)
+    expect(messenger.messages.value.map(({ id }) => id)).toEqual(['m1', 'm2'])
+
+    await messenger.loadNewer('global')
+    await messenger.refresh()
+    expect(messenger.hasNewer.value).toBe(false)
+    expect(messenger.messages.value.map(({ id }) => id)).toEqual(['m1', 'm2', 'm3', 'm4', 'm5'])
   })
 })
 

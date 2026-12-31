@@ -110,6 +110,7 @@ internal sealed class DownloadProgressTracker
 
     internal static string FormatSource(DownloadSource source) => source switch
     {
+        DownloadSource.Cache => "уже скачан",
         DownloadSource.Modrinth => "Modrinth",
         DownloadSource.Mirror => "зеркало",
         DownloadSource.MirrorFallback => "зеркало, резерв",

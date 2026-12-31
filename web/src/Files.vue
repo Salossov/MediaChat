@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import {computed,ref,nextTick,onMounted,onUnmounted,watch} from 'vue'
-import {HardDrive,Users,Clock3,Star,Trash2,Folder,FolderPlus,FolderOpen,Upload,Search,LayoutGrid,List,Link2,Download,Copy,File as FileIcon,Music,Film,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Image as ImageIcon,Cloud,Shield,Eye,Ellipsis} from 'lucide-vue-next'
+import {HardDrive,Users,Clock3,Star,Trash2,Folder,FolderPlus,FolderOpen,Upload,Search,LayoutGrid,List,Link2,Download,Copy,File as FileIcon,Music,Film,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Image as ImageIcon,Cloud,Shield,Eye,Ellipsis,Sticker,MessageCircle} from 'lucide-vue-next'
 import {useSite} from './store'
 import {editorFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,type FileItem} from './api'
+import {createClientId,messengerApi} from './messengerApi'
+import {isStickerImageSource,prepareStickerSource} from './stickerSource'
 import {useDiskTransfers} from './disk-transfer'
 import EntityPicker from './EntityPicker.vue'
 import PlayerAvatar from './PlayerAvatar.vue'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 import './files.css'
 
 type Role='viewer'|'editor'
@@ -31,7 +33,12 @@ const pending=ref<{action:'revoke'|'delete',file:DriveFile}>()
 const contextMenu=ref<{file:DriveFile,x:number,y:number,trigger:HTMLElement|null}|null>(null)
 const contextMenuEl=ref<HTMLElement>()
 const driveUsers=ref<Player[]>([]),usersLoading=ref(false),usersError=ref(''),retryUsers=ref(0)
-const emit=defineEmits<{edit:[file:File]}>()
+const emit=defineEmits<{edit:[file:File];sticker:[file:File]}>()
+const chatDialog=ref<HTMLDialogElement>()
+const chatDialogFile=ref<DriveFile|null>(null)
+const chatChannels=ref<Array<{id:string;title:string;kind:string}>>([])
+const chatChannelId=ref('')
+const chatLoading=ref(false),chatSending=ref(false),chatError=ref(''),chatMaxBytes=ref(20*1024*1024)
 const disk=ref<Disk>(),scope=ref<keyof typeof sections>('mine'),folder=ref<string|null>(null)
 const isCommon=computed(()=>admin.value?target.value==='':scope.value==='common')
 const query=ref(''),filter=ref('all'),type=ref('all'),sort=ref('newest'),grid=ref(false)
@@ -219,8 +226,31 @@ function closeContextMenu(restoreFocus=false){
   detachMenuListeners()
   if(restoreFocus)trigger?.focus()
 }
+function isOwnedFile(item:Item):boolean{
+  return item.access==='owner'||(isCommon.value&&item.ownerId===site.user?.id)
+}
+function chatUploadMime(item:Item):string{
+  const mime=(isFile(item)?item.mime:'').toLowerCase()
+  if(mime==='application/octet-stream'&&/\.gif$/i.test(item.name))return 'image/gif'
+  return mime
+}
+function canMakeSticker(item:Item):boolean{
+  return !admin.value&&!item.trashedAt&&isFile(item)&&isOwnedFile(item)&&isStickerImageSource(item.mime,item.name)
+}
+function canSendToChat(item:Item):boolean{
+  if(admin.value||item.trashedAt||!isFile(item)||!isOwnedFile(item))return false
+  if(!site.can('game.join')||!site.can('chat.send'))return false
+  return ['image/png','image/jpeg','image/webp','image/gif'].includes(chatUploadMime(item))
+}
 function onFileContextMenu(event:MouseEvent|KeyboardEvent,item:Item){
-  if((!admin.value&&(!isCommon.value||item.ownerId!==site.user?.id))||!isFile(item))return
+  if(!isFile(item))return
+  if(admin.value){
+    // Administrators and shared-drive moderators keep the existing moderation menu.
+  }else if(isCommon.value){
+    if(item.ownerId!==site.user?.id)return
+  }else if(item.trashedAt){
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   const trigger=event.currentTarget as HTMLElement|null
@@ -476,6 +506,66 @@ function edit(){
     if(valid()&&item.id===current.value?.id)emit('edit',source)
   })
 }
+function makeStickerFromMenu(item:DriveFile){
+  closeContextMenu()
+  if(busy.value||!canMakeSticker(item))return
+  void run(async valid=>{
+    status.value='Готовим стикер…'
+    const source=await editorFile(item,{maxBytes:64*1024*1024})
+    const prepared=await prepareStickerSource(source)
+    if(valid())emit('sticker',prepared)
+  })
+}
+async function loadChatTargets(){
+  chatLoading.value=true;chatError.value=''
+  try{
+    const snap=await get<{channels:Array<{channel:{id:string;title:string;kind:string}}>;chatMediaMaxBytes?:number}>('/api/chat')
+    chatMaxBytes.value=typeof snap.chatMediaMaxBytes==='number'&&snap.chatMediaMaxBytes>0?snap.chatMediaMaxBytes:20*1024*1024
+    chatChannels.value=snap.channels.map(entry=>entry.channel)
+    if(!chatChannels.value.some(channel=>channel.id===chatChannelId.value))chatChannelId.value=chatChannels.value[0]?.id??''
+    if(!chatChannels.value.length)chatError.value='Нет доступных чатов.'
+  }catch(e){chatError.value=errorText(e)}
+  finally{chatLoading.value=false}
+}
+function openSendToChat(item:DriveFile){
+  closeContextMenu()
+  if(chatSending.value||!canSendToChat(item))return
+  chatDialogFile.value=item
+  chatChannelId.value=''
+  chatChannels.value=[]
+  chatError.value=''
+  chatDialog.value?.showModal()
+  void loadChatTargets()
+}
+async function sendFileToChat(){
+  const item=chatDialogFile.value,channelId=chatChannelId.value
+  if(!item||!channelId||chatSending.value||!canSendToChat(item))return
+  if(item.size>chatMaxBytes.value){chatError.value='Файл больше допустимого размера вложения: '+bytes(chatMaxBytes.value)+'.';return}
+  chatSending.value=true;chatError.value=''
+  let uploadedId=''
+  try{
+    const source=await editorFile(item,{maxBytes:chatMaxBytes.value})
+    const mime=chatUploadMime(item)
+    const file=source.type===mime?source:new File([source],source.name,{type:mime})
+    const uploaded=await messengerApi.uploadMedia(file,channelId,file.name)
+    uploadedId=uploaded.id
+    const {message}=await messengerApi.send({
+      channelId,
+      text:'',
+      clientId:createClientId(),
+      media:{kind:'image',mediaId:uploaded.id},
+    })
+    uploadedId=''
+    const title=chatChannels.value.find(channel=>channel.id===channelId)?.title??''
+    chatDialog.value?.close()
+    chatDialogFile.value=null
+    site.note(title?`Изображение отправлено в чат «${title}»`:'Изображение отправлено в чат')
+    site.openChat(channelId,message.id)
+  }catch(e){
+    if(uploadedId)void messengerApi.deleteMedia(uploadedId).catch(()=>{})
+    chatError.value=errorText(e)
+  }finally{chatSending.value=false}
+}
 watch(()=>transfers.completedVersion,()=>{
   const done=transfers.lastCompleted
   if(!done||done.userId!==site.user?.id)return
@@ -637,6 +727,8 @@ function drop(e:DragEvent,i?:Item){
             <template v-if="file"><span>Размер</span><strong>{{bytes(file.size)}}</strong></template>
           </div>
           <button v-if="allowEdit" class="primary" :disabled="busy" @click="edit"><Scissors :size="17"/>Открыть в редакторе</button>
+          <button v-if="file&&canMakeSticker(file)" class="secondary" :disabled="busy" @click="makeStickerFromMenu(file)"><Sticker :size="17"/>Сделать стикер</button>
+          <button v-if="file&&canSendToChat(file)" class="secondary" :disabled="busy" @click="openSendToChat(file)"><MessageCircle :size="17"/>Отправить в чат</button>
           <a v-if="file&&url" class="secondary" :href="url" :download="file.name"><Download :size="16"/>Скачать</a>
           <button v-if="personal" class="secondary" :disabled="busy" @click="show('access')"><Users :size="16"/>Управление доступом</button>
           <button v-if="file&&personal&&(site.can('files.share')||link)" class="link" :disabled="busy" @click="toggleLink"><Link2 :size="16"/>{{link?'Отключить ссылку':'Включить ссылку'}}</button>
@@ -658,13 +750,19 @@ function drop(e:DragEvent,i?:Item){
       <button v-if="!contextMenu.file.trashedAt" type="button" role="menuitem" :disabled="busy" @click="previewFromMenu(contextMenu.file)">
         <Eye :size="16"/>Просмотр
       </button>
+      <button v-if="canMakeSticker(contextMenu.file)" type="button" role="menuitem" :disabled="busy" @click="makeStickerFromMenu(contextMenu.file)">
+        <Sticker :size="16"/>Сделать стикер
+      </button>
+      <button v-if="canSendToChat(contextMenu.file)" type="button" role="menuitem" :disabled="busy" @click="openSendToChat(contextMenu.file)">
+        <MessageCircle :size="16"/>Отправить в чат
+      </button>
       <button v-if="admin&&isCommon" type="button" role="menuitem" :disabled="busy" @click="selectAdminDrive(contextMenu.file.ownerId)">
         <HardDrive :size="16"/>Диск игрока
       </button>
-      <button v-if="shared(contextMenu.file)&&!contextMenu.file.trashedAt" type="button" role="menuitem" :disabled="busy" @click="confirmAdminAction('revoke',contextMenu.file)">
+      <button v-if="canModerate&&shared(contextMenu.file)&&!contextMenu.file.trashedAt" type="button" role="menuitem" :disabled="busy" @click="confirmAdminAction('revoke',contextMenu.file)">
         <Link2 :size="16"/>Отозвать ссылку
       </button>
-      <button type="button" role="menuitem" class="danger-item" :disabled="busy" @click="confirmAdminAction('delete',contextMenu.file)">
+      <button v-if="canModerate" type="button" role="menuitem" class="danger-item" :disabled="busy" @click="confirmAdminAction('delete',contextMenu.file)">
         <Trash2 :size="16"/>Удалить файл
       </button>
     </div>
@@ -678,6 +776,26 @@ function drop(e:DragEvent,i?:Item){
         <button class="subtle" autofocus :disabled="busy" @click="adminDialog?.close()">Отмена</button>
         <button class="primary danger" :disabled="busy||!pending" @click="executeAdminAction">{{pending?.action==='delete'?'Удалить навсегда':'Отозвать ссылку'}}</button>
       </div>
+    </dialog>
+    <dialog ref="chatDialog" aria-labelledby="drive-chat-title" @close="chatDialogFile=null;chatError=''" @cancel="chatSending&&$event.preventDefault()">
+      <div class="spread"><h2 id="drive-chat-title">Отправить в чат</h2><button class="icon" type="button" aria-label="Закрыть" :disabled="chatSending" @click="chatDialog?.close()"><X :size="19"/></button></div>
+      <template v-if="chatDialogFile">
+        <p>«{{ chatDialogFile.name }}»</p>
+        <p v-if="chatLoading" role="status">Загружаем чаты…</p>
+        <template v-else>
+          <label>Чат
+            <select v-model="chatChannelId" :disabled="chatSending||!chatChannels.length">
+              <option v-for="ch in chatChannels" :key="ch.id" :value="ch.id">{{ ch.title }}</option>
+            </select>
+          </label>
+          <small>Файл будет загружен в выбранный чат как вложение. Доступ к файлу проверяется по вашим правам на диске.</small>
+        </template>
+        <span v-if="chatError" role="alert" class="error">{{ chatError }}</span>
+        <div class="actions">
+          <button type="button" class="subtle" :disabled="chatSending" @click="chatDialog?.close()">Отмена</button>
+          <button type="button" class="primary" :disabled="chatSending||chatLoading||!chatChannelId||!chatDialogFile" @click="sendFileToChat">{{ chatSending ? 'Отправляем…' : 'Отправить' }}</button>
+        </div>
+      </template>
     </dialog>
     <dialog ref="dialog" :class="{'drive-lightbox':mode==='preview'}" @close="mode='create'" @cancel="busy&&$event.preventDefault()" aria-labelledby="drive-dialog">
       <div class="spread"><h2 id="drive-dialog">{{mode==='preview'?file?.name:titles[mode]}}</h2><button class="icon" aria-label="Закрыть" :disabled="busy" @click="dialog?.close()"><X :size="19"/></button></div>

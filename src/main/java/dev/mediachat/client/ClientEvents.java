@@ -106,6 +106,12 @@ public final class ClientEvents {
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onSystemChat(ClientChatReceivedEvent.System event) {
         ChatVanillaBridge.onSystemChat(event);
+        if (!event.isOverlay()) ChatHud.onVanillaMessage(Minecraft.getInstance());
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void onPlayerChat(ClientChatReceivedEvent.Player event) {
+        ChatHud.onVanillaMessage(Minecraft.getInstance());
     }
 
     @SubscribeEvent
@@ -114,6 +120,15 @@ public final class ClientEvents {
         if (VanillaGuiLayers.CHAT.equals(event.getName())
                 && (screen instanceof ChatPreview || screen instanceof ChatSettingsScreen)) {
             event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent
+    public static void renderChatHud(RenderGuiLayerEvent.Post event) {
+        if (VanillaGuiLayers.CHAT.equals(event.getName())) {
+            Minecraft mc = Minecraft.getInstance();
+            ChatHud.render(mc, event.getGuiGraphics());
+            ChatHud.renderHudNotifications(mc, event.getGuiGraphics());
         }
     }
 
@@ -154,6 +169,7 @@ public final class ClientEvents {
     }
 
     private static void resetSession(ClientPacketListener connection, String token) {
+        ChatHud.clear();
         active = false;
         connected = false;
         connecting = false;
@@ -343,12 +359,16 @@ public final class ClientEvents {
     }
 
     private static void handleChat(JsonObject payload) {
-        ChatListener listener = chatListener;
-        if (listener == null) return;
         String channelId = optionalBoundedString(payload.get("channelId"), MAX_ID_LENGTH);
         String action = optionalBoundedString(payload.get("action"), 32);
+        String channelKind = optionalBoundedString(payload.get("channelKind"), 16);
         if (channelId == null) return;
-        listener.onChatInvalidated(channelId, action == null ? "message" : action);
+        ChatListener listener = chatListener;
+        if (listener != null) {
+            listener.onChatInvalidated(channelId, action == null ? "message" : action);
+        } else if (action == null || action.equals("message")) {
+            ChatHud.fetchRecent(Minecraft.getInstance(), channelId, channelKind == null ? "" : channelKind);
+        }
     }
 
     private static String optionalBoundedString(JsonElement element, int maxLength) {

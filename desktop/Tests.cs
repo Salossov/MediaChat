@@ -750,6 +750,18 @@ internal static class Tests
             File.ReadAllText(Path.Combine(instanceA, "mods", "mod.jar")) == "v1" &&
             !Directory.Exists(Path.Combine(instanceB, "mods")),
             "auto-update applies to once-chosen instance after game closes");
+        Assert(fake.Downloads == 0, "resumed update reuses the verified download");
+
+        var managed = Path.Combine(instanceA, "mods", "mod.jar");
+        var extra = Path.Combine(instanceA, "mods", "extra.jar");
+        File.Delete(managed);
+        File.WriteAllText(extra, "player mod");
+        var repair = new Installer(store, api, _ => null);
+        await repair.Install(instanceA, fake.Manifest, Token, CT);
+        Assert(!File.Exists(managed), "regular update keeps the user's deletion");
+        await repair.Install(instanceA, fake.Manifest, Token, CT, repairMissing: true);
+        Assert(File.ReadAllText(managed) == "v1" && File.ReadAllText(extra) == "player mod" && fake.Downloads == 1,
+            "explicit repair restores the managed file and leaves the player's mod");
     }
 
     private static async Task LivePackUpdates(string root)

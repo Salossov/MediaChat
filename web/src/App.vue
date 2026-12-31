@@ -70,6 +70,7 @@ function onWardrobePart(next:Part){
 const source=shallowRef<File>()
 const selectedId=ref('')
 const packTarget=ref<{id:string,kind:'sticker'|'emoji'}>()
+const stickerOriginChannelId=ref<string|null>(null)
 const communityBell=ref<InstanceType<typeof CommunityBell>>()
 const notificationDrawer=ref<InstanceType<typeof NotificationDrawer>>()
 const adminTargetId=ref<string|null>(null)
@@ -83,6 +84,9 @@ function openNotifications(){notificationDrawer.value?.open()}
 function openFriends(){
   site.messengerView='friends'
   site.page='messenger'
+}
+function openChatFromNotification(payload:{channelId:string;messageId:string|null}){
+  site.openChat(payload.channelId,payload.messageId)
 }
 function openDrive(id:string){adminTargetId.value=id;site.page='files'}
 function navigate(id:keyof typeof onlineSections){
@@ -99,7 +103,7 @@ watch(()=>site.page,(page,previous)=>{
     stageLook.value={...site.account.look}
     stagePart.value='skin'
   }
-  if(page!=='converter')source.value=undefined
+  if(page!=='converter'){source.value=undefined;stickerOriginChannelId.value=null}
   if(page!=='files')adminTargetId.value=null
   if(!(isProfilePage(page)&&isProfilePage(previous)))window.scrollTo(0,0)
 },{immediate:true})
@@ -113,8 +117,26 @@ watch(()=>site.account.id,()=>{
   stagePart.value='skin'
 })
 function editFile(file:File){
+  stickerOriginChannelId.value=null
   source.value=file
   site.page='converter'
+}
+function stickerFromFile(file:File){
+  stickerOriginChannelId.value=null
+  source.value=file
+  site.page='converter'
+}
+function stickerFromChat(payload:{file:File;channelId:string}){
+  stickerOriginChannelId.value=payload.channelId
+  source.value=payload.file
+  site.page='converter'
+}
+function studioAdded(packId:string,kind:'sticker'|'emoji'){
+  packTarget.value={id:packId,kind}
+  const origin=stickerOriginChannelId.value
+  stickerOriginChannelId.value=null
+  if(origin)site.openChat(origin)
+  else site.page='packs'
 }
 const logout=ref<HTMLDialogElement>()
 const leaving=ref(false), logoutError=ref('')
@@ -284,11 +306,11 @@ async function signOut(){
         </div>
         <template v-else>
           <h1 v-if="showHeading" class="ts-title">{{pageTitle}}</h1>
-          <Messenger v-if="site.page==='messenger'&&site.user&&site.can('game.join')" :key="site.user.id" @changed="communityBell?.refresh()"/>
+          <Messenger v-if="site.page==='messenger'&&site.user&&site.can('game.join')" :key="site.user.id" @changed="communityBell?.refresh()" @make-sticker="stickerFromChat"/>
           <p v-else-if="site.page==='messenger'&&site.user" role="alert">{{site.t('Для доступа к чатам нужно разрешение на вход в игру.','Game join permission is required to access chats.')}}</p>
           <Studio v-else-if="site.page==='converter'" :source="source" @saved="selectedId=$event"
-                  @added="(id,kind)=>{packTarget={id,kind};site.page='packs'}"/>
-          <Files v-else-if="site.page==='files'&&site.online" v-model:admin-target-id="adminTargetId" v-model:selected-id="selectedId" @edit="editFile"/>
+                  @added="studioAdded"/>
+          <Files v-else-if="site.page==='files'&&site.online" v-model:admin-target-id="adminTargetId" v-model:selected-id="selectedId" @edit="editFile" @sticker="stickerFromFile"/>
           <Packs v-else-if="site.page==='packs'&&site.can('packs.view')"
                  :selected-pack-id="packTarget?.id" :selected-kind="packTarget?.kind"/>
           <template v-else-if="site.page==='admin'&&canAdmin">
@@ -342,7 +364,7 @@ async function signOut(){
       </dialog>
     </template>
     <DiskUploads v-if="site.online&&site.user" :key="site.user.id"/>
-    <NotificationDrawer v-if="site.online&&site.user" ref="notificationDrawer" @changed="communityBell?.refresh()" @open-community="openFriends"/>
+    <NotificationDrawer v-if="site.online&&site.user" ref="notificationDrawer" @changed="communityBell?.refresh()" @open-community="openFriends" @open-chat="openChatFromNotification"/>
     <dialog ref="noticeDialog" class="modal-dialog" role="alertdialog" aria-labelledby="notice-title" aria-describedby="notice-body" @cancel.prevent="closeNotice">
       <div class="modal-dialog-head">
         <h2 id="notice-title">{{isMicrosoftNotice?site.t('Вход через Microsoft','Microsoft sign-in'):site.t('Ошибка','Error')}}</h2>

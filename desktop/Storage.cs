@@ -47,6 +47,7 @@ internal sealed class Storage
     private readonly string devicePath;
     internal string Root => root;
     internal string UpdaterRoot { get; }
+    internal string DownloadRoot { get; }
 
     internal Storage(string root, string origin)
     {
@@ -58,6 +59,7 @@ internal sealed class Storage
         exportReceiptsPath = Path.Combine(root, scope + ".exports");
         devicePath = Path.Combine(root, scope + ".device");
         UpdaterRoot = Path.Combine(root, "updater", scope);
+        DownloadRoot = Path.Combine(root, "downloads", scope);
     }
 
     internal static string PreferredOrigin(string root)

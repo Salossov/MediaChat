@@ -12,7 +12,7 @@
   --adm-text-2: var(--dim);
   --adm-text-3: color-mix(in srgb, var(--dim) 86%, var(--night));
   --adm-accent: var(--accent);
-  --adm-accent-text: var(--fw-accent-text, #91d4ad);
+  --adm-accent-text: var(--workspace-accent-text, #91d4ad);
   --adm-accent-soft: var(--active);
   --adm-accent-line: var(--active-line);
   --adm-accent-ink: var(--ink);

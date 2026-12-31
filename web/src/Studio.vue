@@ -24,7 +24,7 @@ import Converter from './Converter.vue'
 import FrameTools from './FrameTools.vue'
 import DriveFilePicker from './DriveFilePicker.vue'
 import type {DrivePickerAccept,DrivePickerFile} from './drivePicker'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 import './cut.css'
 import './studio-mobile.css'
 const props=defineProps<{source?:File}>()

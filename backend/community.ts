@@ -3,6 +3,7 @@ import {online} from './servers'
 
 type FriendRow={id:string,name:string}
 type NoticeRow={id:string,userId:string,kind:string,text:string,createdAt:string,readAt:string|null}
+type ChatNoticeTarget={channelId:string,messageId:string}
 const initialized=new WeakSet<Store>()
 
 function schema(s:Store){
@@ -24,6 +25,9 @@ function schema(s:Store){
       id TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       kind TEXT NOT NULL,text TEXT NOT NULL,createdAt TEXT NOT NULL,readAt TEXT);
     CREATE INDEX IF NOT EXISTS community_notifications_user ON community_notifications(userId,createdAt DESC,id);
+    CREATE TABLE IF NOT EXISTS community_notification_targets(
+      id TEXT PRIMARY KEY REFERENCES community_notifications(id) ON DELETE CASCADE,
+      channelId TEXT NOT NULL,messageId TEXT NOT NULL);
   `)
   initialized.add(s)
 }
@@ -43,10 +47,14 @@ export function blockedIds(s:Store,userId:string):Set<string>{
   ).map(row=>row.id))
 }
 
-export function notify(s:Store,userId:string,kind:string,text:string):void{
+export function notify(s:Store,userId:string,kind:string,text:string,target?:ChatNoticeTarget):void{
   schema(s)
   const safeKind=/^[a-z][a-z0-9._-]{0,47}$/.test(kind)?kind:'community.notice'
-  s.run('INSERT INTO community_notifications(id,userId,kind,text,createdAt) VALUES(?,?,?,?,?)',uuid(),userId,safeKind,String(text).slice(0,500),now())
+  const id=uuid()
+  s.atomic(()=>{
+    s.run('INSERT INTO community_notifications(id,userId,kind,text,createdAt) VALUES(?,?,?,?,?)',id,userId,safeKind,String(text).slice(0,500),now())
+    if(target)s.run('INSERT INTO community_notification_targets(id,channelId,messageId) VALUES(?,?,?)',id,target.channelId,target.messageId)
+  })
 }
 
 function pair(a:string,b:string){return a<b?[a,b] as const:[b,a] as const}
@@ -132,8 +140,8 @@ export function community(s:Store,route:Routes){
   })
 
   route('GET','/api/notifications',(req)=>{
-    const me=current(s,req),notifications=s.all<NoticeRow>(`SELECT id,userId,kind,text,createdAt,readAt FROM community_notifications
-      WHERE userId=? ORDER BY createdAt DESC,id DESC LIMIT 100`,me.id)
+    const me=current(s,req),notifications=s.all<NoticeRow&Partial<ChatNoticeTarget>>(`SELECT n.id,n.userId,n.kind,n.text,n.createdAt,n.readAt,t.channelId,t.messageId FROM community_notifications n
+      LEFT JOIN community_notification_targets t ON t.id=n.id WHERE n.userId=? ORDER BY n.createdAt DESC,n.id DESC LIMIT 100`,me.id)
     return {notifications,unread:notifications.filter(row=>!row.readAt).length}
   })
 

@@ -32,6 +32,8 @@ internal static class OptionalMods
         var expanded = Expand(pack, selectedIds);
         return new Pack
         {
+            name = pack.name,
+            releaseId = pack.releaseId,
             version = pack.version,
             neoForgeVersion = pack.neoForgeVersion,
             mods = pack.mods.Concat((pack.optionalGroups ?? Array.Empty<OptionalModGroup>())

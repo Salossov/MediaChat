@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto'
 import {createReadStream,existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
 import {open} from 'node:fs/promises'
 import {basename,join} from 'node:path'
-import {actor,check,json,now,Problem,type Routes,type Store} from './core'
+import {actor,check,json,now,Problem,session,type Routes,type Store} from './core'
 import {validatePackDependencies} from './pack-dependencies'
 import {outboundFetch} from './outbound-proxy'
 import {
@@ -162,6 +162,7 @@ type ReleaseMetaRow=Omit<ReleaseRow,'manifest'>&{
 type ReleaseSummary={
   id:string
   channel:ReleaseChannel
+  channels:ReleaseChannel[]
   version:string
   name:string|null
   neoForgeVersion:string
@@ -173,6 +174,9 @@ type ReleaseSummary={
   createdBy:string|null
   createdByName:string|null
   active:boolean
+  promotedAt:string|null
+  promotedByName:string|null
+  installedCount:number
 }
 type ChannelSummary={
   channel:ReleaseChannel
@@ -188,6 +192,23 @@ type ChannelSummary={
   updatedBy:string|null
   updatedByName:string|null
   isCurrentDraft:boolean
+  installedCount:number
+}
+type ReleaseDiffChange='added'|'removed'|'changed'
+type ReleaseDiffEntry={
+  path:string
+  kind:Kind
+  change:ReleaseDiffChange
+  title?:string
+  version?:string
+  oldSha256?:string
+  newSha256?:string
+  oldSize?:number
+  newSize?:number
+  oldVersion?:string
+  newVersion?:string
+  oldTitle?:string
+  newTitle?:string
 }
 type ChannelAccessEntry={
   userId:string
@@ -652,7 +673,22 @@ CREATE TABLE IF NOT EXISTS pack_channel_access(
   channel text NOT NULL CHECK(channel IN ('stable','test')),
   updatedAt text NOT NULL,
   updatedBy text
-);`)
+);
+CREATE TABLE IF NOT EXISTS pack_release_promotions(
+  releaseId text NOT NULL REFERENCES pack_releases(id) ON DELETE CASCADE,
+  channel text NOT NULL CHECK(channel IN ('stable','test')),
+  promotedAt text NOT NULL,
+  promotedBy text,
+  PRIMARY KEY(releaseId,channel)
+);
+CREATE TABLE IF NOT EXISTS pack_install_reports(
+  releaseId text NOT NULL REFERENCES pack_releases(id) ON DELETE CASCADE,
+  userId text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  firstInstalledAt text NOT NULL,
+  lastInstalledAt text NOT NULL,
+  PRIMARY KEY(releaseId,userId)
+);
+CREATE INDEX IF NOT EXISTS packInstallReportsRelease ON pack_install_reports(releaseId);`)
   const releaseColumns=dbAll<{name:string}>(s,'PRAGMA table_info(pack_releases)').map(column=>column.name)
   if(!releaseColumns.includes('neoForgeVersion'))
     s.db.exec('ALTER TABLE pack_releases ADD COLUMN neoForgeVersion text')
@@ -705,6 +741,14 @@ function buildChannelsState(s:Store,state:State){
     s,
     'SELECT id,channel,version,packName,neoForgeVersion,revision,note,seq,itemCount,totalSize,createdAt,createdBy FROM pack_releases ORDER BY seq DESC,createdAt DESC'
   )
+  const promotionRows=dbAll<{releaseId:string,channel:ReleaseChannel,promotedAt:string,promotedBy:string|null}>(
+    s,
+    'SELECT releaseId,channel,promotedAt,promotedBy FROM pack_release_promotions ORDER BY promotedAt'
+  )
+  const installRows=dbAll<{releaseId:string,installedCount:number|string}>(
+    s,
+    'SELECT releaseId,count(*) AS installedCount FROM pack_install_reports GROUP BY releaseId'
+  )
   const accessRows=dbAll<{userId:string,name:string,email:string,linked:number,channel:ReleaseChannel,updatedAt:string,updatedBy:string|null}>(
     s,
     "SELECT a.userId,u.name,u.email,u.minecraft IS NOT NULL AS linked,a.channel,a.updatedAt,a.updatedBy FROM pack_channel_access a JOIN users u ON u.id=a.userId WHERE a.channel='test' ORDER BY u.name"
@@ -713,9 +757,22 @@ function buildChannelsState(s:Store,state:State){
   for(const row of channelRows)activeByChannel.set(row.channel,{activeReleaseId:row.activeReleaseId,updatedAt:row.updatedAt,updatedBy:row.updatedBy})
   const releaseById=new Map<string,ReleaseMetaRow>()
   for(const row of releaseRows)releaseById.set(row.id,row)
+  const channelsByRelease=new Map<string,Set<ReleaseChannel>>()
+  for(const row of releaseRows)channelsByRelease.set(row.id,new Set([row.channel]))
+  const promotionByRelease=new Map<string,{promotedAt:string,promotedBy:string|null}>()
+  for(const row of promotionRows){
+    const channels=channelsByRelease.get(row.releaseId)
+    if(channels)channels.add(row.channel)
+    if(row.channel==='stable'&&!promotionByRelease.has(row.releaseId)){
+      promotionByRelease.set(row.releaseId,{promotedAt:row.promotedAt,promotedBy:row.promotedBy})
+    }
+  }
+  const installCounts=new Map<string,number>()
+  for(const row of installRows)installCounts.set(row.releaseId,Number(row.installedCount)||0)
   const names=userNames(s,[
     ...channelRows.map(row=>row.updatedBy),
     ...releaseRows.map(row=>row.createdBy),
+    ...promotionRows.map(row=>row.promotedBy),
   ])
   const summarize=(channel:ReleaseChannel):ChannelSummary=>{
     const entry=activeByChannel.get(channel)
@@ -734,26 +791,34 @@ function buildChannelsState(s:Store,state:State){
       updatedBy:entry?.updatedBy??active?.createdBy??null,
       updatedByName:(entry?.updatedBy?names.get(entry.updatedBy):active?.createdBy?names.get(active.createdBy):null)??null,
       isCurrentDraft:Boolean(active&&active.revision===state.revision),
+      installedCount:active?installCounts.get(active.id)??0:0,
     }
   }
   const stable=summarize('stable')
   const test=summarize('test')
   const activeIds=new Set([stable.activeReleaseId,test.activeReleaseId].filter((id):id is string=>Boolean(id)))
-  const releases:ReleaseSummary[]=releaseRows.map(row=>({
-    id:row.id,
-    channel:row.channel,
-    version:row.version,
-    name:row.packName??null,
-    neoForgeVersion:recommendedNeoForge(row.neoForgeVersion),
-    revision:row.revision,
-    note:row.note,
-    fileCount:row.itemCount,
-    totalSize:row.totalSize,
-    createdAt:row.createdAt,
-    createdBy:row.createdBy,
-    createdByName:row.createdBy?names.get(row.createdBy)??null:null,
-    active:activeIds.has(row.id),
-  }))
+  const releases:ReleaseSummary[]=releaseRows.map(row=>{
+    const promoted=promotionByRelease.get(row.id)
+    return {
+      id:row.id,
+      channel:row.channel,
+      channels:[...(channelsByRelease.get(row.id)??new Set([row.channel]))].sort((a,b)=>a==='stable'?-1:b==='stable'?1:0),
+      version:row.version,
+      name:row.packName??null,
+      neoForgeVersion:recommendedNeoForge(row.neoForgeVersion),
+      revision:row.revision,
+      note:row.note,
+      fileCount:row.itemCount,
+      totalSize:row.totalSize,
+      createdAt:row.createdAt,
+      createdBy:row.createdBy,
+      createdByName:row.createdBy?names.get(row.createdBy)??null:null,
+      active:activeIds.has(row.id),
+      promotedAt:promoted?.promotedAt??null,
+      promotedByName:promoted?.promotedBy?names.get(promoted.promotedBy)??null:null,
+      installedCount:installCounts.get(row.id)??0,
+    }
+  })
   const testAccess:ChannelAccessEntry[]=accessRows.map(row=>({
     userId:row.userId,
     name:row.name,
@@ -764,6 +829,69 @@ function buildChannelsState(s:Store,state:State){
     updatedBy:row.updatedBy,
   }))
   return {channels:{stable,test},releases,testAccess}
+}
+function releaseChannels(s:Store,release:{id:string,channel:ReleaseChannel}){
+  const channels=new Set<ReleaseChannel>([release.channel])
+  for(const row of dbAll<{channel:ReleaseChannel}>(s,'SELECT channel FROM pack_release_promotions WHERE releaseId=?',release.id)){
+    if(isChannel(row.channel))channels.add(row.channel)
+  }
+  return [...channels].sort((a,b)=>a==='stable'?-1:b==='stable'?1:0)
+}
+function releaseInChannel(s:Store,release:{id:string,channel:ReleaseChannel},channel:ReleaseChannel){
+  if(release.channel===channel)return true
+  return Boolean(dbOne<{ok:number}>(s,'SELECT 1 AS ok FROM pack_release_promotions WHERE releaseId=? AND channel=?',release.id,channel))
+}
+function buildReleaseDiff(baseItems:PublishedItem[],targetItems:PublishedItem[]){
+  const baseByPath=new Map<string,PublishedItem>()
+  for(const item of baseItems)baseByPath.set(item.path.toLowerCase(),item)
+  const targetByPath=new Map<string,PublishedItem>()
+  for(const item of targetItems)targetByPath.set(item.path.toLowerCase(),item)
+  const entries:ReleaseDiffEntry[]=[]
+  let unchanged=0
+  for(const [key,next] of targetByPath){
+    const prev=baseByPath.get(key)
+    if(!prev){
+      entries.push({
+        path:next.path,kind:next.kind,change:'added',
+        ...(next.title?{title:next.title}:{}),
+        ...(next.version?{version:next.version}:{}),
+        newSha256:next.sha256,newSize:next.size,
+        ...(next.version?{newVersion:next.version}:{}),
+        ...(next.title?{newTitle:next.title}:{}),
+      })
+      continue
+    }
+    if(prev.sha256===next.sha256&&prev.size===next.size){
+      unchanged++
+      continue
+    }
+    entries.push({
+      path:next.path,kind:next.kind,change:'changed',
+      ...(next.title?{title:next.title}:{}),
+      ...(next.version?{version:next.version}:{}),
+      oldSha256:prev.sha256,newSha256:next.sha256,
+      oldSize:prev.size,newSize:next.size,
+      ...(prev.version?{oldVersion:prev.version}:{}),
+      ...(next.version?{newVersion:next.version}:{}),
+      ...(prev.title?{oldTitle:prev.title}:{}),
+      ...(next.title?{newTitle:next.title}:{}),
+    })
+  }
+  for(const [key,prev] of baseByPath){
+    if(targetByPath.has(key))continue
+    entries.push({
+      path:prev.path,kind:prev.kind,change:'removed',
+      ...(prev.title?{title:prev.title}:{}),
+      ...(prev.version?{version:prev.version}:{}),
+      oldSha256:prev.sha256,oldSize:prev.size,
+      ...(prev.version?{oldVersion:prev.version}:{}),
+      ...(prev.title?{oldTitle:prev.title}:{}),
+    })
+  }
+  entries.sort((a,b)=>a.path.localeCompare(b.path,'ru'))
+  const summary={added:0,removed:0,changed:0,unchanged}
+  for(const entry of entries)summary[entry.change]++
+  return {summary,entries}
 }
 const snapshot=(s:Store,state:State,items:Item[]=state.items)=>({
   name:state.name??'',version:state.publishedVersion??'',revision:state.revision,neoForgeVersion:recommendedNeoForge(state.neoForgeVersion),
@@ -815,7 +943,7 @@ function releaseDownloadIndex(s:Store,id:string){
 export function publishedPack(s:Store,userId?:string){
   const {assigned,effective,release}=resolveActiveRelease(s,userId,activeReleaseFor)
   if(!release)return null
-  return {name:release.packName??null,version:release.version,neoForgeVersion:recommendedNeoForge(release.neoForgeVersion),channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
+  return {releaseId:release.id,name:release.packName??null,version:release.version,neoForgeVersion:recommendedNeoForge(release.neoForgeVersion),channel:effective,assignedChannel:assigned,items:parseReleaseManifest(release.manifest).map(stripUpdate)}
 }
 export function effectivePackRelease(s:Store,userId?:string){
   return resolveActiveRelease(s,userId,(store,channel)=>dbOne<{id:string,version:string,packName:string|null}>(
@@ -866,6 +994,46 @@ export function registerPackAdmin(
     })
   }
   const draft=(state:State,items?:Item[])=>snapshot(s,state,items)
+  route('POST','/api/pack/install-report',async req=>{
+    const active=session(s,req,'desktop')
+    const body=await json(req,16000)
+    const releaseId=typeof body.releaseId==='string'?body.releaseId.trim():''
+    check(releaseId&&releaseId.length<=64,'Укажите releaseId установленного релиза.')
+    ensureChannelTables(s)
+    const release=dbOne<{id:string,channel:ReleaseChannel}>(
+      s,
+      'SELECT id,channel FROM pack_releases WHERE id=?',
+      releaseId
+    )
+    check(release,'Релиз не найден.',404)
+    const assigned=userPackChannel(s,active.userId)
+    const effective=effectivePackRelease(s,active.userId)
+    const promoted=Boolean(dbOne<{ok:number}>(
+      s,
+      'SELECT 1 AS ok FROM pack_release_promotions WHERE releaseId=? AND channel=?',
+      releaseId,'stable'
+    ))
+    const allowed=effective?.id===releaseId
+      ||release.channel==='stable'
+      ||(release.channel==='test'&&(assigned==='test'||promoted))
+    check(allowed,'Релиз недоступен для этого аккаунта.',403)
+    const timestamp=now()
+    const inserted=dbRun(
+      s,
+      'INSERT INTO pack_install_reports(releaseId,userId,firstInstalledAt,lastInstalledAt) VALUES(?,?,?,?) ON CONFLICT(releaseId,userId) DO NOTHING',
+      releaseId,active.userId,timestamp,timestamp
+    )
+    if(inserted.changes){
+      s.audit(active.userId,'pack.install.report',releaseId)
+    }else{
+      dbRun(
+        s,
+        'UPDATE pack_install_reports SET lastInstalledAt=? WHERE releaseId=? AND userId=?',
+        timestamp,releaseId,active.userId
+      )
+    }
+    return {ok:true,releaseId}
+  })
   route('GET','/api/pack/admin',async req=>{
     requireAdmin(req);const state=readState(s)
     return draft(state,await enrichDraftItems(state.items))
@@ -1331,6 +1499,90 @@ export function registerPackAdmin(
     s.audit(user.id,'pack.publish',channel+':'+version)
     return draft(latestState)
   })
+  route('POST','/api/pack/admin/promote',async req=>{
+    const user=requireAdmin(req),body=await json(req)
+    const releaseId=typeof body.releaseId==='string'?body.releaseId.trim():''
+    check(releaseId&&releaseId.length<=64,'Укажите релиз test для продвижения в stable.')
+    ensureChannelTables(s)
+    const target=dbOne<ReleaseRow>(
+      s,
+      'SELECT id,channel,version,packName,neoForgeVersion,revision,manifest,note,seq,createdAt,createdBy FROM pack_releases WHERE id=?',
+      releaseId
+    )
+    check(target,'Релиз не найден.',404)
+    check(target.channel==='test','Продвигать в stable можно только релиз из test.',409)
+    const activeTest=dbOne<{activeReleaseId:string|null}>(s,'SELECT activeReleaseId FROM pack_channels WHERE channel=?','test')
+    check(activeTest?.activeReleaseId===releaseId,'Продвигать можно только активный релиз test.',409)
+    const items=parseReleaseManifest(target.manifest)
+    verifyReleaseBlobs(s,items)
+    const timestamp=now()
+    let promoted=false
+    s.atomic(()=>{
+      const currentTest=dbOne<{activeReleaseId:string|null}>(s,'SELECT activeReleaseId FROM pack_channels WHERE channel=?','test')
+      check(currentTest?.activeReleaseId===releaseId,'Активный релиз test изменился. Обновите состояние.',409)
+      const currentStable=dbOne<{activeReleaseId:string|null}>(s,'SELECT activeReleaseId FROM pack_channels WHERE channel=?','stable')
+      if(currentStable?.activeReleaseId===releaseId)return
+      dbRun(
+        s,
+        'INSERT INTO pack_release_promotions(releaseId,channel,promotedAt,promotedBy) VALUES(?,?,?,?) ON CONFLICT(releaseId,channel) DO UPDATE SET promotedAt=excluded.promotedAt,promotedBy=excluded.promotedBy',
+        releaseId,'stable',timestamp,user.id
+      )
+      dbRun(s,'DELETE FROM pack_channels WHERE channel=?','stable')
+      dbRun(s,'INSERT INTO pack_channels(channel,activeReleaseId,updatedAt,updatedBy) VALUES(?,?,?,?)','stable',releaseId,timestamp,user.id)
+      promoted=true
+    })
+    if(promoted){
+      onReleaseChanged()
+      const latestState=readState(s)
+      latestState.published=items
+      latestState.publishedVersion=target.version
+      latestState.publishedRevision=target.revision
+      saveState(s,latestState)
+      s.audit(user.id,'pack.promote','stable:'+target.version+'#'+releaseId)
+    }
+    return draft(readState(s))
+  })
+  route('GET','/api/pack/admin/releases/:id/diff',(req,{id})=>{
+    requireAdmin(req)
+    ensureChannelTables(s)
+    const target=dbOne<ReleaseRow>(
+      s,
+      'SELECT id,channel,version,packName,neoForgeVersion,revision,manifest,note,seq,createdAt,createdBy FROM pack_releases WHERE id=?',
+      id
+    )
+    check(target,'Релиз не найден.',404)
+    const stable=activeReleaseFor(s,'stable')
+    const targetItems=parseReleaseManifest(target.manifest)
+    const baseItems=stable?parseReleaseManifest(stable.manifest):[]
+    const {summary,entries}=buildReleaseDiff(baseItems,targetItems)
+    const names=userNames(s,[target.createdBy,stable?.createdBy])
+    return {
+      release:{
+        id:target.id,
+        channel:target.channel,
+        channels:releaseChannels(s,target),
+        version:target.version,
+        name:target.packName??null,
+        neoForgeVersion:recommendedNeoForge(target.neoForgeVersion),
+        revision:target.revision,
+        note:target.note,
+        fileCount:targetItems.length,
+        totalSize:targetItems.reduce((sum,item)=>sum+item.size,0),
+        createdAt:target.createdAt,
+        createdByName:target.createdBy?names.get(target.createdBy)??null:null,
+      },
+      stable:stable?{
+        id:stable.id,
+        version:stable.version,
+        name:stable.packName??null,
+        neoForgeVersion:recommendedNeoForge(stable.neoForgeVersion),
+        revision:stable.revision,
+        createdAt:stable.createdAt,
+      }:null,
+      summary,
+      entries,
+    }
+  })
   route('POST','/api/pack/admin/rollback',async req=>{
     const user=requireAdmin(req),body=await json(req)
     const channel=parseChannel(body.channel)
@@ -1338,10 +1590,23 @@ export function registerPackAdmin(
     const version=typeof body.version==='string'?body.version.trim():''
     check(releaseId||version,'Укажите релиз или версию для отката.')
     ensureChannelTables(s)
-    const target=releaseId
-      ?dbOne<ReleaseRow>(s,'SELECT id,channel,version,revision,manifest,note,seq,createdAt,createdBy FROM pack_releases WHERE id=? AND channel=?',releaseId,channel)
-      :dbOne<ReleaseRow>(s,'SELECT id,channel,version,revision,manifest,note,seq,createdAt,createdBy FROM pack_releases WHERE channel=? AND version=?',channel,version)
-    check(target,'Релиз не найден в канале '+channel+'.',404)
+    const releaseSelect='SELECT id,channel,version,packName,neoForgeVersion,revision,manifest,note,seq,createdAt,createdBy FROM pack_releases'
+    let target:ReleaseRow|null
+    if(releaseId){
+      target=dbOne<ReleaseRow>(s,releaseSelect+' WHERE id=?',releaseId)
+      check(target,'Релиз не найден в канале '+channel+'.',404)
+      check(releaseInChannel(s,target,channel),'Релиз не найден в канале '+channel+'.',404)
+    }else{
+      target=dbOne<ReleaseRow>(s,releaseSelect+' WHERE channel=? AND version=?',channel,version)
+      if(!target){
+        target=dbOne<ReleaseRow>(
+          s,
+          'SELECT r.id,r.channel,r.version,r.packName,r.neoForgeVersion,r.revision,r.manifest,r.note,r.seq,r.createdAt,r.createdBy FROM pack_releases r JOIN pack_release_promotions p ON p.releaseId=r.id AND p.channel=? WHERE r.version=? ORDER BY r.seq DESC,r.createdAt DESC LIMIT 1',
+          channel,version
+        )
+      }
+      check(target,'Релиз не найден в канале '+channel+'.',404)
+    }
     const items=parseReleaseManifest(target.manifest)
     verifyReleaseBlobs(s,items)
     const timestamp=now()

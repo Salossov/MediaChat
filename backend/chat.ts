@@ -8,7 +8,7 @@ import {MAX_HEARTBEAT_STALE_MS,staleMs} from './servers'
 
 type Channel={id:string,kind:'server'|'global'|'group'|'dm',title:string,ownerId:string|null,access:string,fullHistory:number,createdAt:string}
 type ChatMessage={id:string,channelId:string,senderId:string,senderName:string,senderMinecraftName:string,senderHandle:string,clientId:string,text:string,media:string|null,createdAt:string}
-type ChatMessageRow=Omit<ChatMessage,'senderHandle'>&{senderHandle:string|null,hasAvatar:number,avatarRevision:number,hasSkin:number,skinRevision:number,profileId:string|null}
+type ChatMessageRow=Omit<ChatMessage,'senderHandle'>&{senderHandle:string|null,hasAvatar:number,avatarRevision:number,hasSkin:number,skinRevision:number,profileId:string|null,replyTargetId:string|null}
 type PlayerCandidateRow={id:string,name:string,handle:string}
 type PlayerSearchRow={id:string,name:string,minecraftName:string|null,handle:string,hasAvatar:number,avatarRevision:number,hasSkin:number,skinRevision:number,profileId:string|null}
 type PlayerPresenceInfo={online:true,serverName?:string}
@@ -54,7 +54,8 @@ const messageFields=`m.id,m.channelId,m.senderId,u.name senderName,
   (SELECT h.handle FROM account_handles h WHERE h.userId=m.senderId) senderHandle,
   m.clientId,m.text,m.media,m.createdAt,
   u.avatar IS NOT NULL hasAvatar,u.avatarRevision,u.skin IS NOT NULL hasSkin,u.revision skinRevision,
-  (SELECT i.profileId FROM identities i WHERE i.userId=m.senderId) profileId`
+  (SELECT i.profileId FROM identities i WHERE i.userId=m.senderId) profileId,
+  (SELECT r.targetId FROM chat_replies r WHERE r.messageId=m.id) replyTargetId`
 const CHANNELS=[['server','server','Сервер'],['global','global','Общий']] as const
 const channelId=(raw:unknown)=>str(raw,100)
 const clientId=(raw:unknown)=>str(raw,80)
@@ -79,6 +80,13 @@ export function chat(s:Store,route:Routes){
       senderId TEXT NOT NULL REFERENCES users(id),clientId TEXT NOT NULL,text TEXT NOT NULL,
       media TEXT,createdAt TEXT NOT NULL,UNIQUE(senderId,clientId));
     CREATE INDEX IF NOT EXISTS chat_messages_history ON chat_messages(channelId,createdAt,id);
+    CREATE TABLE IF NOT EXISTS chat_read_positions(
+      channelId TEXT NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+      userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      messageId TEXT NOT NULL,createdAt TEXT NOT NULL,PRIMARY KEY(channelId,userId));
+    CREATE TABLE IF NOT EXISTS chat_replies(
+      messageId TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+      targetId TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS chat_reactions(
       messageId TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
       userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,emoji TEXT NOT NULL,
@@ -92,13 +100,19 @@ export function chat(s:Store,route:Routes){
     s.run('INSERT INTO chat_channels(id,kind,title,createdAt) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING',id,kind,title,now())
   }
 
-  const messageView=({hasAvatar,avatarRevision,hasSkin,skinRevision,profileId,senderHandle,...message}:ChatMessageRow)=>({
-    ...message,
-    senderHandle:senderHandle??s.accountHandle(message.senderId,message.senderName),
-    senderAvatarUrl:avatarUrl(message.senderId,hasAvatar,avatarRevision),
-    senderSkinUrl:hasSkin?'/api/looks/'+encodeURIComponent(message.senderId)+'/skin?v='+skinRevision:null,
-    senderProfileId:profileId
-  })
+  const messageView=({hasAvatar,avatarRevision,hasSkin,skinRevision,profileId,senderHandle,replyTargetId,...message}:ChatMessageRow,joined?:string|null)=>{
+    const reply=replyTargetId?s.one<{id:string,senderName:string,text:string,createdAt:string}>(`SELECT m.id,u.name senderName,m.text,m.createdAt
+      FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=? AND m.channelId=?`,replyTargetId,message.channelId):null
+    return {
+      ...message,
+      senderHandle:senderHandle??s.accountHandle(message.senderId,message.senderName),
+      senderAvatarUrl:avatarUrl(message.senderId,hasAvatar,avatarRevision),
+      senderSkinUrl:hasSkin?'/api/looks/'+encodeURIComponent(message.senderId)+'/skin?v='+skinRevision:null,
+      senderProfileId:profileId,
+      ...(reply&&(!joined||reply.createdAt>=joined)?{replyToId:reply.id,
+        reply:{id:reply.id,senderName:reply.senderName,text:reply.text.slice(0,200)}}:{})
+    }
+  }
   const current=(req:Request)=>{
     const active=session(s,req)
     check(active.kind==='web'||active.kind==='game','Этот сеанс не подходит для операции.',403)
@@ -166,6 +180,22 @@ export function chat(s:Store,route:Routes){
        WHERE r.channelId=? ORDER BY r.createdAt,u.name`,id
     )
   }
+  function joinedAt(channel:Channel,userId:string){
+    return channel.kind==='group'&&!channel.fullHistory
+      ?s.one<{joinedAt:string}>('SELECT joinedAt FROM chat_members WHERE channelId=? AND userId=?',channel.id,userId)?.joinedAt:null
+  }
+  function readPosition(channel:Channel,userId:string){
+    const last=s.one<{messageId:string,createdAt:string}>(
+      'SELECT messageId,createdAt FROM chat_read_positions WHERE channelId=? AND userId=?',channel.id,userId)
+    const joined=joinedAt(channel,userId)
+    const params=[channel.id,userId]
+    let where='channelId=? AND senderId<>?'
+    if(joined){where+=' AND createdAt>=?';params.push(joined)}
+    if(last){where+=' AND (createdAt>? OR (createdAt=? AND id>?))';params.push(last.createdAt,last.createdAt,last.messageId)}
+    const first=s.one<{id:string}>('SELECT id FROM chat_messages WHERE '+where+' ORDER BY createdAt,id LIMIT 1',...params)
+    const count=first?s.one<{cnt:number|string}>('SELECT count(*) cnt FROM chat_messages WHERE '+where,...params)?.cnt:0
+    return {lastReadId:last?.messageId??null,firstUnreadId:first?.id??null,unreadCount:Number(count??0)}
+  }
   const mediaApi=chatMedia(s,route,{current,getChannel})
   function messageRows(id:string,limit:number,after?:string,userId?:string){
     const channel=s.one<Channel>('SELECT * FROM chat_channels WHERE id=?',id)
@@ -175,7 +205,7 @@ export function chat(s:Store,route:Routes){
       FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.channelId=? ${after?'AND m.createdAt>?':''}
       ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...(after?[id,after,limit]:[id,limit]))
       .filter(message=>!joined||message.createdAt>=joined).reverse().map(message=>({
-        ...messageView(message),reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+        ...messageView(message,joined),reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
           sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,userId,message.id):[]
       }))
   }
@@ -197,7 +227,8 @@ export function chat(s:Store,route:Routes){
       OR EXISTS(SELECT 1 FROM chat_members m WHERE m.channelId=c.id AND m.userId=?) ORDER BY c.createdAt,c.id`,
       activeLocalId??'',me.id)
       .filter(c=>c.kind!=='dm'||!blocked(s,me.id,s.one<{userId:string}>('SELECT userId FROM chat_members WHERE channelId=? AND userId<>?',c.id,me.id)?.userId||''))
-    const result=channels.map(c=>{
+    const result=channels.map(channel=>{
+      const c={...channel,...readPosition(channel,me.id)}
       if(c.kind==='dm'){
         const peer=s.one<{userId:string}>('SELECT userId FROM chat_members WHERE channelId=? AND userId<>?',c.id,me.id)
         return {channel:peer?{...c,title:s.user(peer.userId).name}:c,messages:messageRows(c.id,60,undefined,me.id)}
@@ -218,6 +249,34 @@ export function chat(s:Store,route:Routes){
   }
   route('GET','/api/chat',req=>snapshot(req))
   route('POST','/api/chat/snapshot',req=>snapshot(req))
+  route('POST','/api/chat/read',async req=>{
+    const me=current(req),body=await json(req),id=channelId(body.channelId)
+    const channel=getChannel(me.id,id)
+    const message=s.one<{id:string,createdAt:string}>('SELECT id,createdAt FROM chat_messages WHERE id=? AND channelId=?',str(body.messageId,80),id)
+    const joined=joinedAt(channel,me.id)
+    check(message&&(!joined||message.createdAt>=joined),'Сообщение не найдено.',404)
+    const result=s.run(`INSERT INTO chat_read_positions(channelId,userId,messageId,createdAt) VALUES(?,?,?,?)
+      ON CONFLICT(channelId,userId) DO UPDATE SET messageId=excluded.messageId,createdAt=excluded.createdAt
+      WHERE chat_read_positions.createdAt<excluded.createdAt OR
+      (chat_read_positions.createdAt=excluded.createdAt AND chat_read_positions.messageId<excluded.messageId)`,
+      id,me.id,message.id,message.createdAt)
+    if(result.changes)publishChatEvent(s,id,channel.kind,'channel',[me.id])
+    return readPosition(channel,me.id)
+  })
+  route('GET','/api/chat/player',req=>{
+    const me=current(req),id=str(new URL(req.url).searchParams.get('userId'),80)
+    const player=s.one<PlayerSearchRow>(`SELECT u.id,u.name,u.minecraftName,h.handle,u.avatar IS NOT NULL hasAvatar,
+      u.avatarRevision,u.skin IS NOT NULL hasSkin,u.revision skinRevision,i.profileId FROM users u
+      LEFT JOIN account_handles h ON h.userId=u.id LEFT JOIN identities i ON i.userId=u.id WHERE u.id=?`,id)
+    check(player&&!blocked(s,me.id,id)&&s.gameUser(id).permissions.includes('game.join'),'Игрок не найден.',404)
+    const presence=loadActivePlayerPresence(s).get(id)
+    const stats=resolveServerPresence(s,id).managed?s.one<{playtimeSec:number,sessionsCount:number,deaths:number}>(
+      `SELECT coalesce(sum(a.playtimeSec),0) playtimeSec,coalesce(sum(a.sessionsCount),0) sessionsCount,coalesce(sum(a.deaths),0) deaths
+       FROM player_activity a JOIN game_servers g ON g.id=a.serverId WHERE a.userId=? AND g.publicVisible=1 AND g.enabled=1`,id):null
+    return {id,name:player.name,minecraftName:player.minecraftName??player.name,handle:player.handle??s.accountHandle(id,player.name),
+      avatarUrl:avatarUrl(id,player.hasAvatar,player.avatarRevision),online:!!presence,serverName:presence?.serverName,
+      stats:stats?{playtimeSec:Number(stats.playtimeSec),sessionsCount:Number(stats.sessionsCount),deaths:Number(stats.deaths)}:null}
+  })
 
   const normalizeHandleQuery=(raw:unknown)=>{
     const value=str(raw,128)
@@ -341,29 +400,42 @@ export function chat(s:Store,route:Routes){
     const me=current(req),b=await json(req),id=channelId(b.channelId)
     const channel=getChannel(me.id,id)
     const before=b.before===undefined||b.before===null?undefined:str(b.before,80)
-    const cursor=before===undefined?null:s.one<{createdAt:string,id:string}>(
-      'SELECT createdAt,id FROM chat_messages WHERE id=? AND channelId=?',before,id)
-    if(before!==undefined)check(cursor,'Курсор истории не найден.',400)
-    const joined=channel.kind==='group'&&!channel.fullHistory
-      ?s.one<{joinedAt:string}>('SELECT joinedAt FROM chat_members WHERE channelId=? AND userId=?',id,me.id)?.joinedAt:null
+    const around=b.around===undefined||b.around===null?undefined:str(b.around,80)
+    const after=b.after===undefined||b.after===null?undefined:str(b.after,80)
+    if(after)check(!before&&!around,'Укажите один курсор истории.')
+    else check(!before||!around,'Укажите один курсор истории.')
+    const anchor=before??around??after
+    const cursor=anchor===undefined?null:s.one<{createdAt:string,id:string}>(
+      'SELECT createdAt,id FROM chat_messages WHERE id=? AND channelId=?',anchor,id)
+    const joined=joinedAt(channel,me.id)
+    if(anchor!==undefined)check(cursor&&(!joined||cursor.createdAt>=joined),'Курсор истории не найден.',400)
     const params:Array<string|number>=[id]
     let where='WHERE m.channelId=?'
     if(joined){where+=' AND m.createdAt>=?';params.push(joined)}
-    if(cursor){
-      where+=' AND (m.createdAt<? OR (m.createdAt=? AND m.id<?))'
-      params.push(cursor.createdAt,cursor.createdAt,cursor.id)
-    }
-    params.push(61)
-    const rows=s.all<ChatMessageRow>(`SELECT ${messageFields}
-      FROM chat_messages m JOIN users u ON u.id=m.senderId ${where}
-      ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...params)
-    const hasMore=rows.length>60
-    const page=(hasMore?rows.slice(0,60):rows).reverse()
-    const messages=page.map(message=>({
-      ...messageView(message),reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+    const side=cursor?[cursor.createdAt,cursor.createdAt,cursor.id]:[]
+    const fields=`SELECT ${messageFields} FROM chat_messages m JOIN users u ON u.id=m.senderId ${where}`
+    const load=(filter:string,order:string,values:string[],limit:number)=>
+      s.all<ChatMessageRow>(`${fields} ${filter} ORDER BY m.createdAt ${order},m.id ${order} LIMIT ?`,...params,...values,limit)
+    const format=(page:ChatMessageRow[])=>page.map(message=>({
+      ...messageView(message,joined),reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
         sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,me.id,message.id)
     }))
-    return {messages,hasMore,nextBefore:hasMore&&messages.length>0?messages[0].id:null}
+    if(after){
+      const newer=load('AND (m.createdAt>? OR (m.createdAt=? AND m.id>?))','ASC',side,61)
+      return {messages:format(newer.slice(0,60)),hasMore:false,nextBefore:null,hasNewer:newer.length>60}
+    }
+    const size=around?25:60
+    const older=load(cursor?'AND (m.createdAt<? OR (m.createdAt=? AND m.id<?))':'','DESC',side,size+1)
+    const hasMore=older.length>size
+    const page=older.slice(0,size).reverse()
+    let hasNewer=false
+    if(around){
+      const newer=load('AND (m.createdAt>? OR (m.createdAt=? AND m.id>=?))','ASC',side,36)
+      hasNewer=newer.length>35
+      page.push(...newer.slice(0,35))
+    }
+    const messages=format(page)
+    return {messages,hasMore,nextBefore:hasMore&&messages.length>0?messages[0].id:null,...(around?{hasNewer}:{})}
   })
 
   route('POST','/api/chat/send',async(req)=>{
@@ -375,6 +447,7 @@ export function chat(s:Store,route:Routes){
     check(text.length>0||hasMedia,'Напишите сообщение или добавьте вложение.')
     check(!text.startsWith('/'),'Команды остаются в игровом чате.')
     const key=clientId(b.clientId)
+    const joined=joinedAt(channel,me.id)
     const {message,insertedChanges,notifyLabel}=s.atomic(()=>{
       const existing=s.one<ChatMessageRow>(`SELECT ${messageFields}
         FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.senderId=? AND m.clientId=?`,me.id,key)
@@ -382,10 +455,16 @@ export function chat(s:Store,route:Routes){
         check(existing.channelId===id,'Идентификатор отправки уже использован для другого чата.',409)
         return {message:existing,insertedChanges:0,notifyLabel:''}
       }
+      const replyTo=b.replyToId==null?null:str(b.replyToId,80)
+      if(replyTo){
+        const target=s.one<{createdAt:string}>('SELECT createdAt FROM chat_messages WHERE id=? AND channelId=?',replyTo,id)
+        check(target&&(!joined||target.createdAt>=joined),'Не найдено сообщение, на которое вы отвечаете.',404)
+      }
       const resolved=mediaApi.resolveAttachment(me,id,b.media,text)
       const messageId=uuid()
       const inserted=s.run(`INSERT INTO chat_messages(id,channelId,senderId,clientId,text,media,createdAt) VALUES(?,?,?,?,?,?,?)`,
         messageId,id,me.id,key,text,resolved.json,now())
+      if(replyTo)s.run('INSERT INTO chat_replies(messageId,targetId) VALUES(?,?)',messageId,replyTo)
       if(resolved.mediaId)mediaApi.bindAttachment(resolved.mediaId,messageId,me.id,id)
       const saved=s.one<ChatMessageRow>(`SELECT ${messageFields}
         FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=?`,messageId)
@@ -397,28 +476,25 @@ export function chat(s:Store,route:Routes){
     }
     if(insertedChanges&&channel.kind==='dm'){
       const peer=s.one<{userId:string}>('SELECT userId FROM chat_members WHERE channelId=? AND userId<>?',id,me.id)
-      if(peer&&!blocked(s,me.id,peer.userId))notify(s,peer.userId,'chat.dm',(me.name+': '+(text||notifyLabel)).slice(0,180))
+      if(peer&&!blocked(s,me.id,peer.userId))notify(s,peer.userId,'chat.dm',(me.name+': '+(text||notifyLabel)).slice(0,180),{channelId:id,messageId:message.id})
     }
-    if(insertedChanges&&text){
+    if(insertedChanges&&text&&channel.kind!=='dm'){
       const names=[...text.matchAll(/@([A-Za-z0-9_]{3,16})/g)].map(match=>match[1].toLowerCase())
       for(const name of new Set(names)){
         const mentioned=s.one<{id:string}>(`SELECT userId id FROM account_handles WHERE handle=?
           UNION ALL SELECT id FROM users WHERE lower(name)=? AND NOT EXISTS(SELECT 1 FROM account_handles WHERE handle=?) LIMIT 1`,name,name,name)
         const eligible=mentioned&&s.user(mentioned.id).permissions.includes('game.join')
         let allowed=Boolean(eligible&&mentioned&&mentioned.id!==me.id)
-        if(allowed&&(channel.kind==='group'||channel.kind==='dm')){
+        if(allowed&&channel.kind==='group'){
           allowed=Boolean(s.one('SELECT 1 FROM chat_members WHERE channelId=? AND userId=?',id,mentioned!.id))
-        }
-        if(allowed&&channel.kind==='dm'){
-          allowed=!blocked(s,me.id,mentioned!.id)
         }
         if(allowed&&channel.kind==='server'){
           allowed=canAccessServerChannel(s,mentioned!.id,id)
         }
-        if(allowed)notify(s,mentioned!.id,'chat.mention',me.name+' упоминает вас: '+text.slice(0,160))
+        if(allowed&&!blocked(s,me.id,mentioned!.id))notify(s,mentioned!.id,'chat.mention',me.name+' упоминает вас: '+text.slice(0,160),{channelId:id,messageId:message.id})
       }
     }
-    return {message:messageView(message)}
+    return {message:messageView(message,joined)}
   })
 
   route('POST','/api/chat/group',async(req)=>{
@@ -695,7 +771,7 @@ export function chat(s:Store,route:Routes){
     if(createdChannel)publishChatEvent(s,id,'dm','channel',[a,z])
     if(insertedChanges){
       publishChatEvent(s,id,'dm','message')
-      notify(s,recipient.id,'chat.dm',(sender.name+': '+text).slice(0,180))
+      notify(s,recipient.id,'chat.dm',(sender.name+': '+text).slice(0,180),{channelId:id,messageId:message.id})
     }
     return {ok:true,channelId:id,duplicate:!insertedChanges,message:messageView(message)}
   })

@@ -6,6 +6,15 @@ namespace MediaChat;
 
 internal sealed partial class Api
 {
+    internal async Task ReportPackInstallAsync(string token, string releaseId, CancellationToken ct)
+    {
+        if (!System.Guid.TryParseExact(releaseId, "D", out var id)) return;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(System.TimeSpan.FromSeconds(5));
+        using var response = await Request("/api/pack/install-report", token,
+            "{\"releaseId\":\"" + id.ToString("D") + "\"}", timeout.Token).ConfigureAwait(false);
+    }
+
     internal async Task<Pack> Manifest(string token, CancellationToken ct) =>
         Installer.PreparePublishedPack(await Read<Pack>("/api/pack?optional=1", token, null, ct, 32L * 1024 * 1024)
             .ConfigureAwait(false));

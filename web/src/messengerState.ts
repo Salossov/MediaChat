@@ -18,6 +18,7 @@ import {
   type ChatPacksResponse,
   type ChatPlayer,
   type ChatReaction,
+  type ChatReadPosition,
   type ChatSendInput,
   type ChatSendMedia,
   type ChatServerStatus,
@@ -218,6 +219,8 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     const id = activeChannelId.value
     return id ? loadingOlderChannelIds.value.includes(id) : false
   })
+  const newerCursorByChannel = ref<Record<string, string>>({})
+  const hasNewer = computed(() => Boolean(newerCursorByChannel.value[activeChannelId.value ?? '']))
 
   const sending = computed<boolean>(() => {
     const id = activeChannelId.value
@@ -235,6 +238,8 @@ export function useMessenger(options: UseMessengerOptions = {}) {
   const loadingOlderChannels = new Set<string>()
   const historySeqByChannel = new Map<string, number>()
   const reactionSeqByMessage = new Map<string, number>()
+  const readSeqByChannel = new Map<string, number>()
+  const loadingAroundChannels = new Set<string>()
 
   let pendingOrderSeq = 0
   let sessionGen = 0
@@ -343,6 +348,20 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     return merged
   }
 
+  function mergeLatest(channelId: string, incoming: readonly ChatMessage[]) {
+    if (!newerCursorByChannel.value[channelId]) return mergeIntoChannel(channelId, incoming)
+    const current = serverMessages.get(channelId) ?? []
+    const ids = new Set(current.map(message => message.id))
+    return mergeIntoChannel(channelId, incoming.filter(message => ids.has(message.id)))
+  }
+
+  function setNewerCursor(channelId: string, cursor?: string) {
+    const next = { ...newerCursorByChannel.value }
+    if (cursor) next[channelId] = cursor
+    else delete next[channelId]
+    newerCursorByChannel.value = next
+  }
+
   function clearAllData() {
     user.value = null
     serverStatus.value = 'legacy'
@@ -353,6 +372,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     messagesByChannel.value = {}
     drafts.value = {}
     hasOlderByChannel.value = {}
+    newerCursorByChannel.value = {}
     packs.value = []
     canViewPacks.value = false
     canAddPacks.value = false
@@ -375,6 +395,8 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     loadingOlderChannels.clear()
     historySeqByChannel.clear()
     reactionSeqByMessage.clear()
+    readSeqByChannel.clear()
+    loadingAroundChannels.clear()
     latestAppliedSnapshotSeq = 0
     hasLoadedOnce = false
     lastEventId = null
@@ -435,6 +457,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
         oldestCursorByChannel.delete(id)
         paginatedChannels.delete(id)
         historySeqByChannel.delete(id)
+        setNewerCursor(id)
         delete nextMessagesByChannel[id]
         delete nextHasOlder[id]
       }
@@ -447,7 +470,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     for (const entry of snap.channels) {
       const chId = entry.channel.id
       const hadHistory = paginatedChannels.has(chId)
-      const merged = mergeIntoChannel(chId, entry.messages)
+      const merged = mergeLatest(chId, entry.messages)
       if (!hadHistory) {
         if (entry.messages.length >= SNAPSHOT_PAGE_SIZE) {
           if (hasOlderByChannel.value[chId] !== false) {
@@ -750,7 +773,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
   }
 
   async function send(
-    input?: string | { channelId?: string; text?: string; media?: ChatSendMedia | null }
+    input?: string | { channelId?: string; text?: string; media?: ChatSendMedia | null; replyToId?: string | null }
   ): Promise<MessengerMessage | null> {
     if (stopped) return null
     const targetChannelId = (typeof input === 'object' ? input?.channelId : undefined) ?? activeChannelId.value
@@ -766,6 +789,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       ? input
       : (input?.text !== undefined ? input.text : (drafts.value[targetChannelId] ?? ''))
     const media = typeof input === 'object' ? (input?.media ?? null) : null
+    const replyToId = typeof input === 'object' && input?.replyToId ? input.replyToId : null
 
     if (rawText.length === 0 && !media) return null
 
@@ -779,6 +803,19 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     const senderId = me?.id ?? ''
     const senderName = me?.name ?? ''
     const key = senderId ? canonicalSenderClientKey(senderId, clientId) : 'client:' + clientId
+    let replyPreview: MessengerMessage['reply'] = null
+    if (replyToId) {
+      const confirmedTarget = (serverMessages.get(targetChannelId) ?? []).find(m => m.id === replyToId)
+      const pendingTarget = pendingMessages.get(targetChannelId)?.get(replyToId)
+      const target = confirmedTarget ?? pendingTarget
+      if (target) {
+        replyPreview = {
+          id: replyToId,
+          senderName: target.senderMinecraftName || target.senderName,
+          text: target.text.slice(0, 200),
+        }
+      }
+    }
 
     const pending: MessengerMessage = {
       id: '',
@@ -797,6 +834,8 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       senderSkinUrl: me?.look?.skin ?? null,
       senderProfileId: null,
       reactions: [],
+      replyToId,
+      reply: replyPreview,
       status: 'sending',
       pendingMedia: media,
     }
@@ -811,7 +850,13 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     }
 
     try {
-      const payload: ChatSendInput = { channelId: targetChannelId, text: rawText, clientId, media }
+      const payload: ChatSendInput = {
+        channelId: targetChannelId,
+        text: rawText,
+        clientId,
+        media,
+        ...(replyToId ? { replyToId } : {}),
+      }
       const { message } = await api.send(payload)
       if (stopped || reqSessionGen !== sessionGen) return null
       const pendingMap = pendingMessages.get(targetChannelId)
@@ -820,7 +865,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
         pendingOrder.delete(targetChannelId + '\0' + clientId)
         if (pendingMap.size === 0) pendingMessages.delete(targetChannelId)
       }
-      const merged = mergeIntoChannel(targetChannelId, [message])
+      const merged = mergeLatest(targetChannelId, [message])
       return merged.find(m => m.id === message.id) ?? toSentMessage(message)
     } catch (err) {
       if (stopped || reqSessionGen !== sessionGen) return null
@@ -868,6 +913,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
         text: entry.text,
         clientId: entry.clientId,
         media: entry.pendingMedia ?? null,
+        ...(entry.replyToId ? { replyToId: entry.replyToId } : {}),
       })
       if (stopped || reqSessionGen !== sessionGen) return null
       const pendingMap = pendingMessages.get(targetChannelId)
@@ -876,7 +922,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
         pendingOrder.delete(targetChannelId + '\0' + entry.clientId)
         if (pendingMap.size === 0) pendingMessages.delete(targetChannelId)
       }
-      const merged = mergeIntoChannel(targetChannelId, [message])
+      const merged = mergeLatest(targetChannelId, [message])
       return merged.find(m => m.id === message.id) ?? toSentMessage(message)
     } catch (err) {
       if (stopped || reqSessionGen !== sessionGen) return null
@@ -944,6 +990,97 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     }
   }
 
+  function applyReadPosition(channelId: string, position: ChatReadPosition) {
+    const idx = channels.value.findIndex(c => c.id === channelId)
+    if (idx < 0) return
+    const next = [...channels.value]
+    next[idx] = {
+      ...next[idx],
+      firstUnreadId: position.firstUnreadId,
+      unreadCount: position.unreadCount,
+      lastReadId: position.lastReadId,
+    }
+    channels.value = next
+  }
+
+  async function markRead(channelId: string, messageId: string): Promise<ChatReadPosition | null> {
+    if (stopped || !channelId || !messageId) return null
+    const reqSessionGen = sessionGen
+    const seq = (readSeqByChannel.get(channelId) ?? 0) + 1
+    readSeqByChannel.set(channelId, seq)
+    try {
+      const position = await api.markRead(channelId, messageId)
+      if (stopped || reqSessionGen !== sessionGen) return null
+      if (readSeqByChannel.get(channelId) !== seq) return null
+      applyReadPosition(channelId, position)
+      return position
+    } catch {
+      return null
+    }
+  }
+
+  async function loadAround(channelId: string, messageId: string): Promise<boolean> {
+    if (stopped || !channelId || !messageId) return false
+    if (loadingAroundChannels.has(channelId)) return false
+    loadingAroundChannels.add(channelId)
+    const reqSessionGen = sessionGen
+    const seq = (historySeqByChannel.get(channelId) ?? 0) + 1
+    historySeqByChannel.set(channelId, seq)
+    try {
+      const page = await api.history(channelId, null, messageId)
+      if (stopped || reqSessionGen !== sessionGen) return false
+      if (historySeqByChannel.get(channelId) !== seq) return false
+      paginatedChannels.add(channelId)
+      const current = serverMessages.get(channelId) ?? []
+      const existingIds = new Set(current.map(message => message.id))
+      const overlaps = page.messages.some(message => existingIds.has(message.id))
+      if (!overlaps && page.hasNewer !== undefined) serverMessages.delete(channelId)
+      const merged = mergeIntoChannel(channelId, page.messages, { preferExisting: true })
+      if (page.hasNewer !== undefined && (!overlaps || newerCursorByChannel.value[channelId]))
+        setNewerCursor(channelId, page.hasNewer ? merged.at(-1)?.id : undefined)
+      const pageFirstId = page.messages[0]?.id ?? null
+      const mergedFirstId = merged[0]?.id ?? null
+      const prevHasOlder = hasOlderByChannel.value[channelId]
+      const pageIncludesOldest = Boolean(pageFirstId && mergedFirstId === pageFirstId)
+      const nextHasOlder = pageIncludesOldest
+        ? Boolean(page.hasMore)
+        : (prevHasOlder ?? Boolean(page.hasMore))
+      oldestCursorByChannel.set(channelId, mergedFirstId)
+      hasOlderByChannel.value = { ...hasOlderByChannel.value, [channelId]: nextHasOlder }
+      return merged.length > 0 || nextHasOlder
+    } catch (err) {
+      if (!stopped && reqSessionGen === sessionGen) {
+        reportError(err)
+      }
+      return false
+    } finally {
+      if (reqSessionGen === sessionGen) {
+        loadingAroundChannels.delete(channelId)
+      }
+    }
+  }
+
+  async function loadNewer(channelId: string): Promise<boolean> {
+    const cursor = newerCursorByChannel.value[channelId]
+    if (stopped || !cursor || loadingAroundChannels.has(channelId)) return false
+    loadingAroundChannels.add(channelId)
+    const reqSessionGen = sessionGen
+    const seq = (historySeqByChannel.get(channelId) ?? 0) + 1
+    historySeqByChannel.set(channelId, seq)
+    try {
+      const page = await api.history(channelId, null, null, cursor)
+      if (stopped || reqSessionGen !== sessionGen || historySeqByChannel.get(channelId) !== seq) return false
+      mergeIntoChannel(channelId, page.messages)
+      setNewerCursor(channelId, page.hasNewer ? page.messages.at(-1)?.id : undefined)
+      return true
+    } catch (err) {
+      if (!stopped && reqSessionGen === sessionGen) reportError(err)
+      return false
+    } finally {
+      if (reqSessionGen === sessionGen) loadingAroundChannels.delete(channelId)
+    }
+  }
+
   async function searchPlayers(query = '', opts?: { handle?: string }): Promise<ChatPlayer[]> {
     if (stopped) return []
     const reqSessionGen = sessionGen
@@ -981,7 +1118,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       } else {
         channels.value = [...channels.value, res.channel]
       }
-      const merged = mergeIntoChannel(res.channel.id, res.messages)
+      const merged = mergeLatest(res.channel.id, res.messages)
       if (!paginatedChannels.has(res.channel.id)) {
         hasOlderByChannel.value = {
           ...hasOlderByChannel.value,
@@ -1294,6 +1431,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     loading,
     loadingOlder,
     hasOlder,
+    hasNewer,
     hasOlderByChannel,
     sending,
     status,
@@ -1319,6 +1457,9 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     retry,
     discardPending,
     loadOlder,
+    loadAround,
+    loadNewer,
+    markRead,
     searchPlayers,
     openDirect,
     react,

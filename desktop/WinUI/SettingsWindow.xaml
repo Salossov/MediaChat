@@ -84,7 +84,7 @@
                 <NavigationViewItem x:Name="LauncherNav" Content="Лаунчер" Tag="launcher">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Обновления" Tag="updates">
+                <NavigationViewItem x:Name="UpdatesNav" Content="Обновления" Tag="updates">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE895;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem Content="Диагностика" Tag="diagnostics">
@@ -271,7 +271,7 @@
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="Моды и файлы" Style="{StaticResource SectionHeading}" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button Content="{x:Bind Controller.PackActionLabel, Mode=OneWay}"
+                                        <Button x:Name="PackUpdateAction" Content="{x:Bind Controller.PackActionLabel, Mode=OneWay}"
                                                 IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="Install" />
                                         <Button Content="Необязательные моды" Style="{StaticResource SubtleButtonStyle}"
                                                 IsEnabled="{x:Bind Controller.CanConfigureOptional, Mode=OneWay}" Click="ConfigureOptional" />
@@ -308,7 +308,7 @@
                                                  Visibility="Collapsed" />
                                     </StackPanel>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button Content="{x:Bind Controller.MediaChatActionLabel, Mode=OneWay}"
+                                        <Button x:Name="MediaChatUpdateAction" Content="{x:Bind Controller.MediaChatActionLabel, Mode=OneWay}"
                                                 IsEnabled="{x:Bind Controller.CanConfigureMediaChat, Mode=OneWay}"
                                                 Click="InstallMediaChat" />
                                     </StackPanel>
@@ -434,7 +434,8 @@
                                               IsEnabled="{x:Bind Controller.CanToggleAutomaticApp, Mode=OneWay}" Click="SetAutomaticApp">
                                         <TextBlock Text="Устанавливать обновления MediaChat автоматически" TextWrapping="Wrap" />
                                     </CheckBox>
-                                    <Button Content="Проверить обновления" IsEnabled="{x:Bind Controller.CanUpdateApp, Mode=OneWay}" Click="CheckAppUpdate" />
+                                    <Button x:Name="AppUpdateAction" Content="{x:Bind Controller.AppUpdateActionLabel, Mode=OneWay}"
+                                            IsEnabled="{x:Bind Controller.CanUpdateApp, Mode=OneWay}" Click="CheckAppUpdate" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">

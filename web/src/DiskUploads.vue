@@ -22,7 +22,7 @@ import {
   type DiskTransferItem,
   type DiskTransferStatus,
 } from './disk-transfer'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 
 const site = useSite()
 const transfers = useDiskTransfers()
@@ -800,7 +800,7 @@ const overallRatio = computed(() => Math.max(0, Math.min(1, transfers.percent / 
   height: 34px;
   border-radius: 10px;
   background: var(--active);
-  color: var(--fw-accent-text);
+  color: var(--workspace-accent-text);
 }
 
 .upload-fab.state-error .upload-fab-icon {
@@ -951,7 +951,7 @@ const overallRatio = computed(() => Math.max(0, Math.min(1, transfers.percent / 
   height: 36px;
   border-radius: 10px;
   background: var(--active);
-  color: var(--fw-accent-text);
+  color: var(--workspace-accent-text);
 }
 
 .upload-head-badge.state-error {
@@ -1131,7 +1131,7 @@ const overallRatio = computed(() => Math.max(0, Math.min(1, transfers.percent / 
 
 .upload-icon-btn.static {
   cursor: default;
-  color: var(--fw-accent-text);
+  color: var(--workspace-accent-text);
 }
 
 .upload-icon-btn:active:not(.static):enabled {
@@ -1142,7 +1142,7 @@ const overallRatio = computed(() => Math.max(0, Math.min(1, transfers.percent / 
 .upload-fab:focus-visible,
 .upload-fab-dismiss:focus-visible,
 .upload-foot-btn:focus-visible {
-  outline: 2px solid var(--fw-accent-text);
+  outline: 2px solid var(--workspace-accent-text);
   outline-offset: 2px;
 }
 

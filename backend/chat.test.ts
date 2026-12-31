@@ -48,6 +48,66 @@ afterEach(()=>{
 })
 
 describe('chat routes',()=>{
+  it('shares a monotonic read position between web and game and opens the unread anchor',async()=>{
+    const webToken='guest-web-read-position'
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(webToken),'guest','web',Date.now()+60_000)
+    const send=async(clientId:string,channelId='global')=>{
+      const result=await call('POST','/api/chat/send',request('owner',{channelId,clientId,text:clientId})) as {message:{id:string}}
+      return result.message.id
+    }
+    const first=await send('first')
+    const second=await send('second')
+    const foreign=await send('other','server')
+    store.run('UPDATE chat_messages SET createdAt=? WHERE id=?','2026-01-01T10:00:00.000Z',first)
+    store.run('UPDATE chat_messages SET createdAt=? WHERE id=?','2026-01-01T10:01:00.000Z',second)
+    const snapshot=async(req:Request)=>{
+      const result=await call('GET','/api/chat',req) as {channels:Array<{channel:{id:string,firstUnreadId:string|null,lastReadId:string|null,unreadCount:number}}>}
+      return result.channels.find(entry=>entry.channel.id==='global')!.channel
+    }
+    expect(await snapshot(request('guest'))).toMatchObject({firstUnreadId:first,lastReadId:null,unreadCount:2})
+    const history=await call('POST','/api/chat/history',request('guest',{channelId:'global',around:first})) as {messages:Array<{id:string}>}
+    expect(history.messages.map(message=>message.id)).toEqual([first,second])
+    expect(await call('POST','/api/chat/read',request('guest',{channelId:'global',messageId:second}))).toEqual({firstUnreadId:null,lastReadId:second,unreadCount:0})
+    const webRequest=new Request('http://localhost/api/chat',{headers:{cookie:'mc_session='+webToken}})
+    expect(await snapshot(webRequest)).toMatchObject({lastReadId:second,unreadCount:0})
+    expect(await call('POST','/api/chat/read',request('guest',{channelId:'global',messageId:first}))).toMatchObject({lastReadId:second})
+    await problem(()=>call('POST','/api/chat/read',request('guest',{channelId:'global',messageId:foreign})),404)
+  })
+
+  it('keeps reply references within the visible channel and targets private notices',async()=>{
+    community(store,((method,path,handler)=>handlers.set(method+' '+path,handler)) as Routes)
+    const dm=await call('POST','/api/chat/dm',request('guest',{userId:'owner'})) as {channel:{id:string}}
+    const id=dm.channel.id
+    const sent=await call('POST','/api/chat/send',request('guest',{channelId:id,clientId:'original',text:'Hi'})) as {message:{id:string}}
+    const replied=await call('POST','/api/chat/send',request('owner',{channelId:id,clientId:'reply',text:'Hello',replyToId:sent.message.id})) as {message:{id:string,replyToId:string}}
+    expect(replied.message).toMatchObject({replyToId:sent.message.id,reply:{id:sent.message.id,senderName:'Guest',text:'Hi'}})
+    await problem(()=>call('POST','/api/chat/send',request('owner',{channelId:'global',clientId:'cross-channel',text:'No',replyToId:sent.message.id})),404)
+    await problem(()=>call('POST','/api/chat/history',request('outsider',{channelId:id,around:sent.message.id})),403)
+    const webToken='guest-notice-web'
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(webToken),'guest','web',Date.now()+60_000)
+    const notices=await call('GET','/api/notifications',new Request('http://localhost/api/notifications',{headers:{cookie:'mc_session='+webToken}})) as {notifications:unknown[]}
+    expect(notices.notifications).toContainEqual(expect.objectContaining({kind:'chat.dm',channelId:id,messageId:replied.message.id}))
+  })
+
+  it('continues a deep anchored history without missing or repeating messages',async()=>{
+    const ids=Array.from({length:101},(_,index)=>'page-'+String(index).padStart(3,'0'))
+    store.atomic(()=>{
+      for(const [index,id] of ids.entries()){
+        store.run('INSERT INTO chat_messages(id,channelId,senderId,clientId,text,createdAt) VALUES(?,?,?,?,?,?)',
+          id,'global','owner',id,id,new Date(Date.UTC(2026,0,1,0,0,index)).toISOString())
+      }
+    })
+    const history=async(cursor:{around?:string;after?:string})=>await call('POST','/api/chat/history',
+      request('guest',{channelId:'global',...cursor})) as {messages:Array<{id:string}>,hasNewer:boolean}
+    const anchor=await history({around:ids[0]})
+    expect(anchor.hasNewer).toBe(true)
+    const next=await history({after:anchor.messages.at(-1)!.id})
+    expect(next.hasNewer).toBe(true)
+    const last=await history({after:next.messages.at(-1)!.id})
+    expect(last.hasNewer).toBe(false)
+    expect([...anchor.messages,...next.messages,...last.messages].map(({id})=>id)).toEqual(ids)
+  })
+
   it('keeps GET player list avatar shape and game POST shape for web and game sessions',async()=>{
     store.run('UPDATE users SET skin=?,revision=? WHERE id=?',Buffer.from('skin-bytes'),9,'guest')
     const key='owner-web-token'
@@ -591,7 +651,7 @@ describe('player autocomplete presence and offline DM delivery',()=>{
       headers:{cookie:'mc_session=bob-web-only'}
     })) as {notifications:Array<{kind:string}>}
     expect(notices.notifications.filter(n=>n.kind==='chat.dm')).toHaveLength(1)
-    expect(notices.notifications.filter(n=>n.kind==='chat.mention')).toHaveLength(1)
+    expect(notices.notifications.filter(n=>n.kind==='chat.mention')).toHaveLength(0)
 
     const bobSnap=await invoke('GET','/api/chat',new Request('http://localhost/api/chat',{
       headers:{cookie:'mc_session=bob-web-only'}

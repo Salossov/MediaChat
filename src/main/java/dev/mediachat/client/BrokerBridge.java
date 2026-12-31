@@ -31,13 +31,40 @@ final class BrokerBridge {
         return Files.isRegularFile(CONFIG);
     }
 
+    static List<String> configuredServers() {
+        if (!configured()) {
+            String server = System.getenv("MEDIA_CHAT_SERVER_ADDRESS");
+            return server == null || server.isBlank() ? List.of() : List.of(server);
+        }
+        try {
+            var servers = readConfig().getAsJsonArray("trustedServers");
+            if (servers == null) return List.of();
+            List<String> addresses = new ArrayList<>();
+            for (var entry : servers) {
+                if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) {
+                    addresses.add(entry.getAsString());
+                }
+            }
+            return addresses;
+        } catch (IOException | RuntimeException failure) {
+            LOGGER.warn("MediaChat: unable to read configured servers ({})", failure.getClass().getSimpleName());
+            return List.of();
+        }
+    }
+
+    private static JsonObject readConfig() throws IOException {
+        if (Files.size(CONFIG) > 65536) throw new IOException("Invalid broker config");
+        JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+        if (config.get("version").getAsInt() != 1 || !GameApi.origin().toString().replaceAll("/$", "")
+                .equals(config.get("api").getAsString().replaceAll("/$", ""))) {
+            throw new IOException("Broker network configuration does not match this game API");
+        }
+        return config;
+    }
+
     static CompletableFuture<JsonObject> login() {
         try {
-            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
-            if (config.get("version").getAsInt() != 1 || !GameApi.origin().toString().replaceAll("/$", "")
-                    .equals(config.get("api").getAsString().replaceAll("/$", ""))) {
-                throw new IOException("Broker network configuration does not match this game API");
-            }
+            JsonObject config = readConfig();
             String server = System.getenv("MEDIA_CHAT_SERVER_ADDRESS");
             if ((server == null || server.isBlank()) && config.getAsJsonArray("trustedServers").size() == 1)
                 server = config.getAsJsonArray("trustedServers").get(0).getAsString();
@@ -100,12 +127,7 @@ final class BrokerBridge {
 
     static CompletableFuture<String> requestSession(String server, String challengeNonce) {
         try {
-            JsonObject config = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
-            if (config.get("version").getAsInt() != 1 || !GameApi.origin().toString().replaceAll("/$", "")
-                    .equals(config.get("api").getAsString().replaceAll("/$", ""))) {
-                throw new IOException("Broker network configuration does not match this game API");
-            }
-            return request(config, server, challengeNonce);
+            return request(readConfig(), server, challengeNonce);
         } catch (Exception failure) {
             return CompletableFuture.failedFuture(failure);
         }

@@ -716,6 +716,115 @@
   margin-top: 4px;
 }
 
+.pack-channel-actions {
+  margin-top: 4px;
+}
+
+.pack-channel-actions .pack-button {
+  margin-top: 0;
+}
+
+.pack-promote-note {
+  margin: 0;
+  color: var(--adm-text-2);
+  font-size: 12px;
+}
+
+.pack-diff {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-sm);
+  background: var(--adm-surface-raised);
+}
+
+.pack-diff-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pack-diff-list {
+  display: grid;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.pack-diff-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-sm);
+  background: var(--adm-bg-sunken);
+}
+
+.pack-diff-row.added {
+  border-color: var(--adm-accent-line);
+}
+
+.pack-diff-row.removed {
+  border-color: var(--adm-danger-line);
+}
+
+.pack-diff-row.changed {
+  border-color: rgba(229, 191, 110, 0.34);
+}
+
+.pack-diff-change {
+  color: var(--adm-text-3);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pack-diff-row.added .pack-diff-change {
+  color: var(--adm-accent-text);
+}
+
+.pack-diff-row.removed .pack-diff-change {
+  color: var(--adm-danger);
+}
+
+.pack-diff-row.changed .pack-diff-change {
+  color: var(--adm-warn);
+}
+
+.pack-diff-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pack-diff-main strong,
+.pack-diff-main code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pack-diff-main strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.pack-diff-main code {
+  color: var(--adm-text-3);
+  font-size: 11px;
+}
+
+.pack-diff-meta {
+  color: var(--adm-text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .pack-channel-subgrid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -1344,8 +1453,14 @@
   .pack-channels,
   .pack-releases-box,
   .pack-access-box,
-  .pack-channel-card {
+  .pack-channel-card,
+  .pack-diff {
     padding: 10px;
+  }
+
+  .pack-diff-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
   }
 
   .pack-channel-head,

@@ -1,4 +1,4 @@
-/* Flectone MediaChat shared workspace surface primitives (dark & light safe).
+/* Shared workspace surfaces (dark & light safe).
    Uses centralized tokens from theme.css:
    --night, --well, --control-bg, --line, --text, --dim, --accent, --accent-text, --ink. */
 
@@ -30,32 +30,32 @@
 .admin,
 .upload-fab-wrap,
 .upload-dialog {
-  --fw-accent-text: var(--accent-text, #91d4ad);
-  --fw-accent-soft: var(--active, #22382d);
-  --fw-accent-soft-hover: var(--active-hover, #284236);
-  --fw-accent-line: var(--active-line, #325444);
-  --fw-control: var(--control-bg, #252525);
-  --fw-control-hover: var(--control-hover, #2f2f2f);
-  --fw-checker-a: color-mix(in srgb, var(--text) 6%, var(--night));
-  --fw-checker-b: color-mix(in srgb, var(--text) 2%, var(--night));
-  --fw-overlay-bg: color-mix(in srgb, var(--night) 88%, transparent);
-  --fw-shimmer-a: color-mix(in srgb, var(--text) 4%, transparent);
-  --fw-shimmer-b: color-mix(in srgb, var(--text) 10%, transparent);
+  --workspace-accent-text: var(--accent-text, #91d4ad);
+  --workspace-accent-soft: var(--active, #22382d);
+  --workspace-accent-soft-hover: var(--active-hover, #284236);
+  --workspace-accent-line: var(--active-line, #325444);
+  --workspace-control: var(--control-bg, #252525);
+  --workspace-control-hover: var(--control-hover, #2f2f2f);
+  --workspace-checker-a: color-mix(in srgb, var(--text) 6%, var(--night));
+  --workspace-checker-b: color-mix(in srgb, var(--text) 2%, var(--night));
+  --workspace-overlay-bg: color-mix(in srgb, var(--night) 88%, transparent);
+  --workspace-shimmer-a: color-mix(in srgb, var(--text) 4%, transparent);
+  --workspace-shimmer-b: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 :root[data-theme='light'] :is(.messenger-shell, .drive, .studio, .cut, .cut-title, .packs-page, .admin, .upload-fab-wrap, .upload-dialog) {
-  --fw-accent-text: var(--accent-text, #19623e);
-  --fw-accent-soft: var(--active, #e2f0e7);
-  --fw-accent-soft-hover: var(--active-hover, #d3e7da);
-  --fw-accent-line: var(--active-line, #a8cdb6);
-  --fw-checker-a: color-mix(in srgb, var(--text) 7%, var(--well));
-  --fw-checker-b: var(--well);
+  --workspace-accent-text: var(--accent-text, #19623e);
+  --workspace-accent-soft: var(--active, #e2f0e7);
+  --workspace-accent-soft-hover: var(--active-hover, #d3e7da);
+  --workspace-accent-line: var(--active-line, #a8cdb6);
+  --workspace-checker-a: color-mix(in srgb, var(--text) 7%, var(--well));
+  --workspace-checker-b: var(--well);
 }
 
 /* Crisp focus rings using readable accent text token */
 :is(.messenger-shell, .drive, .studio, .cut, .cut-title, .packs-page, .admin, .upload-dialog)
   :is(button, a, input, select, textarea, summary, [tabindex='0']):focus-visible {
-  outline: 2px solid var(--fw-accent-text);
+  outline: 2px solid var(--workspace-accent-text);
   outline-offset: 2px;
 }
 

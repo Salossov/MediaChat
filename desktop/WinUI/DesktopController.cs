@@ -85,6 +85,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool mediaChatCheckPending;
     private bool mediaChatCheckQueued;
     private bool mediaChatUpdateAvailable;
+    private string availableAppVersion;
+    private string updateSelectionFolder;
     private bool mediaChatInstalled;
     private string recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
     private LoaderCompatibilityResult loaderCompatibility;
@@ -240,8 +242,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string AutomaticMediaChatLabel => "Автоматически обновлять мод MediaChat";
     public bool AllowLivePacks => preferences.AllowLivePacks;
     public bool IsGameRunning => gameRunning;
-    public string PackActionLabel => packUpdateAvailable ? "Обновить" : buildInstalled ? "Проверить файлы" : "Установить";
+    public bool HasPackUpdate => packUpdateAvailable;
+    public bool HasMediaChatUpdate => mediaChatUpdateAvailable;
+    public bool HasAppUpdate => availableAppVersion != null;
+    public string PackActionLabel => packUpdateAvailable ? "Обновить" : managedPack ? "Восстановить сборку" : "Установить";
+    public string PrimaryAction => IsGameRunning ? "Игра запущена" : SelectedProfile == null ? "Выбрать сборку" :
+        retryPack ? "Продолжить загрузку" : !buildInstalled ? (managedPack ? "Восстановить сборку" : "Установить сборку") :
+        packUpdateAvailable ? "Обновить сборку" : CanPlay ? "Играть" : "Выбрать лаунчер";
+    private bool retryPack;
+    private bool retryRepair;
+    private bool managedPack;
+    public string PackFailure { get; private set; } = "";
+    internal bool CanRepairPack => managedPack && !packUpdateAvailable;
     public string MediaChatActionLabel => mediaChatUpdateAvailable ? "Обновить" : mediaChatInstalled ? "Проверить файл" : "Установить";
+    public string AppUpdateActionLabel => HasAppUpdate ? "Обновить" : "Проверить обновления";
     public bool AutomaticAppUpdates => preferences.AutomaticAppUpdates;
     public string ApplicationLocation => Environment.ProcessPath;
     public bool BackgroundServiceEnabled => backgroundServiceEnabled;
@@ -255,7 +269,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             var mode = selfUpdater.HasTrustedKeys
                 ? (AutomaticAppUpdates ? "подписанные обновления устанавливаются автоматически" : "доступны подписанные обновления")
                 : "обновления отключены (нет доверенного ключа)";
-            return $"Версия приложения {version} ({mode})." + (updateNotice == null ? "" : " " + updateNotice);
+            var available = HasAppUpdate ? $" Доступна версия {availableAppVersion}." : "";
+            return $"Версия приложения {version} ({mode})." + available + (updateNotice == null ? "" : " " + updateNotice);
         }
     }
     internal SelfUpdateStatus? LastSelfUpdateStatus { get; private set; }
@@ -304,6 +319,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(LoginLabel));
         Changed(nameof(IsAuthenticated));
         Changed(nameof(CanPlay));
+        Changed(nameof(PrimaryAction));
         Changed(nameof(CanInstall));
         Changed(nameof(CanConfigureMediaChat));
         Changed(nameof(CanConfigureOptional));
@@ -325,7 +341,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(LoaderNoticeTitle));
         Changed(nameof(LoaderNoticeMessage));
         Changed(nameof(LoaderNoticeSeverity));
-        var shouldCheck = !exiting && ServerReady && AutomaticAppUpdates && selfUpdater.HasTrustedKeys;
+        var shouldCheck = !exiting && ServerReady && selfUpdater.HasTrustedKeys;
         if (shouldCheck && !timer.IsRunning) timer.Start();
         if (!shouldCheck) timer.Stop();
         var watchGame = !exiting && IsAuthenticated &&
@@ -367,6 +383,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private void Disconnect()
     {
         StopPackEvents();
+        SetAvailableAppVersion(null);
         originLifetime.Cancel();
         selectionLifetime?.Cancel();
         selectionLifetime?.Dispose();
@@ -554,9 +571,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private async Task BootstrapAsync()
     {
         await RunAsync("Проверяем сеанс...", InitializeAsync, originSwitch: true);
-        if (!exiting && AutomaticAppUpdates && selfUpdater.HasTrustedKeys)
-            await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct),
-                background: true, originSwitch: true);
+        if (AutomaticAppUpdates && !settingsOpen) await CheckScheduledUpdatesAsync(originSwitch: true);
+        else _ = CheckScheduledUpdatesAsync(originSwitch: true);
     }
 
     private async Task<string> InitializeAsync(CancellationToken ct)
@@ -789,6 +805,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
         var ct = selectionLifetime.Token;
         var folder = SelectedProfile?.Folder;
         var current = session;
+        var changedFolder = !EqualPath(updateSelectionFolder, folder);
+        if (changedFolder)
+        {
+            updateSelectionFolder = folder;
+            managedPack = false;
+            retryPack = false;
+            retryRepair = false;
+            PackFailure = "";
+            Changed(nameof(PackFailure));
+            SetPackAction(false, false);
+            SetMediaChatAction(false, false);
+        }
         BuildStatus = IsAuthenticated && folder != null ? "Проверяем сборку..." : "Сборка не выбрана";
         MediaChatStatus = IsAuthenticated && folder != null ? "Проверяем мод MediaChat..." : "Инстанс не выбран";
         _ = ObserveGameAsync();
@@ -801,6 +829,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         _ = RefreshMediaChatStatusAsync(folder, storage, ct);
         _ = RefreshLoaderCompatibilityAsync(SelectedProfile, recommendedNeoForgeVersion, ct);
         _ = ConfigureBrokerAsync(folder, current.Token, ct);
+        if (changedFolder)
+        {
+            RequestPackCheck();
+            RequestMediaChatCheck();
+        }
     }
 
     private void SetLoaderCompatibility(LoaderCompatibilityResult result)
@@ -848,10 +881,16 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         try
         {
-            var installed = await Task.Run(() =>
-                Installer.HasInstalledPack(folder, currentStorage.Managed(folder), currentStorage.MediaChatManaged(folder)), ct);
+            var (installed, tracked) = await Task.Run(() =>
+            {
+                var managed = currentStorage.Managed(folder);
+                return (Installer.HasInstalledPack(folder, managed, currentStorage.MediaChatManaged(folder)), managed.Count != 0);
+            }, ct);
             ct.ThrowIfCancellationRequested();
+            managedPack = tracked;
             SetPackAction(installed, packUpdateAvailable);
+            Changed(nameof(PackActionLabel));
+            Changed(nameof(PrimaryAction));
             BuildStatus = installed ? "Сборка установлена" : "Сборка не установлена";
         }
         catch (Exception)
@@ -928,17 +967,31 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private void SetPackAction(bool installed, bool available)
     {
         if (buildInstalled == installed && packUpdateAvailable == available) return;
+        var availabilityChanged = packUpdateAvailable != available;
         buildInstalled = installed;
         packUpdateAvailable = available;
         Changed(nameof(PackActionLabel));
+        Changed(nameof(PrimaryAction));
+        if (availabilityChanged) Changed(nameof(HasPackUpdate));
     }
 
     private void SetMediaChatAction(bool installed, bool available)
     {
         if (mediaChatInstalled == installed && mediaChatUpdateAvailable == available) return;
+        var availabilityChanged = mediaChatUpdateAvailable != available;
         mediaChatInstalled = installed;
         mediaChatUpdateAvailable = available;
         Changed(nameof(MediaChatActionLabel));
+        if (availabilityChanged) Changed(nameof(HasMediaChatUpdate));
+    }
+
+    private void SetAvailableAppVersion(string version)
+    {
+        if (availableAppVersion == version) return;
+        availableAppVersion = version;
+        Changed(nameof(HasAppUpdate));
+        Changed(nameof(AppUpdateActionLabel));
+        Changed(nameof(AppVersion));
     }
 
     private void RequestPackCheck()
@@ -986,6 +1039,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             gameRunning = running;
             Changed(nameof(IsGameRunning));
+            Changed(nameof(PrimaryAction));
         }
         if (selectedRunning != selectedGameRunning)
         {
@@ -1472,6 +1526,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         ResetProgress();
                         var receipt = exported.ToReceipt();
                         var preview = await Task.Run(() => Installer.PreviewExportAdoption(created.Folder, receipt), ct);
+                        if (preview.Missing == 0 && preview.PreservedModified == 0)
+                            await TryReportPackInstallAsync(pack.releaseId, ct);
                         var details = new StackPanel { Spacing = 6 };
                         details.Children.Add(DialogText($"Инстанс MediaChat (версия {receipt.PackVersion}) создан в {launcher.Name}."));
                         details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
@@ -1753,16 +1809,32 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 optionalSelection: selected);
         });
 
-    internal Task InstallAsync() => !CanInstall ? Task.CompletedTask :
+    internal Task InstallAsync(bool repairMissing = false) => !CanInstall ? Task.CompletedTask :
         RunAsync("Получаем список модов...", async ct =>
         {
-            var folder = SelectedPath;
-            var manifest = await FetchManifestAsync(session.Token, ct);
-            var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, folder, ct));
-            var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
-            if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
-                return "Закройте игру, чтобы обновить остальные файлы сборки.";
-            return await InstallManifestAsync(folder, pack, false, liveOnly, ct, rawManifest: manifest);
+            repairMissing |= retryPack && retryRepair;
+            retryPack = false;
+            retryRepair = false;
+            PackFailure = "";
+            Changed(nameof(PackFailure));
+            try
+            {
+                var folder = SelectedPath;
+                var manifest = await FetchManifestAsync(session.Token, ct);
+                var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, folder, ct));
+                var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
+                if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
+                    return "Закройте игру, чтобы обновить остальные файлы сборки.";
+                return await InstallManifestAsync(folder, pack, false, liveOnly, ct, rawManifest: manifest, repairMissing: repairMissing);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
+            {
+                retryPack = true;
+                retryRepair = repairMissing;
+                PackFailure = ct.IsCancellationRequested ? "Загрузка приостановлена. Готовые файлы сохранены." : ex.Message;
+                Changed(nameof(PackFailure));
+                throw;
+            }
         });
 
     private async Task<Pack> FetchManifestAsync(string token, CancellationToken ct)
@@ -1980,10 +2052,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     if (managed.Count == 0) return false;
                     var known = storage.LoadOptionalGroups(selected) ?? OptionalMods.InferLegacy(manifest, storage, selected);
                     var selectedPack = OptionalMods.Select(manifest, known);
-                    return GameProcess.IsRunning(selected) ||
-                        Installer.HasPendingChanges(selected, selectedPack, managed, false, storage.MediaChatManaged(selected));
+                    return Installer.HasPendingChanges(selected, selectedPack, managed, false, storage.MediaChatManaged(selected));
                 }, ct);
-                SetPackAction(buildInstalled, packPublished && hasUpdate);
+                if (EqualPath(SelectedProfile?.Folder, selected))
+                    SetPackAction(buildInstalled, packPublished && hasUpdate);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
                 SerializationException or InvalidDataException)
@@ -1997,22 +2069,22 @@ internal sealed class DesktopController : INotifyPropertyChanged
         try
         {
             var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, target, ct));
-            var running = await Task.Run(() => GameProcess.IsRunning(target), ct);
-            if (running)
-            {
-                if (EqualPath(selected, target)) SetPackAction(buildInstalled, packPublished);
-                if (packPublished) deferredPackFolder = target;
-                if (!AllowLivePacks || !await HasPendingPackChangesAsync(target, pack, ct, liveOnly: true))
-                    return null;
-                return packPublished ? await InstallManifestAsync(target, pack, true, true, ct) : null;
-            }
             var pending = await HasPendingPackChangesAsync(target, pack, ct);
-            if (EqualPath(selected, target)) SetPackAction(buildInstalled, packPublished && pending);
+            if (EqualPath(SelectedProfile?.Folder, target)) SetPackAction(buildInstalled, packPublished && pending);
             if (!pending || !packPublished)
             {
                 ResetDeferral();
                 return null;
             }
+            var running = await Task.Run(() => GameProcess.IsRunning(target), ct);
+            if (running)
+            {
+                deferredPackFolder = target;
+                if (!AllowLivePacks || !await HasPendingPackChangesAsync(target, pack, ct, liveOnly: true))
+                    return null;
+                return packPublished ? await InstallManifestAsync(target, pack, true, true, ct) : null;
+            }
+            if (!packPublished) return null;
             var result = await InstallManifestAsync(target, pack, true, false, ct);
             ResetDeferral();
             return result;
@@ -2029,8 +2101,16 @@ internal sealed class DesktopController : INotifyPropertyChanged
         }
     }
 
+    private async Task TryReportPackInstallAsync(string releaseId, CancellationToken ct)
+    {
+        if (releaseId == null) return;
+        try { await api.ReportPackInstallAsync(session.Token, releaseId, ct); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ApiError or
+            HttpRequestException or OperationCanceledException) { }
+    }
+
     private async Task<string> InstallManifestAsync(string folder, Pack pack, bool background, bool liveOnly,
-        CancellationToken ct, string[] optionalSelection = null, Pack rawManifest = null)
+        CancellationToken ct, string[] optionalSelection = null, Pack rawManifest = null, bool repairMissing = false)
     {
         var knownFolder = EqualPath(session.Folder, folder);
         if (!background && !liveOnly)
@@ -2093,7 +2173,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. " +
                 "Устаревшие файлы MediaChat будут отключены." +
                 (Automatic && !knownFolder ? " Следующие версии этой сборки будут устанавливаться автоматически." : "")));
-            if (!await ConfirmAsync(liveOnly ? "Обновление ресурсов" : "Установка сборки", details, ct,
+            if (repairMissing) details.Children.Add(DialogText("Отсутствующие файлы MediaChat будут скачаны заново."));
+            if (!await ConfirmAsync(liveOnly ? "Обновление ресурсов" : repairMissing ? "Восстановление сборки" : "Установка сборки", details, ct,
                 liveOnly ? "Обновить" : "Установить"))
                 return "Установка отменена.";
         }
@@ -2102,8 +2183,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
             background ? "Обновляем сборку..." : "Проверяем файлы и устанавливаем набор...";
         ReportProgress(OperationProgress.Indeterminate(), force: true);
         var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly,
-            onProgress: progress => ReportProgress(progress)), ct);
+            onProgress: progress => ReportProgress(progress), repairMissing: repairMissing), ct);
         ResetProgress();
+        if (!liveOnly && pack.releaseId != null)
+        {
+            try
+            {
+                if (await Task.Run(() => Installer.MatchesPack(folder, pack, ct), ct))
+                    await TryReportPackInstallAsync(pack.releaseId, ct);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException) { }
+        }
         if (!knownFolder && !liveOnly)
         {
             await SaveSessionAsync(folder, Automatic, CancellationToken.None);
@@ -2184,6 +2274,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         if (!selfUpdater.HasTrustedKeys)
         {
+            SetAvailableAppVersion(null);
             LastSelfUpdateStatus = SelfUpdateStatus.Disabled;
             return "Доверенный ключ обновлений не настроен. Обновление приложения отключено.";
         }
@@ -2197,9 +2288,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         }), ct);
         ResetProgress();
         LastSelfUpdateStatus = result.Status;
+        SetAvailableAppVersion(result.Status == SelfUpdateStatus.Staged ? result.Envelope?.metadata?.version : null);
         if (result.Status != SelfUpdateStatus.Staged || result.PlanPath == null) return result.Message;
         var target = result.Envelope?.metadata?.version ?? "новая версия";
-        updateNotice = $"Доступна версия {target}.";
         if (background && !AutomaticAppUpdates) return $"Подготовлено обновление приложения до версии {target}.";
         var notes = result.Envelope?.metadata?.notes;
         var changes = string.IsNullOrWhiteSpace(notes) ? "" :
@@ -2221,16 +2312,39 @@ internal sealed class DesktopController : INotifyPropertyChanged
         return $"Устанавливаем обновление приложения до версии {target}...";
     }
 
-    private async Task CheckScheduledUpdatesAsync()
+    private async Task CheckScheduledUpdatesAsync(bool originSwitch = false)
     {
-        if (checkingUpdates || settingsOpen || !IsReady || !ServerReady) return;
+        if (checkingUpdates || exiting || IsBusy || switchingOrigin && !originSwitch ||
+            !ServerReady || !selfUpdater.HasTrustedKeys) return;
         checkingUpdates = true;
         try
         {
-            if (AutomaticAppUpdates && selfUpdater.HasTrustedKeys)
-                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct), background: true);
+            if (AutomaticAppUpdates && !settingsOpen)
+                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct),
+                    background: true, originSwitch: originSwitch);
+            else
+                await ProbeAppUpdateAsync();
         }
         finally { checkingUpdates = false; }
+    }
+
+    private async Task ProbeAppUpdateAsync()
+    {
+        var updater = selfUpdater;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            var (envelope, _) = await updater.FetchAndVerifyAsync(timeout.Token);
+            if (!ReferenceEquals(updater, selfUpdater) || exiting || timeout.IsCancellationRequested) return;
+            var current = SelfUpdateVerifier.NormalizeVersion(typeof(DesktopController).Assembly.GetName().Version);
+            var available = SelfUpdateVerifier.NormalizeVersion(SelfUpdateVerifier.ParseStrictVersion(envelope.metadata.version));
+            SetAvailableAppVersion(available > current ? envelope.metadata.version : null);
+        }
+        catch (Exception ex) when (ex is SelfUpdateException or HttpRequestException or IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            if (ReferenceEquals(updater, selfUpdater) && !exiting) SetAvailableAppVersion(null);
+        }
     }
 
     private async Task RunAsync(string progress, Func<CancellationToken, Task<string>> action, bool background = false,

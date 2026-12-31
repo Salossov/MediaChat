@@ -585,9 +585,21 @@ if(testUrl){
       const s1Conflict=await req(service,'/api/chat/send',{bearer:aliceGameToken,body:{channelId:'server',clientId:'msg-1',text:'wrong channel'}})
       expect(s1Conflict.status).toBe(409)
 
-      const s2=await req(service,'/api/chat/send',{bearer:bobGameToken,body:{channelId:'global',clientId:'msg-2',text:'hi Alice'}})
+      const s2=await req(service,'/api/chat/send',{bearer:bobGameToken,body:{channelId:'global',clientId:'msg-2',text:'hi Alice',replyToId:m1.id}})
       expect(s2.status).toBe(200)
       const m2=(await s2.json() as {message:{id:string}}).message
+      expect(m2).toMatchObject({replyToId:m1.id,reply:{id:m1.id,text:'hello @Bob'}})
+
+      const read=await req(service,'/api/chat/read',{cookie:aliceCookie,body:{channelId:'global',messageId:m2.id}})
+      expect(read.status).toBe(200)
+      expect(await read.json()).toMatchObject({lastReadId:m2.id,firstUnreadId:null})
+      const staleRead=await req(service,'/api/chat/read',{bearer:aliceGameToken,body:{channelId:'global',messageId:m1.id}})
+      expect(staleRead.status).toBe(200)
+      expect(await staleRead.json()).toMatchObject({lastReadId:m2.id})
+
+      const around=await req(service,'/api/chat/history',{bearer:aliceGameToken,body:{channelId:'global',around:m2.id}})
+      expect(around.status).toBe(200)
+      expect(await around.json()).toMatchObject({messages:[{id:m1.id},{id:m2.id,replyToId:m1.id}],hasNewer:false})
 
       const hist=await req(service,'/api/chat/history',{bearer:aliceGameToken,body:{channelId:'global',before:m2.id}})
       expect(hist.status).toBe(200)
@@ -795,6 +807,17 @@ if(testUrl){
       const dlBob=await req(service,bobExtra.url,{bearer:bobDesktopToken})
       expect(dlBob.status).toBe(200)
       expect(Buffer.from(await dlBob.arrayBuffer()).equals(extraV2)).toBe(true)
+
+      const testedResponse=await req(service,'/api/pack?optional=1',{bearer:bobDesktopToken})
+      expect(testedResponse.status).toBe(200)
+      const tested=await testedResponse.json() as {releaseId:string}
+      const report=await req(service,'/api/pack/install-report',{bearer:bobDesktopToken,body:{releaseId:tested.releaseId}})
+      expect(report.status).toBe(200)
+      const promote=await req(service,'/api/pack/admin/promote',{cookie:aliceCookie,body:{releaseId:tested.releaseId}})
+      expect(promote.status).toBe(200)
+      expect(await promote.json()).toMatchObject({channels:{stable:{activeReleaseId:tested.releaseId,installedCount:1}}})
+      const promoted=await req(service,'/api/pack?optional=1',{bearer:aliceDesktopToken})
+      expect(await promoted.json()).toEqual(tested)
 
       const pub2=await req(service,'/api/pack/admin/publish',{cookie:aliceCookie,body:{channel:'stable',version:'1.2.0'}})
       expect(pub2.status).toBe(200)

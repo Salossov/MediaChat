@@ -33,7 +33,7 @@ import {
 } from './api'
 import { useSite } from './store'
 import EntityPicker from './EntityPicker.vue'
-import './flectone-workspaces.css'
+import './workspace-surfaces.css'
 
 const props = defineProps<{
   selectedPackId?: string
@@ -1012,13 +1012,13 @@ function chooseFile() {
   gap: 10px;
 }
 .pack-list button:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-.pack-list button.active { background: var(--active); border-color: var(--active-line); color: var(--fw-accent-text); box-shadow: inset 3px 0 0 var(--accent); }
+.pack-list button.active { background: var(--active); border-color: var(--active-line); color: var(--workspace-accent-text); box-shadow: inset 3px 0 0 var(--accent); }
 .pack-list button:focus-visible { outline-offset: -2px; }
 .pack-row-icon { flex: 0 0 auto; color: inherit; }
 .pack-row-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .pack-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .pack-row-top strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pack-safe-icon { display: inline-flex; align-items: center; flex: 0 0 auto; color: var(--fw-accent-text); }
+.pack-safe-icon { display: inline-flex; align-items: center; flex: 0 0 auto; color: var(--workspace-accent-text); }
 .pack-lock-icon { flex: 0 0 auto; color: var(--dim); }
 .pack-filter-empty { padding: 14px 12px; color: var(--dim); font-size: 14px; }
 
@@ -1050,7 +1050,7 @@ function chooseFile() {
   background: var(--control-bg);
   color: var(--dim);
 }
-.pack-chip.safe { background: var(--active); border-color: var(--active-line); color: var(--fw-accent-text); }
+.pack-chip.safe { background: var(--active); border-color: var(--active-line); color: var(--workspace-accent-text); }
 .pack-chip.locked { background: var(--well); color: var(--dim); }
 .pack-chip.hidden-chip { background: var(--night); color: var(--dim); border: 1px dashed var(--line); }
 
@@ -1151,7 +1151,7 @@ function chooseFile() {
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--control-bg);
-  color: var(--fw-accent-text);
+  color: var(--workspace-accent-text);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -1170,10 +1170,10 @@ function chooseFile() {
   padding: 6px;
   background-color: var(--night);
   background-image:
-    linear-gradient(45deg, var(--fw-checker-a) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--fw-checker-a) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--fw-checker-a) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--fw-checker-a) 75%);
+    linear-gradient(45deg, var(--workspace-checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--workspace-checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--workspace-checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--workspace-checker-a) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
@@ -1194,7 +1194,7 @@ function chooseFile() {
 .pack-thumb-skel {
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, var(--fw-shimmer-a), var(--fw-shimmer-b), var(--fw-shimmer-a));
+  background: linear-gradient(90deg, var(--workspace-shimmer-a), var(--workspace-shimmer-b), var(--workspace-shimmer-a));
   background-size: 200% 100%;
   animation: packs-shimmer 1.3s ease-in-out infinite;
 }
@@ -1221,7 +1221,7 @@ function chooseFile() {
   font-size: 11px;
   cursor: pointer;
 }
-.pack-retry:hover { border-color: var(--active-line); color: var(--fw-accent-text); }
+.pack-retry:hover { border-color: var(--active-line); color: var(--workspace-accent-text); }
 .pack-tile-name {
   text-align: center;
   font-size: 13px;
@@ -1259,7 +1259,7 @@ function chooseFile() {
 .pack-loading-caption { margin: 4px 0 0; color: var(--dim); font-size: 14px; }
 .pack-skel {
   border-radius: 10px;
-  background: linear-gradient(90deg, var(--fw-shimmer-a), var(--fw-shimmer-b), var(--fw-shimmer-a));
+  background: linear-gradient(90deg, var(--workspace-shimmer-a), var(--workspace-shimmer-b), var(--workspace-shimmer-a));
   background-size: 200% 100%;
   animation: packs-shimmer 1.3s ease-in-out infinite;
 }
