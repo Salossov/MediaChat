@@ -76,8 +76,19 @@ function openFriends(){dialog.value?.close();emit('open-community')}
 </template>
 
 <style scoped>
-.notification-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(420px,100%);height:100dvh;max-height:none;max-width:none;padding:24px;border:0;border-left:1px solid var(--line);border-radius:0;background:var(--well);color:var(--text);overflow-y:auto}
-.notification-drawer::backdrop{background:var(--backdrop)}
+.notification-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(420px,100%);height:100dvh;max-height:none;max-width:none;padding:24px;border:0;border-left:1px solid var(--line);border-radius:0;background:var(--well);color:var(--text);overflow-y:auto;overscroll-behavior:contain}
+.notification-drawer {
+  --drawer-offset:translateX(100%);
+  transform:var(--drawer-offset);opacity:0;
+  transition:transform 240ms var(--ease-out),opacity 200ms var(--ease-out),display 240ms allow-discrete,overlay 240ms allow-discrete;
+}
+.notification-drawer[open]{transform:none;opacity:1}
+.notification-drawer::backdrop{background:var(--backdrop);opacity:0;transition:opacity 200ms var(--ease-out),display 240ms allow-discrete,overlay 240ms allow-discrete}
+.notification-drawer[open]::backdrop{opacity:1}
+@starting-style{
+  .notification-drawer[open]{transform:var(--drawer-offset);opacity:0}
+  .notification-drawer[open]::backdrop{opacity:0}
+}
 .drawer-header,.drawer-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .drawer-header-start{display:flex;align-items:center;gap:12px;min-width:0}
 .drawer-header h2{margin:0;font-size:20px;font-weight:600;min-width:0;overflow-wrap:anywhere}
@@ -105,4 +116,16 @@ function openFriends(){dialog.value?.close();emit('open-community')}
 .drawer-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px}
 .drawer-actions button{color:var(--accent);font:inherit;font-size:13px}
 .drawer-actions button:disabled{opacity:.5}
+@media(max-width:680px){
+  .notification-drawer{
+    --drawer-offset:translateY(100%);
+    inset:auto 0 0;width:100%;height:auto;max-height:calc(100dvh - env(safe-area-inset-top,0px) - 16px);
+    padding:12px 16px calc(16px + env(safe-area-inset-bottom,0px));border:1px solid var(--line);
+    border-bottom:0;border-radius:20px 20px 0 0;
+  }
+  .drawer-close,.drawer-refresh,.drawer-toolbar button,.drawer-actions button{min-height:44px}
+  .drawer-close{width:44px}
+  .drawer-header-start{gap:8px;flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){.notification-drawer{--drawer-offset:none}}
 </style>

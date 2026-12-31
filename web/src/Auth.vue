@@ -8,6 +8,7 @@ import Day from './Day.vue'
 import Microsoft from './Microsoft.vue'
 import Field from './Field.vue'
 import Avatar from './Avatar.vue'
+import './auth.css'
 
 const site=useSite()
 const signup=computed(()=>site.page==='register')
@@ -112,47 +113,50 @@ function converter(){
 </script>
 <template>
   <div class="auth">
-    <div class="landscape"></div>
     <header class="top">
       <Brand/>
       <button v-if="!site.online" class="demo" data-action="demo" @click="site.open(site.accounts[0])"><Avatar :look="site.accounts[0].look"/>{{site.t('Демо-профиль','Demo profile')}}</button>
     </header>
-    <main><form @submit.prevent="mfa?verifyMfa():submit()" @input="error=''">
-      <h1>{{mfa?site.t('Подтвердите вход','Verify sign-in'):linked||(signup&&site.microsoftRegistration)?site.t('Ваш профиль','Your profile'):signup?site.t('Создать аккаунт','Create account'):site.t('Войти в MediaChat','Sign in to MediaChat')}}</h1>
-      <template v-if="mfa">
-        <p>{{site.t('Введите шестизначный код из приложения-аутентификатора или код восстановления.','Enter the six-digit code from your authenticator app or a recovery code.')}}</p>
-        <label class="mfa-label" for="mfa-code">{{site.t('Код проверки','Verification code')}}</label>
-        <input id="mfa-code" v-model="mfaCode" class="mfa-input" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
-        <span class="error" role="alert">{{error}}</span>
-        <button class="primary" :disabled="pending">{{pending?site.t('Подождите','Please wait'):site.t('Подтвердить вход','Verify sign-in')}}</button>
-      </template>
-      <template v-else>
-      <p v-if="linked"><span class="badge"><Microsoft/>{{site.t('Minecraft Java подтверждена в демо','Minecraft Java verified in demo')}}</span></p>
-      <p v-else-if="signup&&site.microsoftRegistration"><span class="badge"><Microsoft/>{{site.t('Завершите регистрацию через Microsoft','Finish registration with Microsoft')}}</span></p>
-      <p v-else>{{signup?site.t('Уже есть аккаунт?','Already have an account?'):site.t('Впервые здесь?','New here?')}}
-        <button type="button" class="link" :disabled="pending" @click="site.page=signup?'login':'register'">{{signup?site.t('Войти','Sign in'):site.t('Зарегистрироваться','Create account')}}</button>
-      </p>
-      <p v-if="site.online&&site.deviceCode" class="auth-device">{{site.t('Войдите, чтобы подтвердить вход на устройстве.','Sign in to approve the device request.')}}</p>
-      <Field v-if="signup" v-model="name" kind="nick" :label="site.t('Игровой ник','Player name')" placeholder="Player_Name" :autocomplete="site.online?'nickname':undefined"/>
-      <Field v-model="email" kind="email" :label="site.t('Электронная почта','Email')" placeholder="player@example.com" :autocomplete="site.online?'email':undefined"/>
-      <Field v-model="password" kind="pass" :label="site.t('Пароль','Password')" :placeholder="!site.online||signup?site.t('Минимум 8 символов','At least 8 characters'):undefined"
-        :min-length="site.online&&!signup?1:undefined" :autocomplete="site.online?(signup?'new-password':'current-password'):undefined"/>
-      <span class="error" role="alert">{{error}}</span>
-      <div v-if="!signup" class="forgot"><button class="link" type="button" @click="show(true)">{{site.t('Забыли пароль?','Forgot password?')}}</button></div>
-      <button class="primary" :disabled="pending">{{pending?site.t('Подождите','Please wait'):signup?site.t('Создать аккаунт','Create account'):site.t('Войти','Sign in')}}</button>
-      <template v-if="site.online">
-        <template v-if="site.config?.microsoft&&!(signup&&site.microsoftRegistration)">
-          <div class="or">{{site.t('или','or')}}</div>
-          <button type="button" class="secondary microsoft" :disabled="pending" @click="site.microsoft('login')"><Microsoft/>{{site.t('Продолжить с Microsoft','Continue with Microsoft')}}</button>
-        </template>
-      </template>
-      <div v-else-if="linked" class="forgot"><button type="button" class="link" @click="linked=false">{{site.t('Продолжить без Microsoft','Continue without Microsoft')}}</button></div>
-      <template v-else>
-        <div class="or">{{site.t('или','or')}}</div>
-        <button type="button" class="secondary microsoft" @click="show()"><Microsoft/>{{site.t('Продолжить с Microsoft','Continue with Microsoft')}}</button>
-      </template>
-      </template>
-    </form></main>
+    <main>
+      <div class="auth-card">
+        <form @submit.prevent="mfa?verifyMfa():submit()" @input="error=''">
+          <h1>{{mfa?site.t('Подтвердите вход','Verify sign-in'):linked||(signup&&site.microsoftRegistration)?site.t('Ваш профиль','Your profile'):signup?site.t('Создать аккаунт','Create account'):site.t('Вход в MediaChat','Sign in to MediaChat')}}</h1>
+          <template v-if="mfa">
+            <p>{{site.t('Введите шестизначный код из приложения-аутентификатора или код восстановления.','Enter the six-digit code from your authenticator app or a recovery code.')}}</p>
+            <label class="mfa-label" for="mfa-code">{{site.t('Код проверки','Verification code')}}</label>
+            <input id="mfa-code" v-model="mfaCode" class="mfa-input" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+            <span class="error" role="alert">{{error}}</span>
+            <button class="primary" :disabled="pending">{{pending?site.t('Подождите','Please wait'):site.t('Подтвердить вход','Verify sign-in')}}</button>
+          </template>
+          <template v-else>
+            <p v-if="linked"><span class="badge"><Microsoft/>{{site.t('Minecraft Java подтверждена в демо','Minecraft Java verified in demo')}}</span></p>
+            <p v-else-if="signup&&site.microsoftRegistration"><span class="badge"><Microsoft/>{{site.t('Завершите регистрацию через Microsoft','Finish registration with Microsoft')}}</span></p>
+            <p v-else>{{signup?site.t('Уже есть аккаунт?','Already have an account?'):site.t('Впервые здесь?','New here?')}}
+              <button type="button" class="link" :disabled="pending" @click="site.page=signup?'login':'register'">{{signup?site.t('Войти','Sign in'):site.t('Зарегистрироваться','Create account')}}</button>
+            </p>
+            <p v-if="site.online&&site.deviceCode" class="auth-device">{{site.t('Войдите, чтобы подтвердить вход на устройстве.','Sign in to approve the device request.')}}</p>
+            <Field v-if="signup" v-model="name" kind="nick" :label="site.t('Игровой ник','Player name')" placeholder="Player_Name" :autocomplete="site.online?'nickname':undefined"/>
+            <Field v-model="email" kind="email" :label="site.t('Электронная почта','Email')" placeholder="name@example.com" :autocomplete="site.online?'email':undefined"/>
+            <Field v-model="password" kind="pass" :label="site.t('Пароль','Password')" :placeholder="!site.online||signup?site.t('Минимум 8 символов','At least 8 characters'):undefined"
+              :min-length="site.online&&!signup?1:undefined" :autocomplete="site.online?(signup?'new-password':'current-password'):undefined"/>
+            <span class="error" role="alert">{{error}}</span>
+            <div v-if="!signup" class="forgot"><button class="link" type="button" @click="show(true)">{{site.t('Забыли пароль?','Forgot password?')}}</button></div>
+            <button class="primary" :disabled="pending">{{pending?site.t('Подождите','Please wait'):signup?site.t('Создать аккаунт','Create account'):site.t('Войти','Sign in')}}</button>
+            <template v-if="site.online">
+              <template v-if="site.config?.microsoft&&!(signup&&site.microsoftRegistration)">
+                <div class="or">{{site.t('или','or')}}</div>
+                <button type="button" class="secondary microsoft" :disabled="pending" @click="site.microsoft('login')"><Microsoft/>{{site.t('Продолжить с Microsoft','Continue with Microsoft')}}</button>
+              </template>
+            </template>
+            <div v-else-if="linked" class="forgot"><button type="button" class="link" @click="linked=false">{{site.t('Продолжить без Microsoft','Continue without Microsoft')}}</button></div>
+            <template v-else>
+              <div class="or">{{site.t('или','or')}}</div>
+              <button type="button" class="secondary microsoft" @click="show()"><Microsoft/>{{site.t('Продолжить с Microsoft','Continue with Microsoft')}}</button>
+            </template>
+          </template>
+        </form>
+      </div>
+    </main>
     <footer>
       <small v-if="!site.online"><Info :size="16" aria-hidden="true"/>{{site.t('Макет сайта. Используйте вымышленные данные.','Demo site. Use placeholder data.')}}</small>
       <button class="demo" data-action="convert" @click="converter"><ScanLine :size="18" aria-hidden="true"/>{{site.t('Редактор','Editor')}}</button>
@@ -197,9 +201,3 @@ function converter(){
     </dialog>
   </div>
 </template>
-<style scoped>
-.mfa-label,.recovery-label{display:block;margin:8px 0 -4px;color:var(--text);font-size:14px;font-weight:500}
-.mfa-input{min-height:46px;width:100%;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--well);color:var(--text);font:inherit;letter-spacing:.08em}
-.mfa-input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.auth footer .shell-prefs{margin-left:auto}
-</style>

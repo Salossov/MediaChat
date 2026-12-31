@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { Info, LogOut, MonitorCheck, UserRound, Shirt, LayoutDashboard, Settings2, Sun, Moon, X } from 'lucide-vue-next'
+import { Info, LogOut, MonitorCheck, UserRound, Shirt, LayoutDashboard, Settings2, Sun, Moon, X, MessageCircle, HardDrive, Clapperboard, Ellipsis, Package, Languages } from 'lucide-vue-next'
 import { computed, nextTick, onMounted, ref, shallowRef, watch, type Component } from 'vue'
 import './workspace.css'
+import './profile.css'
 import { sections, onlineSections, sectionLabels, pageLabels, useSite } from './store'
 import { errorText } from './api'
+import type { Look, Part } from './model'
 import Auth from './Auth.vue'
 import Account from './Account.vue'
 import Brand from './Brand.vue'
 import Avatar from './Avatar.vue'
 import Closet from './Closet.vue'
+import Player from './Player.vue'
 import Studio from './Studio.vue'
 import Files from './Files.vue'
 import Packs from './Packs.vue'
@@ -16,6 +19,7 @@ import Messenger from './Messenger.vue'
 import CommunityBell from './CommunityBell.vue'
 import NotificationDrawer from './NotificationDrawer.vue'
 import MicrosoftDeviceLink from './MicrosoftDeviceLink.vue'
+import DiskUploads from './DiskUploads.vue'
 
 const Admin=import.meta.glob<{default:Component}>('./Admin.vue',{eager:true})['./Admin.vue']?.default
 const Download=import.meta.glob<{default:Component}>('./Download.vue',{eager:true})['./Download.vue']?.default
@@ -23,11 +27,46 @@ const Download=import.meta.glob<{default:Component}>('./Download.vue',{eager:tru
 const site=useSite()
 const profileTabs=computed(()=>({
   overview:[site.t('Обзор','Overview'),LayoutDashboard],
-  profile:[site.t('Профиль','Profile'),UserRound],
   wardrobe:[site.t('Библиотека скинов','Skin library'),Shirt],
   security:[site.t('Настройки','Settings'),Settings2],
 }) as const)
-const current=computed(()=>site.page in profileTabs.value?'profile':site.page)
+type ProfileSection='overview'|'wardrobe'|'security'
+const profileSections:ProfileSection[]=['overview','wardrobe','security']
+function isProfilePage(page:string|undefined){
+  return page==='profile'||profileSections.some(section=>section===page)
+}
+const profileSection=computed<ProfileSection>(()=>{
+  if(site.page==='wardrobe')return 'wardrobe'
+  if(site.page==='security'||site.page==='profile')return 'security'
+  return 'overview'
+})
+const current=computed(()=>isProfilePage(site.page)?'profile':site.page)
+const stageLook=ref<Look>({...site.account.look})
+const stagePart=ref<Part>('skin')
+function selectProfileSection(id:ProfileSection){
+  site.page=id
+}
+function onProfileTabKey(event:KeyboardEvent){
+  const index=profileSections.indexOf(profileSection.value)
+  let next:number
+  switch(event.key){
+    case 'ArrowRight':next=(index+1)%profileSections.length;break
+    case 'ArrowLeft':next=(index+profileSections.length-1)%profileSections.length;break
+    case 'Home':next=0;break
+    case 'End':next=profileSections.length-1;break
+    default:return
+  }
+  event.preventDefault()
+  const id=profileSections[next]
+  selectProfileSection(id)
+  document.getElementById('profile-tab-'+id)?.focus({preventScroll:true})
+}
+function onWardrobeLook(next:Look){
+  if(site.page==='wardrobe')stageLook.value=next
+}
+function onWardrobePart(next:Part){
+  if(site.page==='wardrobe')stagePart.value=next
+}
 const source=shallowRef<File>()
 const selectedId=ref('')
 const packTarget=ref<{id:string,kind:'sticker'|'emoji'}>()
@@ -35,6 +74,8 @@ const communityBell=ref<InstanceType<typeof CommunityBell>>()
 const notificationDrawer=ref<InstanceType<typeof NotificationDrawer>>()
 const adminTargetId=ref<string|null>(null)
 const noticeDialog=ref<HTMLDialogElement>()
+const mobileMenu=ref<HTMLDialogElement>()
+const mobileMenuOpen=ref(false)
 const deviceErrorDialog=ref<HTMLDialogElement>()
 const deviceErrorDismissed=ref(false)
 
@@ -49,12 +90,28 @@ function navigate(id:keyof typeof onlineSections){
   if(id==='messenger')site.messengerView='chats'
   site.page=id==='profile'?'overview':id
 }
-watch(()=>site.page,page=>{
+watch(()=>site.page,(page,previous)=>{
+  if(page==='profile'){
+    site.page='security'
+    return
+  }
+  if(page!=='wardrobe'){
+    stageLook.value={...site.account.look}
+    stagePart.value='skin'
+  }
   if(page!=='converter')source.value=undefined
   if(page!=='files')adminTargetId.value=null
-  window.scrollTo(0,0)
+  if(!(isProfilePage(page)&&isProfilePage(previous)))window.scrollTo(0,0)
+},{immediate:true})
+watch(()=>site.account.look,look=>{
+  if(site.page!=='wardrobe')stageLook.value={...look}
 })
-watch(()=>site.account.id,()=>{source.value=undefined;selectedId.value=''})
+watch(()=>site.account.id,()=>{
+  source.value=undefined
+  selectedId.value=''
+  stageLook.value={...site.account.look}
+  stagePart.value='skin'
+})
 function editFile(file:File){
   source.value=file
   site.page='converter'
@@ -75,12 +132,28 @@ const navigation=computed<Partial<Record<keyof typeof onlineSections,string>>>((
   }
   return result
 })
+const mobilePrimary=[
+  ['profile',UserRound],['messenger',MessageCircle],['files',HardDrive],['converter',Clapperboard],
+] as const
+const mobileSecondary=[['packs',Package],['admin',Settings2]] as const
+const mobileNavigation=computed(()=>mobilePrimary.filter(([id])=>navigation.value[id]))
+const mobileMore=computed(()=>mobileSecondary.filter(([id])=>navigation.value[id]))
 const hasNotice=computed(()=>Boolean(site.callbackError||site.configError))
 const isMicrosoftNotice=computed(()=>Boolean(site.user&&!site.user.linked&&site.config?.microsoft&&site.callbackError.includes('Microsoft')))
 const noticeMessage=computed(()=>site.callbackError||site.configError)
 const showDeviceError=computed(()=>site.page==='device'&&Boolean(site.deviceError)&&!deviceErrorDismissed.value)
 const pageTitle=computed(()=>pageLabels[site.locale][site.page])
 const showHeading=computed(()=>!['files','converter','download','messenger','admin','device'].includes(site.page))
+
+function openMobileMenu(){
+  mobileMenu.value?.showModal()
+  mobileMenuOpen.value=mobileMenu.value?.open===true
+}
+
+function dismissMobileBackdrop(event:MouseEvent){
+  const bounds=mobileMenu.value?.getBoundingClientRect()
+  if(bounds&&event.clientY<bounds.top)mobileMenu.value?.close()
+}
 
 watch([hasNotice,noticeDialog],async([open,el])=>{
   if(!el)return
@@ -132,7 +205,7 @@ async function signOut(){
 <template>
   <div v-if="site.loading" class="session-loading" role="status"><Brand/><p>{{site.t('Проверяем сеанс','Checking session')}}</p></div>
   <Auth v-else-if="(site.online&&!site.user)||site.page==='login'||site.page==='register'"/>
-  <div v-else class="shell" :class="{'online-shell':site.online}" :data-view="current">
+  <div v-else class="shell" :class="{'online-shell':site.online,'mobile-tab-shell':site.online&&site.user}" :data-view="current" :data-page="site.page">
     <header class="top">
       <Brand/>
       <nav :aria-label="site.t('Основная навигация','Main navigation')">
@@ -153,7 +226,7 @@ async function signOut(){
         </div>
         <CommunityBell v-if="site.online&&site.user" :key="site.user.id" ref="communityBell" @open="openNotifications"/>
         <div class="identity-avatar"><Avatar :look="site.account.look" :url="site.user?.avatarUrl"/></div><span>{{site.account.name}}</span>
-        <button class="icon" :aria-label="site.t('Выйти','Sign out')" @click="askLogout"><LogOut :size="19" aria-hidden="true"/></button>
+        <button class="icon shell-sign-out" :aria-label="site.t('Выйти','Sign out')" @click="askLogout"><LogOut :size="19" aria-hidden="true"/></button>
       </div>
       <button v-else class="secondary" @click="site.page=site.microsoftRegistration?'register':'login'">{{site.t('Войти','Sign in')}}</button>
     </header>
@@ -187,32 +260,88 @@ async function signOut(){
         </div>
       </section>
       <template v-else>
-        <div v-if="current==='profile'" class="profile-heading">
-          <h1>{{site.t('Профиль','Profile')}}</h1>
-          <div class="tabs profile-tabs" role="group" :aria-label="site.t('Разделы профиля','Profile sections')">
-            <button v-for="([label,icon],id) in profileTabs" :key="id" :data-action="id==='profile'?'details':id"
-              :aria-pressed="site.page===id" :class="{active:site.page===id}" @click="site.page=id">
-              <component :is="icon" :size="17" aria-hidden="true"/>{{label}}
-            </button>
-          </div>
+        <div v-if="current==='profile'" class="profile-shell">
+          <aside class="profile-stage-pane" :aria-label="site.t('Предпросмотр скина','Skin preview')">
+            <Player :look="stageLook" :part="stagePart" :show-theme-toggle="false" :follow-pointer="true"/>
+          </aside>
+          <section class="profile-content-pane" :aria-label="site.t('Разделы профиля','Profile sections')">
+            <div class="profile-pane-header">
+              <div class="tabs profile-tabs" role="tablist" :aria-label="site.t('Разделы профиля','Profile sections')" @keydown="onProfileTabKey">
+                <button v-for="([label,icon],id) in profileTabs" :key="id" type="button" role="tab" :data-action="id"
+                  :id="'profile-tab-'+id" aria-controls="profile-pane" :tabindex="profileSection===id?0:-1"
+                  :aria-selected="profileSection===id" :class="{active:profileSection===id}" @click="selectProfileSection(id)">
+                  <component :is="icon" :size="17" aria-hidden="true"/><span>{{label}}</span>
+                </button>
+              </div>
+            </div>
+            <div id="profile-pane" class="profile-pane-body" role="tabpanel" :aria-labelledby="'profile-tab-'+profileSection">
+              <Transition name="profile-panel" mode="out-in">
+                <Closet v-if="profileSection==='wardrobe'" key="wardrobe" compact @update:look="onWardrobeLook" @update:part="onWardrobePart"/>
+                <Account v-else key="account" @logout="askLogout" @open-download="site.page='download'"/>
+              </Transition>
+            </div>
+          </section>
         </div>
-        <h1 v-else-if="showHeading" class="ts-title">{{pageTitle}}</h1>
-        <Closet v-if="site.page==='wardrobe'"/>
-        <Messenger v-else-if="site.page==='messenger'&&site.user&&site.can('game.join')" :key="site.user.id" @changed="communityBell?.refresh()"/>
-        <p v-else-if="site.page==='messenger'&&site.user" role="alert">{{site.t('Для доступа к чатам нужно разрешение на вход в игру.','Game join permission is required to access chats.')}}</p>
-        <Studio v-else-if="site.page==='converter'" :source="source" @saved="selectedId=$event"
-                @added="(id,kind)=>{packTarget={id,kind};site.page='packs'}"/>
-        <Files v-else-if="site.page==='files'&&site.online" v-model:admin-target-id="adminTargetId" v-model:selected-id="selectedId" @edit="editFile"/>
-        <Packs v-else-if="site.page==='packs'&&site.can('packs.view')"
-               :selected-pack-id="packTarget?.id" :selected-kind="packTarget?.kind"/>
-        <template v-else-if="site.page==='admin'&&canAdmin">
-          <component :is="Admin" v-if="Admin" @open-drive="openDrive"/>
-          <p v-else role="status">{{site.t('Раздел администрирования появится в следующей сборке сайта.','Admin section will appear in the next build.')}}</p>
+        <template v-else>
+          <h1 v-if="showHeading" class="ts-title">{{pageTitle}}</h1>
+          <Messenger v-if="site.page==='messenger'&&site.user&&site.can('game.join')" :key="site.user.id" @changed="communityBell?.refresh()"/>
+          <p v-else-if="site.page==='messenger'&&site.user" role="alert">{{site.t('Для доступа к чатам нужно разрешение на вход в игру.','Game join permission is required to access chats.')}}</p>
+          <Studio v-else-if="site.page==='converter'" :source="source" @saved="selectedId=$event"
+                  @added="(id,kind)=>{packTarget={id,kind};site.page='packs'}"/>
+          <Files v-else-if="site.page==='files'&&site.online" v-model:admin-target-id="adminTargetId" v-model:selected-id="selectedId" @edit="editFile"/>
+          <Packs v-else-if="site.page==='packs'&&site.can('packs.view')"
+                 :selected-pack-id="packTarget?.id" :selected-kind="packTarget?.kind"/>
+          <template v-else-if="site.page==='admin'&&canAdmin">
+            <component :is="Admin" v-if="Admin" @open-drive="openDrive"/>
+            <p v-else role="status">{{site.t('Раздел администрирования появится в следующей сборке сайта.','Admin section will appear in the next build.')}}</p>
+          </template>
+          <component :is="Download" v-else-if="site.page==='download'&&site.online&&site.user&&Download"/>
         </template>
-        <component :is="Download" v-else-if="site.page==='download'&&site.online&&site.user&&Download"/>
-        <Account v-else @logout="askLogout" @open-download="site.page='download'"/>
       </template>
     </main>
+    <template v-if="site.online&&site.user">
+      <nav class="mobile-tab-bar" :aria-label="site.t('Основная навигация','Main navigation')">
+        <button v-for="[id,icon] in mobileNavigation" :key="id" type="button" :data-mobile-section="id"
+          :aria-current="current===id?'page':undefined" @click="navigate(id)">
+          <component :is="icon" :size="21" aria-hidden="true"/>
+          <span>{{navigation[id]}}</span>
+        </button>
+        <button type="button" aria-controls="mobile-menu" aria-haspopup="dialog" :aria-expanded="mobileMenuOpen"
+          :class="{active:mobileMore.some(([id])=>current===id)}" @click="openMobileMenu">
+          <Ellipsis :size="22" aria-hidden="true"/><span>{{site.t('Еще','More')}}</span>
+        </button>
+      </nav>
+      <dialog id="mobile-menu" ref="mobileMenu" class="mobile-menu" aria-labelledby="mobile-menu-title"
+        @click.self="dismissMobileBackdrop" @close="mobileMenuOpen=false">
+        <div class="mobile-menu-head">
+          <h2 id="mobile-menu-title">{{site.t('Еще','More')}}</h2>
+          <button type="button" autofocus class="icon" :aria-label="site.t('Закрыть','Close')" @click="mobileMenu?.close()">
+            <X :size="20" aria-hidden="true"/>
+          </button>
+        </div>
+        <div v-if="mobileMore.length" class="mobile-menu-actions">
+          <button v-for="[id,icon] in mobileMore" :key="id" type="button" :data-mobile-section="id"
+            :aria-current="current===id?'page':undefined" @click="mobileMenu?.close();navigate(id)">
+            <component :is="icon" :size="20" aria-hidden="true"/><span>{{navigation[id]}}</span>
+          </button>
+        </div>
+        <div class="mobile-menu-actions">
+          <button type="button" @click="site.toggleLocale()">
+            <Languages :size="20" aria-hidden="true"/><span>{{site.t('Язык','Language')}}</span>
+            <small>{{site.t('Русский','English')}}</small>
+          </button>
+          <button type="button" @click="site.toggleTheme()">
+            <component :is="site.theme==='light'?Sun:Moon" :size="20" aria-hidden="true"/>
+            <span>{{site.t('Тема','Theme')}}</span>
+            <small>{{site.theme==='light'?site.t('Светлая','Light'):site.t('Темная','Dark')}}</small>
+          </button>
+          <button type="button" @click="mobileMenu?.close();askLogout()">
+            <LogOut :size="20" aria-hidden="true"/><span>{{site.t('Выйти','Sign out')}}</span>
+          </button>
+        </div>
+      </dialog>
+    </template>
+    <DiskUploads v-if="site.online&&site.user" :key="site.user.id"/>
     <NotificationDrawer v-if="site.online&&site.user" ref="notificationDrawer" @changed="communityBell?.refresh()" @open-community="openFriends"/>
     <dialog ref="noticeDialog" class="modal-dialog" role="alertdialog" aria-labelledby="notice-title" aria-describedby="notice-body" @cancel.prevent="closeNotice">
       <div class="modal-dialog-head">

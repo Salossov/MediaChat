@@ -24,7 +24,9 @@ import Converter from './Converter.vue'
 import FrameTools from './FrameTools.vue'
 import DriveFilePicker from './DriveFilePicker.vue'
 import type {DrivePickerAccept,DrivePickerFile} from './drivePicker'
+import './flectone-workspaces.css'
 import './cut.css'
+import './studio-mobile.css'
 const props=defineProps<{source?:File}>()
 const emit=defineEmits<{saved:[id:string];added:[packId:string,kind:'sticker'|'emoji']}>()
 const site=useSite()
@@ -363,7 +365,7 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
       <input v-model="name" aria-label="Название проекта" maxlength="70" class="cut-project">
       <button title="Открыть последний проект в браузере" :disabled="!!busy" @click="localDraft(true)"><FolderClock/></button>
       <button title="Сохранить проект в браузере (Ctrl+S)" :disabled="!!busy||!items.length" @click="localDraft(false)"><Save/></button>
-      <button class="cut-export" :disabled="!!busy||!hasPicture" @click="openExport"><Upload/>Экспорт</button>
+      <button class="cut-export" aria-label="Экспорт" title="Экспорт" :disabled="!!busy||!hasPicture" @click="openExport"><Upload/>Экспорт</button>
     </template>
   </div>
   <Converter v-if="quick" :source="quickFile" @saved="emit('saved',$event)" @added="(packId,kind)=>emit('added',packId,kind)"/>

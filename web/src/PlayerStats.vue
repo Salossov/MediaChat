@@ -89,6 +89,20 @@ const filteredAchievements = computed(() => {
   return items.filter(item => item.category === categoryFilter.value)
 })
 
+const hasMultipleServers = computed(() => {
+  const ids = new Set<string>()
+  for (const srv of data.value?.servers ?? []) ids.add(srv.serverId)
+  for (const sess of data.value?.recentSessions ?? []) ids.add(sess.serverId)
+  for (const ach of data.value?.achievements ?? []) ids.add(ach.serverId)
+  return ids.size > 1
+})
+
+const flatSessions = computed(() =>
+  [...(data.value?.recentSessions ?? [])].sort((a, b) =>
+    Number(b.active) - Number(a.active) || b.startedAt - a.startedAt
+  )
+)
+
 const serverSessionGroups = computed(() => {
   const payload = data.value
   if (!payload) return []
@@ -264,11 +278,25 @@ onMounted(load)
 
       <section class="pstats-block" aria-labelledby="pstats-sessions-title">
         <div class="pstats-block-head">
-          <h3 id="pstats-sessions-title">{{t('Сеансы по серверам','Sessions by server')}}</h3>
-          <span>{{ serverSessionGroups.length }}</span>
+          <h3 id="pstats-sessions-title">{{ hasMultipleServers ? t('Сеансы по серверам','Sessions by server') : t('Сеансы','Sessions') }}</h3>
+          <span>{{ hasMultipleServers ? serverSessionGroups.length : flatSessions.length }}</span>
         </div>
-        <div v-if="!serverSessionGroups.length" class="pstats-empty compact">
+        <div v-if="hasMultipleServers ? !serverSessionGroups.length : !flatSessions.length" class="pstats-empty compact">
           {{t('Сеансов пока нет','No sessions yet')}}
+        </div>
+        <div v-else-if="!hasMultipleServers" class="pstats-list pstats-list-flat">
+          <article v-for="sess in flatSessions" :key="sess.id" class="pstats-row">
+            <div class="pstats-row-main">
+              <div class="pstats-row-title">
+                <strong>{{ formatDate(sess.startedAt) }}</strong>
+                <span v-if="sess.active" class="pstats-pill">{{t('Идет','Active')}}</span>
+              </div>
+              <small v-if="!sess.active && sess.endedAt">{{t('Завершен','Ended')}} {{ formatDate(sess.endedAt) }}</small>
+            </div>
+            <div class="pstats-row-side">
+              <strong>{{ formatDuration(sess.durationSec) }}</strong>
+            </div>
+          </article>
         </div>
         <div v-else class="pstats-server-groups">
           <details
@@ -332,9 +360,35 @@ onMounted(load)
               {{ cat === 'all' ? t('Все','All') : (categoryLabels[cat] ?? cat) }}
             </button>
           </div>
+          <span v-else>{{ filteredAchievements.length }}</span>
         </div>
-        <div v-if="!achievementGroups.length" class="pstats-empty compact">
+        <div v-if="!filteredAchievements.length" class="pstats-empty compact">
           {{t('Достижений пока нет','No advancements yet')}}
+        </div>
+        <div v-else-if="!hasMultipleServers" class="pstats-ach-grid">
+          <article
+            v-for="ach in filteredAchievements"
+            :key="ach.serverId + ':' + ach.key"
+            class="pstats-ach"
+            :title="ach.iconItem || ach.key"
+          >
+            <span class="pstats-ach-icon">
+              <img
+                v-if="safeIconUrl(ach)"
+                :src="safeIconUrl(ach)!"
+                :alt="ach.title"
+                loading="lazy"
+                decoding="async"
+                @error="markIconBroken(ach)"
+              >
+              <Award v-else :size="18" aria-hidden="true" />
+            </span>
+            <div>
+              <strong>{{ ach.title }}</strong>
+              <small>{{ categoryLabels[ach.category] ?? ach.category }}</small>
+              <small>{{ formatDate(ach.earnedAt) }}</small>
+            </div>
+          </article>
         </div>
         <div v-else class="pstats-ach-groups">
           <div v-for="group in achievementGroups" :key="group.serverId" class="pstats-ach-group">
@@ -560,6 +614,13 @@ onMounted(load)
   display: grid;
 }
 
+.pstats-list-flat {
+  padding: 2px 14px;
+  background: var(--night);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
 .pstats-row {
   padding: 10px 0;
   gap: 12px;
@@ -722,17 +783,57 @@ onMounted(load)
 .pstats-alert {
   padding: 12px 14px;
   border-radius: 10px;
-  color: #ffd7dd;
-  background: #552532;
-  border: 1px solid #8a4152;
+  color: var(--error);
+  background: var(--error-bg);
+  border: 1px solid var(--error-line);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 560px) {
+  .pstats {
+    gap: 14px;
+  }
+  .pstats-refresh {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .pstats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .pstats-kpi {
+    min-width: 0;
+    gap: 9px;
+    padding: 10px 12px;
+  }
+  .pstats-kpi strong {
+    font-size: 16px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .pstats-block {
+    min-width: 0;
+    padding: 12px;
+    border-radius: 12px;
+  }
+  .pstats-server-card,
+  .pstats-ach {
+    min-width: 0;
+  }
+  .pstats-server-body {
+    padding: 0 12px 12px;
+  }
+  .pstats-list-flat {
+    padding: 2px 12px;
+  }
   .pstats-server-summary,
   .pstats-row {
     flex-direction: column;
     align-items: flex-start;
+  }
+  .pstats-row-title {
+    flex-wrap: wrap;
   }
   .pstats-summary-side {
     width: 100%;
@@ -740,6 +841,21 @@ onMounted(load)
   }
   .pstats-row-side {
     text-align: left;
+    white-space: normal;
+  }
+  .pstats-filters button {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+  .pstats-ach-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pstats-chevron {
+    transition: none;
   }
 }
 </style>

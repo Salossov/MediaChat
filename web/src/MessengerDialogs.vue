@@ -538,8 +538,8 @@ defineExpose({
 
       <div v-if="groupDetails.isOwner" class="messenger-section-divider">
         <h3>{{ site.t('Пригласить игрока', 'Invite player') }}</h3>
-        <div class="messenger-composer">
-          <div class="messenger-field" style="flex: 1 1 auto">
+        <div class="messenger-invite-row">
+          <div class="messenger-field">
             <EntityPicker
               id="msg-invite-pick"
               v-model="invitePick"

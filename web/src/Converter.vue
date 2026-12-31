@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, reactive, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { Sticker, Smile, Download, RefreshCw, ShieldCheck, ArrowRight, LoaderCircle, Film, Undo2, FolderOpen, CloudUpload, ImagePlus, Check, Move, Lock, Unlock, ChevronDown, Upload, X, PackagePlus } from 'lucide-vue-next'
+import './flectone-workspaces.css'
 import './editor.css'
 import Timeline from './Timeline.vue'
 import FrameTools from './FrameTools.vue'

@@ -33,6 +33,7 @@ import {
 } from './api'
 import { useSite } from './store'
 import EntityPicker from './EntityPicker.vue'
+import './flectone-workspaces.css'
 
 const props = defineProps<{
   selectedPackId?: string
@@ -971,11 +972,21 @@ function chooseFile() {
 @keyframes packs-spin { to { transform: rotate(360deg); } }
 
 .pack-browser {
-  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
-  gap: clamp(16px, 2.4vw, 32px);
+  grid-template-columns: minmax(236px, 292px) minmax(0, 1fr);
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--well);
+  overflow: clip;
+  align-items: stretch;
 }
-.pack-sidebar { min-width: 0; }
-.pack-search { position: relative; margin: 0 0 8px; font-weight: 400; }
+.pack-sidebar {
+  min-width: 0;
+  padding: 14px;
+  border-right: 1px solid var(--line);
+  background: var(--well);
+}
+.pack-search { position: relative; margin: 0 0 10px; font-weight: 400; }
 .pack-search svg {
   position: absolute;
   inset: 50% auto auto 12px;
@@ -983,34 +994,44 @@ function chooseFile() {
   color: var(--dim);
   pointer-events: none;
 }
-.pack-search input { padding-inline-start: 36px; background: var(--well); border-color: transparent; }
+.pack-search input { padding-inline-start: 36px; background: var(--control-bg); border: 1px solid var(--line); border-radius: 8px; }
 
 .pack-list {
   gap: 3px;
   max-block-size: 64dvh;
   overflow: auto;
   scrollbar-width: thin;
-  padding: 3px;
+  padding: 2px;
 }
 .pack-list button {
   min-height: 48px;
   padding: 8px 12px;
-  border: 0;
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   box-shadow: none;
   gap: 10px;
 }
-.pack-list button.active { background: var(--active); color: var(--accent); box-shadow: none; }
+.pack-list button:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.pack-list button.active { background: var(--active); border-color: var(--active-line); color: var(--fw-accent-text); box-shadow: inset 3px 0 0 var(--accent); }
 .pack-list button:focus-visible { outline-offset: -2px; }
 .pack-row-icon { flex: 0 0 auto; color: inherit; }
 .pack-row-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .pack-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .pack-row-top strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pack-safe-icon { display: inline-flex; align-items: center; flex: 0 0 auto; color: var(--accent); }
+.pack-safe-icon { display: inline-flex; align-items: center; flex: 0 0 auto; color: var(--fw-accent-text); }
 .pack-lock-icon { flex: 0 0 auto; color: var(--dim); }
 .pack-filter-empty { padding: 14px 12px; color: var(--dim); font-size: 14px; }
 
-.pack-detail { display: grid; gap: 16px; padding: 0; border: 0; border-radius: 0; min-width: 0; }
+.pack-detail {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  padding: 18px 20px;
+  border: 0;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--night) 45%, var(--well));
+  min-width: 0;
+}
 .pack-heading { align-items: flex-start; padding: 2px 0 12px; border-bottom: 1px solid var(--line); }
 .pack-title-block { display: grid; gap: 4px; min-width: 0; }
 .pack-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
@@ -1022,13 +1043,14 @@ function chooseFile() {
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
   font-size: 12px;
-  font-weight: 600;
-  background: var(--well);
+  font-weight: 550;
+  background: var(--control-bg);
   color: var(--dim);
 }
-.pack-chip.safe { background: var(--active); color: var(--accent); }
+.pack-chip.safe { background: var(--active); border-color: var(--active-line); color: var(--fw-accent-text); }
 .pack-chip.locked { background: var(--well); color: var(--dim); }
 .pack-chip.hidden-chip { background: var(--night); color: var(--dim); border: 1px dashed var(--line); }
 
@@ -1046,10 +1068,10 @@ function chooseFile() {
   font-size: 13px;
 }
 .pack-quota-value { font-variant-numeric: tabular-nums; }
-.pack-quota.is-over progress::-webkit-progress-value { background: #ffaba3; }
-.pack-quota.is-over progress::-moz-progress-bar { background: #ffaba3; }
-.pack-quota.is-over progress { accent-color: #ffaba3; }
-.pack-quota.is-over .pack-quota-value { color: #ffaba3; }
+.pack-quota.is-over progress::-webkit-progress-value { background: var(--error); }
+.pack-quota.is-over progress::-moz-progress-bar { background: var(--error); }
+.pack-quota.is-over progress { accent-color: var(--error); }
+.pack-quota.is-over .pack-quota-value { color: var(--error); }
 .pack-quota-hint { color: var(--dim); font-size: 12px; line-height: 1.35; }
 .pack-contents-head {
   display: flex;
@@ -1072,7 +1094,7 @@ function chooseFile() {
   color: var(--dim);
   pointer-events: none;
 }
-.pack-item-search input { min-height: 36px; padding: 6px 10px 6px 32px; background: var(--well); border-color: transparent; font-size: 14px; }
+.pack-item-search input { min-height: 36px; padding: 6px 10px 6px 32px; background: var(--control-bg); border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
 
 .pack-images {
   gap: 10px;
@@ -1092,7 +1114,7 @@ function chooseFile() {
   background: var(--well);
   border: 1px solid var(--line);
 }
-.pack-tile:hover, .pack-tile:focus-within { border-color: var(--accent); }
+.pack-tile:hover, .pack-tile:focus-within { border-color: var(--active-line); }
 .pack-tile.is-hidden {
   border-style: dashed;
   background: color-mix(in srgb, var(--well) 55%, var(--night));
@@ -1128,13 +1150,13 @@ function chooseFile() {
   min-height: 28px;
   border-radius: 6px;
   border: 1px solid var(--line);
-  background: var(--night);
-  color: var(--accent);
+  background: var(--control-bg);
+  color: var(--fw-accent-text);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
-.pack-restore:hover:enabled { border-color: var(--accent); background: var(--active); }
+.pack-restore:hover:enabled { border-color: var(--active-line); background: var(--active); }
 .pack-restore:disabled { opacity: 0.55; cursor: default; }
 .pack-tile-open { display: grid; gap: 8px; width: 100%; padding: 0; min-width: 0; }
 .pack-thumb {
@@ -1146,12 +1168,12 @@ function chooseFile() {
   border-radius: 7px;
   overflow: hidden;
   padding: 6px;
-  background-color: color-mix(in srgb, var(--night) 80%, transparent);
+  background-color: var(--night);
   background-image:
-    linear-gradient(45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25%),
-    linear-gradient(-45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.04) 75%),
-    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.04) 75%);
+    linear-gradient(45deg, var(--fw-checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--fw-checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--fw-checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--fw-checker-a) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
@@ -1172,7 +1194,7 @@ function chooseFile() {
 .pack-thumb-skel {
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  background: linear-gradient(90deg, var(--fw-shimmer-a), var(--fw-shimmer-b), var(--fw-shimmer-a));
   background-size: 200% 100%;
   animation: packs-shimmer 1.3s ease-in-out infinite;
 }
@@ -1199,7 +1221,7 @@ function chooseFile() {
   font-size: 11px;
   cursor: pointer;
 }
-.pack-retry:hover { border-color: var(--accent); color: var(--accent); }
+.pack-retry:hover { border-color: var(--active-line); color: var(--fw-accent-text); }
 .pack-tile-name {
   text-align: center;
   font-size: 13px;
@@ -1237,7 +1259,7 @@ function chooseFile() {
 .pack-loading-caption { margin: 4px 0 0; color: var(--dim); font-size: 14px; }
 .pack-skel {
   border-radius: 10px;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.04));
+  background: linear-gradient(90deg, var(--fw-shimmer-a), var(--fw-shimmer-b), var(--fw-shimmer-a));
   background-size: 200% 100%;
   animation: packs-shimmer 1.3s ease-in-out infinite;
 }
@@ -1302,37 +1324,69 @@ function chooseFile() {
   padding: 0 12px;
   font-size: 14px;
 }
-.pack-delete-trigger { color: #ffaba3; }
-.pack-delete-trigger:hover:enabled { background: #4b181866; }
+.pack-delete-trigger { color: var(--error); }
+.pack-delete-trigger:hover:enabled { background: var(--error-bg); }
 .pack-delete-confirm {
   display: grid;
   gap: 10px;
   padding: 12px;
   border-radius: 10px;
-  background: color-mix(in srgb, #4b1818 55%, var(--night));
-  border: 1px solid color-mix(in srgb, #ffaba3 40%, var(--line));
+  background: var(--error-bg);
+  border: 1px solid var(--error-line);
 }
-.pack-delete-confirm p { margin: 0; font-size: 13px; }
+.pack-delete-confirm p { margin: 0; font-size: 13px; color: var(--text); }
 .pack-danger-btn {
-  border: 0;
-  border-radius: 9px;
-  background: #ffaba3;
-  color: #4b1818;
-  font-weight: 650;
+  border: 1px solid var(--error-line);
+  border-radius: 8px;
+  background: var(--error-bg);
+  color: var(--error);
+  font-weight: 600;
   cursor: pointer;
 }
-.pack-danger-btn:hover:enabled { background: #ffc4be; }
+.pack-danger-btn:hover:enabled { background: color-mix(in srgb, var(--error-bg), var(--error) 14%); }
 .pack-danger-btn:disabled { opacity: 0.55; cursor: default; }
 
 @media (max-width: 720px) {
-  .pack-browser, .pack-loading { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .pack-list { max-block-size: clamp(112px, 26dvh, 200px); }
-  .pack-tools :is(button, .icon), .pack-toolbar-actions .icon { min-height: 44px; min-width: 44px; }
-  .pack-item-btn-row button { min-height: 42px; }
-  .pack-search input, .pack-item-search input, .pack-form input:not([type=checkbox]) { font-size: 16px; }
+  .library-toolbar { flex-wrap: wrap; gap: 10px; }
+  .pack-tabs button, .pack-toolbar-actions button, .pack-toolbar-actions .icon { min-height: 44px; min-width: 44px; }
+  .pack-browser, .pack-loading { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .pack-sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
+  .pack-detail { padding: 14px; }
+  .pack-list { max-block-size: clamp(112px, 26dvh, 200px); overscroll-behavior: contain; }
+  .pack-heading { flex-direction: column; align-items: stretch; gap: 12px; }
+  .pack-title-row h2 { min-width: 0; overflow-wrap: anywhere; }
+  .pack-tools { width: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+  .pack-tools button:not(.icon) { flex: 1 1 auto; }
+  .pack-tools :is(button, .icon) { min-height: 44px; min-width: 44px; }
+  .pack-quota .spread { flex-wrap: wrap; gap: 4px 10px; }
+  .pack-empty-state button { min-height: 44px; }
+  .pack-restore, .pack-retry { min-height: 40px; }
+  .pack-tile-open { min-height: 44px; }
+  .pack-item-btn-row button, .pack-replace-btn, .pack-form .actions button { min-height: 44px; }
+  .pack-search input, .pack-item-search input, .pack-form input:not([type=checkbox]), .pack-form select, .pack-form :deep(input[role=combobox]) {
+    font-size: 16px;
+    min-height: 44px;
+  }
   .pack-item-search { margin-left: 0; width: 100%; }
   .pack-images { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
   .pack-images.pack-emoji { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
+  .packs-page dialog, .pack-item-dialog {
+    width: calc(100% - 16px);
+    max-width: none;
+    max-height: calc(100dvh - 16px);
+    padding: 16px;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+  }
+}
+@media (max-width: 430px) {
+  .pack-tabs { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pack-tabs button { padding-inline: 8px; font-size: 13px; }
+  .pack-toolbar-actions { width: 100%; }
+  .pack-toolbar-actions .primary { flex: 1 1 auto; }
+  .pack-images { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
+  .pack-images.pack-emoji { grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 6px; }
+  .pack-file-preview { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spinning, .pack-thumb-skel, .pack-skel { animation: none; }

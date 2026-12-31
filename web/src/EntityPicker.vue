@@ -108,15 +108,15 @@ defineExpose({focus:()=>input.value?.focus()})
 .entity-picker input[role=combobox]{padding-right:36px}
 .entity-picker input[role=combobox].has-avatar{padding-left:42px}
 .entity-selected-avatar{position:absolute;z-index:1;left:8px;top:50%;display:grid;place-items:center;transform:translateY(-50%);pointer-events:none}
-.entity-picker input::selection{background:var(--active);color:var(--accent)}
+.entity-picker input::selection{background:var(--active);color:var(--accent-text,var(--text))}
 .entity-picker>svg{position:absolute;right:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--dim)}
 .entity-menu{position:absolute;z-index:2;inset:calc(100% + 6px) 0 auto;overflow:auto;max-height:min(144px,35vh);overscroll-behavior:contain;
   padding:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;font-size:14px;font-weight:500;scrollbar-width:thin}
 [role=option],[role=status]{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 10px;overflow-wrap:anywhere;border-radius:4px}
 [role=option]{cursor:pointer;color:var(--text)}
 [role=option]:hover{background:var(--well)}
-[role=option][aria-selected=true]{color:var(--accent)}
-[role=option].highlighted,[role=option]:active{background:var(--active);color:var(--accent)}
+[role=option][aria-selected=true]{color:var(--accent-text,var(--accent))}
+[role=option].highlighted,[role=option]:active{background:var(--active);color:var(--accent-text,var(--accent))}
 .entity-detail,[role=status]{color:var(--dim);font-weight:400}
 .entity-detail{font-size:13px;margin-top:2px}
 .entity-copy{display:grid;min-width:0;align-content:center;gap:2px}

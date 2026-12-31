@@ -4,13 +4,15 @@ import {Shirt,Bookmark,Feather,Upload,Check,Download,Ban,Undo2,UserRound,Refresh
 import Player from './Player.vue'
 import Preview from './Preview.vue'
 import EntityPicker from './EntityPicker.vue'
-import {isValidCapeDimensions,Wardrobe,type Part,type Custom} from './model'
+import {isValidCapeDimensions,Wardrobe,type Look,type Part,type Custom} from './model'
 import {useSite} from './store'
 import {errorText,get,lookImage,type SkinHistoryItem,type SkinHistoryPage} from './api'
 
 type Entry={label:string,choice:Custom|null,detail?:string}
 
 const HISTORY_PAGE_SIZE=12
+const props=withDefaults(defineProps<{compact?:boolean}>(),{compact:false})
+const emit=defineEmits<{'update:look':[look:Look],'update:part':[part:Part]}>()
 const site=useSite()
 const user=site.account
 const look=ref({...user.look})
@@ -84,7 +86,13 @@ const canReset=computed(()=>{
   return false
 })
 let version=0
-watch(part,()=>{error.value='';version++;reading.value=false})
+watch(look,value=>{
+  if(props.compact)emit('update:look',{...value})
+},{deep:true,immediate:true})
+watch(part,value=>{
+  error.value='';version++;reading.value=false
+  if(props.compact)emit('update:part',value)
+},{immediate:true})
 watch([selected,choices,part],()=>{
   if(part.value!=='skin'){skinPicker.value='';return}
   const index=choices.value.indexOf(selected.value)
@@ -340,8 +348,8 @@ async function save(){
 }
 </script>
 <template>
-  <div class="closet">
-    <Player :look="look" :part="part"/>
+  <div class="closet" :class="{'closet-compact':compact}">
+    <Player v-if="!compact" :look="look" :part="part"/>
     <section class="grid gap-5 min-w-0">
       <div v-if="site.lookLoading||site.lookError" class="online-notice" role="status">
         <p>{{site.lookError||'Загружаем сохраненный образ…'}}</p>

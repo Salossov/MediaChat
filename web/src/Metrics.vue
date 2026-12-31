@@ -431,7 +431,7 @@ onMounted(() => void load())
 }
 
 .metrics-pill.active {
-  color: var(--adm-accent);
+  color: var(--adm-accent-text);
   background: var(--adm-accent-soft);
   border-color: var(--adm-accent-line);
 }

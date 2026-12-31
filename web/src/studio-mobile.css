@@ -1,0 +1,125 @@
+/* Scoped mobile refinements for Studio.vue (keeps cut.css untouched) */
+
+@media (max-width: 660px) {
+  .cut-title {
+    padding: 6px 8px;
+    gap: 4px;
+    min-height: 56px;
+  }
+
+  .cut-title button,
+  .cut .cut-bar button,
+  .cut-playback button,
+  .cut-commands button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .cut-title .cut-modes button {
+    min-height: 44px;
+    padding-inline: 10px;
+  }
+
+  .cut-title.cut-menu-open:has(.cut-mobile-only) .cut-modes {
+    padding: 12px 12px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .cut-player .cut-bar :is(button, select) {
+    min-height: 44px;
+    min-width: 44px;
+    font-size: 16px;
+  }
+
+  .cut .cut-playback {
+    padding: 4px 6px;
+    gap: 2px;
+  }
+
+  .cut-playback output {
+    flex: 0 0 auto;
+    font-size: 11px;
+  }
+
+  .cut-commands {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    gap: 2px;
+    padding: 4px 6px;
+  }
+
+  .cut-commands::-webkit-scrollbar {
+    display: none;
+  }
+
+  .cut-commands button {
+    flex: 0 0 auto;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .cut-imports button.cut-import {
+    flex: 1 1 132px;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  .cut-fields .cut-transform button,
+  .cut-fields button.cut-import,
+  .cut-fields .cut-modes button,
+  .cut-library article div button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .cut-dock button {
+    min-width: 0;
+    min-height: 52px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cut[data-sheet=properties] .cut-inspector,
+  .cut[data-sheet=bin] .cut-bin {
+    max-width: 100vw;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .cut .cut-dialog {
+    width: calc(100% - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 14px;
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+  }
+
+  .cut .cut-dialog .cut-fields :is(select, button, a.cut-export) {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 400px) {
+  .cut-title .cut-export {
+    min-width: 44px;
+    padding-inline: 10px;
+    font-size: 0;
+    gap: 0;
+  }
+
+  .cut-playback button:nth-of-type(1),
+  .cut-playback button:nth-of-type(5) {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cut .animate-spin,
+  .cut *,
+  .cut-title * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -29,6 +29,7 @@ import {
   Users,
   X,
 } from 'lucide-vue-next'
+import './flectone-workspaces.css'
 import './messenger.css'
 import { ApiError, editorFile, errorText } from './api'
 import { useSite } from './store'
@@ -144,6 +145,8 @@ const canCreateGroup = computed(() => site.can('groups.create'))
 const canUsePacks = computed(() => site.can('packs.view'))
 
 const mobileView = ref<'list' | 'chat'>(site.messengerView === 'chats' ? 'list' : 'chat')
+const keyboardOpen = ref(false)
+const visualViewportHeight = ref<number | null>(null)
 const channelQuery = ref('')
 const composerError = ref('')
 const uploading = ref(false)
@@ -187,6 +190,7 @@ const mentionResults = ref<ChatPlayer[]>([])
 const mentionLoading = ref(false)
 let mentionTimer = 0
 let mentionRequestId = 0
+let focusPinTimer = 0
 
 // Cached player index for DM online/avatar display
 const knownPlayers = ref<Map<string, ChatPlayer>>(new Map())
@@ -1134,22 +1138,62 @@ async function handleCollectPack(packId: string, added: boolean) {
   await messenger.collectPack(packId, added)
 }
 
+function updateVisualViewport() {
+  const vv = window.visualViewport
+  if (!vv) {
+    keyboardOpen.value = false
+    visualViewportHeight.value = null
+    return
+  }
+  const obscured = Math.max(0, Math.round(window.innerHeight - vv.height))
+  const isOpen = obscured > 80
+  keyboardOpen.value = isOpen
+  visualViewportHeight.value = isOpen ? Math.max(220, Math.round(vv.height)) : null
+  if (isOpen && stickToBottom.value && !loadingOlderActive) {
+    schedulePinToBottom()
+  }
+}
+
+function onComposerFocus() {
+  updateVisualViewport()
+  detectMentionTrigger()
+  if (stickToBottom.value && !loadingOlderActive) {
+    window.clearTimeout(focusPinTimer)
+    focusPinTimer = window.setTimeout(() => {
+      focusPinTimer = 0
+      if (stickToBottom.value && !loadingOlderActive) schedulePinToBottom()
+    }, 180)
+  }
+}
+
 onMounted(() => {
   void messenger.searchPlayers('')
   if (canUsePacks.value) {
     void messenger.loadPacks()
   }
+  updateVisualViewport()
+  window.visualViewport?.addEventListener('resize', updateVisualViewport)
+  window.visualViewport?.addEventListener('scroll', updateVisualViewport)
 })
 
 onBeforeUnmount(() => {
   window.clearTimeout(mentionTimer)
+  window.clearTimeout(focusPinTimer)
   window.cancelAnimationFrame(pinRafId)
+  window.visualViewport?.removeEventListener('resize', updateVisualViewport)
+  window.visualViewport?.removeEventListener('scroll', updateVisualViewport)
   disconnectStreamObserver()
 })
 </script>
 
 <template>
-  <section class="messenger-shell" :data-mobile-view="mobileView" :aria-label="site.t('Чаты MediaChat', 'MediaChat Chats')">
+  <section
+    class="messenger-shell"
+    :data-mobile-view="mobileView"
+    :data-keyboard-open="keyboardOpen ? 'true' : undefined"
+    :style="visualViewportHeight ? { '--messenger-vv-height': `${visualViewportHeight}px` } : undefined"
+    :aria-label="site.t('Чаты MediaChat', 'MediaChat Chats')"
+  >
     <div v-if="messenger.error.value" class="messenger-banner" role="alert">
       <p>{{ messenger.error.value }}</p>
       <button type="button" class="msg-btn-secondary msg-btn-compact" @click="messenger.refresh()">
@@ -1163,7 +1207,7 @@ onBeforeUnmount(() => {
         <header class="messenger-sidebar-head">
           <div class="messenger-sidebar-title">
             <h1>{{ site.t('Чаты', 'Chats') }}</h1>
-            <div style="display:flex;align-items:center;gap:6px">
+            <div class="messenger-sidebar-status">
               <span class="messenger-live-pill" :class="connectionMeta.cls" role="status">
                 <span class="messenger-live-dot" aria-hidden="true" />
                 {{ connectionMeta.label }}
@@ -1430,6 +1474,8 @@ onBeforeUnmount(() => {
                 v-if="messenger.activeChannel.value.kind === 'group'"
                 type="button"
                 class="msg-btn-secondary msg-btn-compact"
+                :aria-label="messenger.activeChannel.value.isOwner ? site.t('Настройки группы', 'Group settings') : site.t('Участники группы', 'Group members')"
+                :title="messenger.activeChannel.value.isOwner ? site.t('Настройки группы', 'Group settings') : site.t('Участники группы', 'Group members')"
                 @click="openManageActiveGroup"
               >
                 <Settings2 :size="14" aria-hidden="true" />
@@ -1845,6 +1891,7 @@ onBeforeUnmount(() => {
                   :placeholder="serverBlocked ? site.t('Локальный чат доступен только в игре', 'Local chat is available only in game') : (uploading ? site.t('Загружаем изображение', 'Uploading image') : site.t('Сообщение (@ для упоминания)', 'Message (@ to mention)'))"
                   :aria-label="site.t('Текст сообщения', 'Message text')"
                   @input="updateDraft(($event.target as HTMLTextAreaElement).value); autoResize()"
+                  @focus="onComposerFocus"
                   @click="detectMentionTrigger"
                   @keydown="onComposerKeydown"
                 />

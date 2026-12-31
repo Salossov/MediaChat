@@ -21,6 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-vue-next'
+import './flectone-workspaces.css'
 import './admin.css'
 import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'
@@ -971,6 +972,7 @@ onBeforeUnmount(() => {
 
         <aside class="adm-rail" :class="{ 'is-open': mobileNavOpen }" :aria-label="site.t('Разделы', 'Sections')">
           <div class="adm-rail-brand">
+            <strong>{{ site.t('Разделы', 'Sections') }}</strong>
             <button
               type="button"
               class="admin-icon-button adm-rail-close"

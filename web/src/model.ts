@@ -10,6 +10,10 @@ export function isValidCapeDimensions(width: number, height: number): boolean {
     && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
     && width === height * 2
 }
+export interface HeadPose {
+  yaw: number
+  pitch: number
+}
 type Point = [number,number,number]
 type Texture = ImageBitmap | HTMLCanvasElement
 export const Wardrobe = (() => {
@@ -36,7 +40,7 @@ export const Wardrobe = (() => {
     }
     return true
   }
-  function draw(canvas: HTMLCanvasElement, look: Look, degrees: number, part: Part, pitch = 8): boolean {
+  function draw(canvas: HTMLCanvasElement, look: Look, degrees: number, part: Part, pitch = 8, head?: HeadPose): boolean {
     const g = canvas.getContext('2d')!
     g.resetTransform()
     g.clearRect(0, 0, canvas.width, canvas.height)
@@ -61,10 +65,24 @@ export const Wardrobe = (() => {
       const x1 = x * c - z * s, z1 = z * c + x * s
       return [x1, y * cp + z1 * sp, z1 * cp - y * sp]
     }
+    const headYaw = ((head?.yaw ?? 0) * Math.PI) / 180
+    const headPitch = ((head?.pitch ?? 0) * Math.PI) / 180
+    const hasHeadPose = Math.abs(headYaw) > 1e-5 || Math.abs(headPitch) > 1e-5
+    const chy = Math.cos(headYaw), shy = Math.sin(headYaw)
+    const chp = Math.cos(headPitch), shp = Math.sin(headPitch)
+    const projectHead = ([x, y, z]: Point) => {
+      // Rotate head around the neck pivot [0, -8, 0] in body space.
+      const ny = y + 8
+      const py = ny * chp + z * shp
+      const pz = z * chp - ny * shp
+      const yx = x * chy - pz * shy
+      const yz = pz * chy + x * shy
+      return project([yx, -8 + py, yz])
+    }
     const faces: { depth: number, paint: () => void }[] = []
-    function box(img: Texture, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false, uvScaleX = 1, uvScaleY = 1) {
+    function box(img: Texture, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false, uvScaleX = 1, uvScaleY = 1, projector = project) {
       const X = w / 2 + extra, Y = h / 2 + extra, Z = d / 2 + extra
-      const point = (x: number, y: number, z: number) => project([center[0] + x * Math.cos(roll) - y * Math.sin(roll), center[1] + y * Math.cos(roll) + x * Math.sin(roll), center[2] + z])
+      const point = (x: number, y: number, z: number) => projector([center[0] + x * Math.cos(roll) - y * Math.sin(roll), center[1] + y * Math.cos(roll) + x * Math.sin(roll), center[2] + z])
       function face(a: Point, b: Point, e: Point, tx: number, ty: number, tw: number, th: number, shade: number) {
         const [ax, ay, az] = point(...a), [bx, by, bz] = point(...b), [ex, ey, ez] = point(...e)
         if ((bx - ax) * (ey - ay) - (by - ay) * (ex - ax) <= 0.001) return
@@ -116,11 +134,11 @@ export const Wardrobe = (() => {
     }
     if (body) {
       const thin = look.thin ? 3 : 4
-      function layer(position: Point, w: number, h: number, d: number, x: number, y: number, u: number, v: number) {
-        box(body!, position, w, h, d, x, y)
-        box(body!, position, w, h, d, u, v, h === 8 ? .35 : .18)
+      function layer(position: Point, w: number, h: number, d: number, x: number, y: number, u: number, v: number, projector = project) {
+        box(body!, position, w, h, d, x, y, 0, 0, false, 1, 1, projector)
+        box(body!, position, w, h, d, u, v, h === 8 ? .35 : .18, 0, false, 1, 1, projector)
       }
-      layer([0, -12, 0], 8, 8, 8, 0, 0, 32, 0)
+      layer([0, -12, 0], 8, 8, 8, 0, 0, 32, 0, hasHeadPose ? projectHead : project)
       layer([0, -2, 0], 8, 12, 4, 16, 16, 16, 32)
       layer([-4 - thin / 2, -2, 0], thin, 12, 4, 40, 16, 40, 32)
       layer([4 + thin / 2, -2, 0], thin, 12, 4, 32, 48, 48, 48)
