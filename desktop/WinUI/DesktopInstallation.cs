@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security;
+using Microsoft.Win32;
 
 namespace MediaChat;
 
@@ -10,6 +12,7 @@ internal static class DesktopInstallation
     private static readonly string InstallDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "MediaChat");
     private static readonly string Executable = Path.Combine(InstallDirectory, "MediaChat.exe");
+    private const string SettingsKey = @"Software\MediaChat\Desktop";
 
     internal static string Prepare()
     {
@@ -44,18 +47,40 @@ internal static class DesktopInstallation
 
         TryShortcut(Environment.SpecialFolder.Programs, "");
         TryShortcut(Environment.SpecialFolder.DesktopDirectory, "");
-        TryShortcut(Environment.SpecialFolder.Startup, SelfUpdateApplier.BackgroundArg);
+        SetStartup(WindowsBackgroundService.IsEnabled);
     }
 
-    private static bool IsInstalled() => string.Equals(Environment.ProcessPath, Executable, StringComparison.OrdinalIgnoreCase);
+    internal static bool IsInstalled() => string.Equals(Environment.ProcessPath, Executable, StringComparison.OrdinalIgnoreCase);
 
-    private static void TryShortcut(Environment.SpecialFolder folder, string args)
+    internal static bool ClaimBackgroundSetup()
+    {
+        try
+        {
+            using var settings = Registry.CurrentUser.CreateSubKey(SettingsKey);
+            if (settings.GetValue("BackgroundSetupOffered") is 1) return false;
+            settings.SetValue("BackgroundSetupOffered", 1, RegistryValueKind.DWord);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            Trace.TraceWarning("MediaChat background setup preference: {0}", ex.GetType().Name);
+            return false;
+        }
+    }
+
+    internal static void SetStartup(bool enabled)
+    {
+        if (IsInstalled()) TryShortcut(Environment.SpecialFolder.Startup, SelfUpdateApplier.BackgroundArg, remove: !enabled);
+    }
+
+    private static void TryShortcut(Environment.SpecialFolder folder, string args, bool remove = false)
     {
         var directory = Environment.GetFolderPath(folder);
         if (directory.Length == 0) return;
         var path = Path.Combine(directory, "MediaChat.lnk");
         try
         {
+            if (remove && !File.Exists(path)) return;
             var type = Type.GetTypeFromProgID("WScript.Shell", throwOnError: true);
             dynamic shell = Activator.CreateInstance(type);
             try
@@ -63,8 +88,14 @@ internal static class DesktopInstallation
                 dynamic shortcut = shell.CreateShortcut(path);
                 try
                 {
-                    if (string.Equals((string)shortcut.TargetPath, Executable, StringComparison.OrdinalIgnoreCase) &&
-                        (string)shortcut.Arguments == args) return;
+                    var isCurrent = string.Equals((string)shortcut.TargetPath, Executable, StringComparison.OrdinalIgnoreCase) &&
+                        (string)shortcut.Arguments == args;
+                    if (remove)
+                    {
+                        if (isCurrent) File.Delete(path);
+                        return;
+                    }
+                    if (isCurrent) return;
                     shortcut.TargetPath = Executable;
                     shortcut.Arguments = args;
                     shortcut.WorkingDirectory = InstallDirectory;

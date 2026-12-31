@@ -24,7 +24,9 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.7" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.7" />
     <EmbeddedResource Include="..\updater-public.json" LogicalName="MediaChat.UpdatePublicKey" />
+    <EmbeddedResource Include="BackgroundServiceSetup.ps1" LogicalName="MediaChat.BackgroundServiceSetup" />
     <Compile Include="..\Api.cs;..\Api.Packs.cs;..\Broker.cs;..\Diagnostics.cs;..\Installer.cs;..\Integration.cs;..\Metrics.cs;..\OperationProgress.cs;..\OptionalMods.cs;..\PackArchive.cs;..\Profiles.cs;..\SelfUpdate.cs;..\Storage.cs" Link="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

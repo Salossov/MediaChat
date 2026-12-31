@@ -66,6 +66,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool serverReady;
     private bool authenticated;
     private bool settingsOpen;
+    private bool backgroundServiceEnabled;
+    private bool configuringBackgroundService;
     private bool checkingUpdates;
     private string deferredPackFolder;
     private bool deferredNotified;
@@ -241,6 +243,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string PackActionLabel => packUpdateAvailable ? "Обновить" : buildInstalled ? "Проверить файлы" : "Установить";
     public string MediaChatActionLabel => mediaChatUpdateAvailable ? "Обновить" : mediaChatInstalled ? "Проверить файл" : "Установить";
     public bool AutomaticAppUpdates => preferences.AutomaticAppUpdates;
+    public string ApplicationLocation => Environment.ProcessPath;
+    public bool BackgroundServiceEnabled => backgroundServiceEnabled;
+    public bool CanConfigureBackgroundService => DesktopInstallation.IsInstalled() && !configuringBackgroundService && !exiting;
     public bool CanClearLauncher => IsReady && preferences.LauncherExe != null;
     public string AppVersion
     {
@@ -356,7 +361,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         installer = new Installer(storage, api);
         metricsClient = new MetricsClient(api.Origin);
         selfUpdater = new SelfUpdateManager(api.Origin, storage.UpdaterRoot,
-            typeof(DesktopController).Assembly.GetName().Version);
+            typeof(DesktopController).Assembly.GetName().Version, sharedCache: WindowsBackgroundService.CacheDirectory);
     }
 
     private void Disconnect()
@@ -377,17 +382,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         if (started || exiting) return;
         started = true;
+        Set(ref backgroundServiceEnabled, WindowsBackgroundService.IsEnabled, nameof(BackgroundServiceEnabled));
         var handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
         tray = new NativeTray(handle, window.DispatcherQueue, Restore, () =>
         {
             Restore();
             window.ShowSettings();
-        }, Exit, Hide, () => !settingsOpen && !exiting);
+        }, Exit, Hide, () => BackgroundServiceEnabled && !settingsOpen && !exiting);
         tray.SetStatus(null);
         window.AppWindow.Closing += (_, args) =>
         {
             if (exiting && active == null) return;
-            if (!exiting && !tray.Available)
+            if (!exiting && (!BackgroundServiceEnabled || !tray.Available))
             {
                 if (active == null)
                 {
@@ -402,6 +408,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
             if (!exiting) window.DispatcherQueue.TryEnqueue(Hide);
         };
         window.Closed += (_, _) => DisposeOnClose();
+        if (!Program.Background && DesktopInstallation.IsInstalled() && !WindowsBackgroundService.IsInstalled &&
+            DesktopInstallation.ClaimBackgroundSetup()) await SetBackgroundServiceAsync(true);
+        if (exiting) return;
         if (HasConfiguredOrigin || await HasSavedSessionAsync())
         {
             if (CanApplyOrigin && !ServerReady) await VerifyOriginAsync(Origin, remember: false);
@@ -1636,6 +1645,29 @@ internal sealed class DesktopController : INotifyPropertyChanged
             await SavePreferencesAsync(next, ct);
             return enabled ? "Автообновление приложения включено." : "Автообновление приложения отключено.";
         });
+
+    internal async Task SetBackgroundServiceAsync(bool enabled)
+    {
+        if (!CanConfigureBackgroundService || enabled == BackgroundServiceEnabled) return;
+        configuringBackgroundService = true;
+        Changed(nameof(CanConfigureBackgroundService));
+        Status = "Настраиваем фоновую службу Windows...";
+        try
+        {
+            var applied = await WindowsBackgroundService.ConfigureAsync(enabled);
+            Status = !applied ? "Настройка фоновой службы отменена." : enabled
+                ? "Фоновая служба Windows включена." : "Фоновая служба Windows отключена.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
+        { Status = ex.Message; }
+        finally
+        {
+            Set(ref backgroundServiceEnabled, WindowsBackgroundService.IsEnabled, nameof(BackgroundServiceEnabled));
+            DesktopInstallation.SetStartup(BackgroundServiceEnabled);
+            configuringBackgroundService = false;
+            Changed(nameof(CanConfigureBackgroundService));
+        }
+    }
 
     private async Task SavePreferencesAsync(DesktopPreferences next, CancellationToken ct)
     {

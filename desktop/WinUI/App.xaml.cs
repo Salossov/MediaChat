@@ -26,12 +26,19 @@ internal static class Program
     {
         try
         {
+            if (args.Length == 1 && args[0] == WindowsBackgroundService.Argument)
+            {
+                Background = true;
+                WindowsBackgroundService.RunFromServiceManager();
+                return;
+            }
             Background = Array.IndexOf(args, SelfUpdateApplier.BackgroundArg) >= 0;
             if (args.Length == 2 && args[0] == SelfUpdateApplier.ProbeArg)
                 Probe = args;
             else
             {
                 if (SelfUpdateApplier.TryHandleCommandLine(args)) return;
+                if (Background && !WindowsBackgroundService.IsEnabled) return;
                 Wake = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MediaChat.Desktop.Show", out bool first);
                 if (!first)
                 {

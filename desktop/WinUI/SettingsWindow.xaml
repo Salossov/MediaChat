@@ -437,6 +437,18 @@
                                     <Button Content="Проверить обновления" IsEnabled="{x:Bind Controller.CanUpdateApp, Mode=OneWay}" Click="CheckAppUpdate" />
                                 </StackPanel>
                             </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Запуск Windows" Style="{StaticResource SectionHeading}" />
+                                    <CheckBox x:Name="BackgroundService" IsChecked="{x:Bind Controller.BackgroundServiceEnabled, Mode=OneWay}"
+                                              IsEnabled="{x:Bind Controller.CanConfigureBackgroundService, Mode=OneWay}"
+                                              Click="SetBackgroundService" Content="Фоновая служба Windows" />
+                                    <TextBlock Text="Готовит обновления до входа в Windows. После закрытия окна приложение остается в трее."
+                                               Style="{StaticResource SecondaryText}" />
+                                    <local:LocationLink Location="{x:Bind Controller.ApplicationLocation}"
+                                                        AutomationProperties.Name="Путь к приложению" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
 
                         <StackPanel x:Name="DiagnosticsPane" Spacing="16" Visibility="Collapsed">

@@ -733,12 +733,15 @@ internal sealed class SelfUpdateManager : IDisposable
     private readonly string channel;
     private readonly IReadOnlyCollection<SelfUpdateKey> trustedKeys;
     private readonly Func<DateTimeOffset> clock;
+    private readonly string releasePath;
+    private readonly string sharedCache;
     internal string StatePath => Path.Combine(stateDir, "update-state.json");
     internal bool HasTrustedKeys => trustedKeys != null && trustedKeys.Count > 0;
 
     internal SelfUpdateManager(string address, string stateDir, Version currentVersion,
         string channel = "stable", IReadOnlyCollection<SelfUpdateKey> trustedKeys = null,
-        HttpMessageHandler handler = null, Func<DateTimeOffset> clock = null)
+        HttpMessageHandler handler = null, Func<DateTimeOffset> clock = null, string releasePath = null,
+        string sharedCache = null)
     {
         if (!Uri.TryCreate(address ?? "http://127.0.0.1:3210", UriKind.Absolute, out var uri)
             || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
@@ -751,9 +754,11 @@ internal sealed class SelfUpdateManager : IDisposable
         this.channel = channel;
         this.trustedKeys = trustedKeys ?? SelfUpdateTrust.PinnedKeys;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
+        this.releasePath = releasePath;
+        this.sharedCache = sharedCache;
         client = new HttpClient(handler ?? new HttpClientHandler
         {
-            AllowAutoRedirect = false, UseCookies = false, UseProxy = !uri.IsLoopback
+            AllowAutoRedirect = releasePath != null, UseCookies = false, UseProxy = !uri.IsLoopback
         }) { BaseAddress = uri, Timeout = TimeSpan.FromMinutes(3) };
     }
 
@@ -771,7 +776,8 @@ internal sealed class SelfUpdateManager : IDisposable
     {
         if (!HasTrustedKeys)
             throw new SelfUpdateException("Доверенный ключ обновлений не настроен. Автообновление приложения отключено.");
-        var raw = await ReadBytesAsync("/api/updater/manifest", SelfUpdateVerifier.MaxManifestBytes, ct).ConfigureAwait(false);
+        var path = releasePath == null ? "/api/updater/manifest" : releasePath + "/latest/download/manifest.json";
+        var raw = await ReadBytesAsync(path, SelfUpdateVerifier.MaxManifestBytes, ct).ConfigureAwait(false);
         var state = LoadState();
         DateTimeOffset? minPublished = null;
         if (!string.IsNullOrEmpty(state?.lastPublishedAt))
@@ -806,10 +812,15 @@ internal sealed class SelfUpdateManager : IDisposable
         var tempPath = Path.Combine(stagingDir, ".mediachat-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            await DownloadVerifiedAsync(meta.url, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
-            SelfUpdateVerifier.VerifyFile(tempPath, meta.size, meta.sha256);
-            if (Paths.Exists(stagedPath)) File.Replace(tempPath, stagedPath, null);
-            else File.Move(tempPath, stagedPath);
+            if (releasePath == null || !MatchesArtifact(stagedPath, meta))
+            {
+                var download = releasePath == null ? meta.url : releasePath + "/download/v" + targetVersion.ToString(4) + "/" + meta.fileName;
+                if (!TryCopySharedArtifact(tempPath, meta))
+                    await DownloadVerifiedAsync(download, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
+                SelfUpdateVerifier.VerifyFile(tempPath, meta.size, meta.sha256);
+                if (Paths.Exists(stagedPath)) File.Replace(tempPath, stagedPath, null);
+                else File.Move(tempPath, stagedPath);
+            }
             SelfUpdateCodec.WriteAtomic(manifestPath, rawManifest);
         }
         finally
@@ -826,11 +837,12 @@ internal sealed class SelfUpdateManager : IDisposable
             SelfUpdateCodec.WriteAtomic(planPath, Json.Encode(plan));
         }
 
+        var previous = LoadState();
         SelfUpdateCodec.WriteAtomic(StatePath, Json.Encode(new SelfUpdateState
         {
-            lastVersion = LoadState()?.lastVersion,
-            lastSha256 = LoadState()?.lastSha256,
-            lastPublishedAt = LoadState()?.lastPublishedAt,
+            lastVersion = releasePath == null ? previous?.lastVersion : meta.version,
+            lastSha256 = releasePath == null ? previous?.lastSha256 : meta.sha256,
+            lastPublishedAt = releasePath == null ? previous?.lastPublishedAt : meta.publishedAt,
             pendingVersion = meta.version,
             pendingSha256 = meta.sha256,
             lastStatus = "staged",
@@ -839,6 +851,34 @@ internal sealed class SelfUpdateManager : IDisposable
 
         return new SelfUpdateResult(SelfUpdateStatus.Staged,
             "Подготовлено обновление приложения до версии " + meta.version + ".", envelope, stagedPath, planPath);
+    }
+
+    private static bool MatchesArtifact(string path, SelfUpdateMetadata meta)
+    {
+        try
+        {
+            SelfUpdateVerifier.VerifyFile(path, meta.size, meta.sha256);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is SelfUpdateException)
+        { return false; }
+    }
+
+    private bool TryCopySharedArtifact(string destination, SelfUpdateMetadata meta)
+    {
+        if (sharedCache == null) return false;
+        try
+        {
+            var cached = Paths.LocalFile(Path.Combine(sharedCache, "staging", meta.sha256 + ".exe"));
+            if (!MatchesArtifact(cached, meta)) return false;
+            File.Copy(cached, destination);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            SelfUpdateCodec.TryDelete(destination);
+            return false;
+        }
     }
 
     internal SelfUpdatePlan CreatePlan(SelfUpdateEnvelope envelope, string stagedPath,

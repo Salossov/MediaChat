@@ -428,4 +428,10 @@ public sealed partial class SettingsWindow : Window
         await Controller.SetAutomaticAppUpdatesAsync(AutomaticApp.IsChecked == true);
         AutomaticApp.IsChecked = Controller.AutomaticAppUpdates;
     }
+
+    private async void SetBackgroundService(object sender, RoutedEventArgs args)
+    {
+        await Controller.SetBackgroundServiceAsync(BackgroundService.IsChecked == true);
+        BackgroundService.IsChecked = Controller.BackgroundServiceEnabled;
+    }
 }

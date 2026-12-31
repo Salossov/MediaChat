@@ -114,6 +114,7 @@ internal static class SelfUpdateTestMain
     private sealed class FakeUpdaterServer : HttpMessageHandler
     {
         internal byte[] ManifestBytes;
+        internal string ManifestPath = "/api/updater/manifest";
         internal byte[] ArtifactBytes;
         internal string ArtifactPath;
         internal HttpStatusCode ManifestStatus = HttpStatusCode.OK;
@@ -124,7 +125,7 @@ internal static class SelfUpdateTestMain
         {
             Requests++;
             var path = request.RequestUri.AbsolutePath;
-            if (path == "/api/updater/manifest")
+            if (path == ManifestPath)
             {
                 var resp = new HttpResponseMessage(ManifestStatus);
                 if (ManifestBytes != null) resp.Content = new ByteArrayContent(ManifestBytes);
@@ -266,6 +267,46 @@ internal static class SelfUpdateTestMain
         var targetExe = Path.Combine(installDir, "MediaChat.exe");
         File.WriteAllBytes(targetExe, v1Bytes);
         var stateDir = Path.Combine(root, "state");
+
+        const string releasePath = "/Salossov/MediaChat/releases";
+        var machineCache = Path.Combine(root, "machine-cache");
+        using (var release = new FakeUpdaterServer
+        {
+            ManifestPath = releasePath + "/latest/download/manifest.json",
+            ManifestBytes = Json.Encode(v2Env),
+            ArtifactPath = releasePath + "/download/v0.4.0.0/MediaChat.exe",
+            ArtifactBytes = v2Bytes
+        })
+        using (var service = new SelfUpdateManager("https://github.com", machineCache, new Version(0, 3, 0, 0), "stable",
+                   new[] { trusted.PublicKey }, release, () => now, releasePath: releasePath))
+        {
+            var cached = await service.CheckAndStageAsync(null, CancellationToken.None);
+            Assert(cached.Status == SelfUpdateStatus.Staged && cached.PlanPath == null && release.Requests == 2,
+                "service stages an official signed release without planning an executable replacement");
+            await service.CheckAndStageAsync(null, CancellationToken.None);
+            Assert(release.Requests == 3, "service reuses the already verified release on the next check");
+
+            using var backend = new FakeUpdaterServer
+            {
+                ManifestBytes = Json.Encode(v2Env), ArtifactPath = v2Meta.url, ArtifactStatus = HttpStatusCode.NotFound
+            };
+            using var app = new SelfUpdateManager(Origin, Path.Combine(root, "cached-app"), new Version(0, 3, 0, 0), "stable",
+                new[] { trusted.PublicKey }, backend, () => now, sharedCache: machineCache);
+            var staged = await app.CheckAndStageAsync(targetExe, CancellationToken.None);
+            Assert(backend.Requests == 1 && File.Exists(staged.PlanPath) &&
+                SelfUpdateCodec.FileSha256Hex(staged.StagedPath) == v2Meta.sha256, "user update uses the cache after backend signature validation");
+
+            backend.ManifestBytes = Json.Encode(attacker.Sign(v2Meta));
+            await RejectAsync<SelfUpdateException>(() => app.CheckAndStageAsync(targetExe, CancellationToken.None),
+                "machine cache cannot override an untrusted backend signature");
+            backend.ManifestBytes = Json.Encode(v2Env);
+            backend.ArtifactStatus = HttpStatusCode.OK;
+            backend.ArtifactBytes = v2Bytes;
+            File.WriteAllBytes(cached.StagedPath, new byte[v2Bytes.Length]);
+            var downloaded = await app.CheckAndStageAsync(targetExe, CancellationToken.None);
+            Assert(backend.Requests == 4 && SelfUpdateCodec.FileSha256Hex(downloaded.StagedPath) == v2Meta.sha256,
+                "invalid machine cache falls back to the verified backend download");
+        }
 
         var server = new FakeUpdaterServer
         {
