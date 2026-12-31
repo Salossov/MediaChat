@@ -780,12 +780,23 @@ internal static class Tests
 
         var managed = Path.Combine(instanceA, "mods", "mod.jar");
         var extra = Path.Combine(instanceA, "mods", "extra.jar");
+        Installer.ChangePreview Verify(Pack pack) => Installer.ChangePreview.Preview(instanceA, pack, store.Managed(instanceA),
+            store.MediaChatManaged(instanceA), false, true, CT);
+        Assert(Verify(fake.Manifest).IsEmpty, "checking all installed files does not propose a repair");
         File.Delete(managed);
         File.WriteAllText(extra, "player mod");
         var repair = new Installer(store, api, _ => null);
         await repair.Install(instanceA, fake.Manifest, Token, CT);
         Assert(!File.Exists(managed), "regular update keeps the user's deletion");
-        await repair.Install(instanceA, fake.Manifest, Token, CT, repairMissing: true);
+        var repairPack = Bundle(Item("mod.jar", "v1"), Item("extra.jar", "bundled extra mod"));
+        var preview = Verify(repairPack);
+        Assert(preview.Downloads.SequenceEqual(new[] { "mods/mod.jar" }) && preview.Disables.Length == 0 && preview.Preserved == 1,
+            "repair preview lists only the actual missing file and preserves the user's mod");
+        File.WriteAllText(managed, "v1");
+        await Reject<IOException>(() => repair.Install(instanceA, repairPack, Token, CT, repairMissing: true, confirmed: preview));
+        Assert(fake.Downloads == 0, "a stale repair preview cannot start altering files");
+        File.Delete(managed);
+        await repair.Install(instanceA, repairPack, Token, CT, repairMissing: true, confirmed: preview);
         Assert(File.ReadAllText(managed) == "v1" && File.ReadAllText(extra) == "player mod" && fake.Downloads == 1,
             "explicit repair restores the managed file and leaves the player's mod");
     }
@@ -1598,6 +1609,20 @@ internal static class Tests
             File.ReadAllText(userMod) == "my-unrelated-mod" &&
             File.ReadAllBytes(packLedgerFile).SequenceEqual(packLedgerBefore),
             "scoped update replaces MediaChat.jar while preserving other managed entries, raw .mods ledger, and unrelated files");
+
+        bool VerifyInstalledPack(Pack pack) => Installer.MatchesInstalledPack(folder, pack,
+            store.Managed(folder), store.MediaChatManaged(folder), CT);
+        File.WriteAllText(FileAt("config/client.toml"), "updated by the game");
+        Assert(VerifyInstalledPack(server.Manifest), "a separately updated MediaChat.jar and game-edited config count for the installed release");
+        var changedConfig = Item("client.toml", "cfg-v2");
+        changedConfig.path = "config/client.toml";
+        Assert(!VerifyInstalledPack(BundleWith(new[] { otherV1, mcV1 }, changedConfig)),
+            "a local config edit does not count for a new release whose config was never installed");
+        Assert(!VerifyInstalledPack(BundleWith(new[] { otherV2, mcV1 }, cfgV1)),
+            "an older mod file does not count for the current release");
+        File.Delete(FileAt("config/client.toml"));
+        Assert(!VerifyInstalledPack(server.Manifest), "a removed config does not count as installed");
+        File.WriteAllText(FileAt("config/client.toml"), "cfg-v1");
 
         // Full pack update with older or removed MediaChat.jar must NOT overwrite or delete independently managed copy
         Assert(!Installer.HasPendingChanges(folder, server.Manifest, store.Managed(folder), false, store.MediaChatManaged(folder)),

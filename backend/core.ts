@@ -117,6 +117,7 @@ export class Store{
     if(driver==='postgres')this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_name_nocase ON users(lower(name)); CREATE UNIQUE INDEX IF NOT EXISTS users_email_nocase ON users(lower(email)); CREATE UNIQUE INDEX IF NOT EXISTS roles_name_nocase ON roles(lower(name));')
     const columnsOf=(table:string)=>this.all<{name:string}>(driver==='postgres'?`SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='${table.toLowerCase()}'`:'PRAGMA table_info('+table+')').map(column=>column.name)
     if(!columnsOf('role_gradients').includes('gradientStops'))this.db.exec('ALTER TABLE role_gradients ADD COLUMN gradientStops TEXT')
+    if(!columnsOf('audit').includes('detail'))this.db.exec(driver==='postgres'?'ALTER TABLE audit ADD COLUMN IF NOT EXISTS detail TEXT':'ALTER TABLE audit ADD COLUMN detail TEXT')
     const fileColumns=columnsOf('files')
     for(const [name,definition] of [['parentId','TEXT'],['starred','INTEGER NOT NULL DEFAULT 0'],['trashedAt','TEXT'],['shareName','TEXT']] as const)
       if(!fileColumns.includes(name))this.db.exec('ALTER TABLE files ADD COLUMN '+name+' '+definition)
@@ -182,8 +183,8 @@ export class Store{
     if(this.db instanceof PostgresStoreDb)return this.db.atomic(fn)
     return this.db.transaction(fn).immediate()
   }
-  audit(actor:string,operation:string,target:string){
-    this.run('INSERT INTO audit(actor,operation,target,createdAt) VALUES(?,?,?,?)',actor,operation,target,now())
+  audit(actor:string,operation:string,target:string,detail:string|null=null){
+    this.run('INSERT INTO audit(actor,operation,target,createdAt,detail) VALUES(?,?,?,?,?)',actor,operation,target,now(),detail)
   }
   roles(){
     type Row=Omit<Role,'allow'|'deny'|'system'|'gradientStops'>&{allow:string,deny:string,system:number,gradientStops:string|null,gradientEnd:string|null}

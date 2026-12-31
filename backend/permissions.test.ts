@@ -36,7 +36,7 @@ function fixture(){
   const call=async(method:string,path:string,token:string,body:unknown,params:Record<string,string>={})=>{
     const handler=handlers.get(method+' '+path)
     if(!handler)throw new Error('Missing handler '+method+' '+path)
-    const req=new Request('http://127.0.0.1'+path,{method,headers:{Cookie:'mc_session='+token,'Content-Type':'application/json'},body:JSON.stringify(body)})
+    const req=new Request('http://127.0.0.1'+path,{method,headers:{Cookie:'mc_session='+token,'Content-Type':'application/json'},body:method==='GET'?undefined:JSON.stringify(body)})
     return await handler(req,params)
   }
   return {store,addRole,addUser,call}
@@ -103,6 +103,33 @@ test('a gamemode rule overrides its parent in the same role and respects higher-
   expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[node]:false})
 })
 
+test('applies Minecraft permissions to selected or all nodes atomically with the same role guards',async()=>{
+  const {store,addRole,addUser,call}=fixture()
+  addRole('manager',50,['minecraft.permissions.manage'],[])
+  addRole('target',10,[],[])
+  const owner=addUser('owner-user',[])
+  const manager=addUser('manager-user',['everyone','manager'])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  addUser('player',['everyone','target'])
+  const first='mediachat.command.check'
+  const second='mediachat.command.vanilla.help'
+  publishMinecraftPermissions(store,[first,second])
+  const update=(body:unknown,token=owner,id='target')=>
+    call('POST','/api/admin/roles/:id/minecraft',token,body,{id})
+
+  await expect(update({all:true,allowed:true},manager,'manager')).rejects.toMatchObject({status:403})
+  await expect(update({nodes:[first,'unknown.command'],allowed:true})).rejects.toMatchObject({status:404})
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({})
+  await update({nodes:[first,first],allowed:true})
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[first]:true})
+  await update({all:true,allowed:false})
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[first]:false,[second]:false})
+  await update({nodes:[first],allowed:null})
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({[second]:false})
+  await update({all:true,allowed:null})
+  expect(minecraftPermissions(store,store.gameUser('player'))).toEqual({})
+})
+
 test('role and quota changes reject self, equal, and higher targets',async()=>{
   const {addRole,addUser,call}=fixture()
   addRole('manager',50,['roles.view','roles.manage','roles.assign','quota.manage'],[])
@@ -130,6 +157,51 @@ test('assignment cannot grant system roles or permissions the actor does not hol
   await expect(call('POST','/api/admin/users/:id',manager,{roleIds:['owner']},{id:'target'})).rejects.toMatchObject({status:403})
   await expect(call('POST','/api/admin/users/:id',manager,{roleIds:['foreign-permission']},{id:'target'})).rejects.toMatchObject({status:403})
   expect(target).toBeTruthy()
+})
+
+test('role member actions preserve other roles, match assignment guards, and record who changed them',async()=>{
+  const {store,addRole,addUser,call}=fixture()
+  addRole('manager',50,['roles.view','roles.assign'],[])
+  addRole('selected',10,[],[])
+  addRole('other',20,[],[])
+  const owner=addUser('owner-user',[])
+  const manager=addUser('manager-user',['everyone','manager'])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  addUser('player',['everyone','other'])
+  const member=(userId:string,assigned:boolean,token=manager,id='selected')=>
+    call('POST','/api/admin/roles/:id/members',token,{userId,assigned},{id})
+
+  await expect(member('manager-user',true)).rejects.toMatchObject({status:403})
+  await expect(member('owner-user',true)).rejects.toMatchObject({status:403})
+  await expect(member('player',true,manager,'owner')).rejects.toMatchObject({status:403})
+  await expect(member('player',false,owner,'everyone')).rejects.toMatchObject({status:403})
+  await expect(member('player',true)).resolves.toMatchObject({roleIds:expect.arrayContaining(['everyone','other','selected'])})
+  await member('player',true) // Retrying the same assignment does not duplicate its history entry.
+  await expect(member('player',false)).resolves.toMatchObject({roleIds:expect.arrayContaining(['everyone','other'])})
+  expect(new Set(store.user('player').roleIds)).toEqual(new Set(['everyone','other']))
+  await call('POST','/api/admin/users/:id',manager,{roleIds:['other','selected']},{id:'player'})
+  await call('POST','/api/admin/users/:id',manager,{roleIds:['other']},{id:'player'})
+  const {events}=await call('GET','/api/admin/roles/:id/history',owner,{}, {id:'selected'}) as {events:Array<{operation:string,actorName:string,member:{id:string,name:string}}>}
+  expect(events.map(({operation,actorName,member})=>({operation,actorName,member}))).toEqual([
+    'role.member.remove','role.member.add','role.member.remove','role.member.add',
+  ].map(operation=>({operation,actorName:'manager-user',member:{id:'player',name:'player'}})))
+})
+
+test('role history distinguishes settings, web permissions, and Minecraft permissions and retains older saves',async()=>{
+  const {store,addRole,addUser,call}=fixture()
+  addRole('target',10,[],[])
+  const owner=addUser('owner-user',[])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  store.audit('owner-user','role.save','target')
+  const role={id:'target',name:'Edited role',color:'#abcdef',position:10,allow:[],deny:[]}
+  await call('POST','/api/admin/roles',owner,role)
+  await call('POST','/api/admin/roles',owner,{...role,allow:['chat.send']})
+  const node='mediachat.command.check'
+  publishMinecraftPermissions(store,[node])
+  await call('POST','/api/admin/roles/:id/minecraft',owner,{node,allowed:true},{id:'target'})
+  const {events}=await call('GET','/api/admin/roles/:id/history',owner,{}, {id:'target'}) as {events:Array<{operation:string,actorName:string}>}
+  expect(events.map(event=>event.operation)).toEqual(['role.minecraft','role.permissions','role.settings','role.save'])
+  expect(events.every(event=>event.actorName==='owner-user')).toBe(true)
 })
 
 test('a lower target can lose an assigned role, receive a quota update, and have its role deleted',async()=>{
@@ -172,14 +244,16 @@ test('migrates existing SQLite system owners once without changing their normal 
   const legacy=new Database(join(dir,'mediachat.sqlite'))
   try{
     legacy.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'))
-    legacy.exec('DROP TABLE instance_owners; DROP TABLE instance_owner_bootstrap')
+    legacy.exec('DROP TABLE instance_owners; DROP TABLE instance_owner_bootstrap; ALTER TABLE audit DROP COLUMN detail')
     legacy.run("INSERT INTO roles VALUES('owner','Old owner','#abcdef',1000000,'[]','[]',1),('normal','Normal','#abcdef',10,'[]','[]',0)")
     for(const user of [id,coOwner,player])legacy.run('INSERT INTO users(id,name,email,password) VALUES(?,?,?,?)',[user,user,user+'@example.test','hash'])
     legacy.run("INSERT INTO membership VALUES(?,'owner'),(?,'owner'),(?,'normal')",[id,coOwner,id])
+    legacy.run("INSERT INTO audit(actor,operation,target) VALUES(?,'role.save','normal')",[id])
   }finally{legacy.close()}
 
   const store=new Store(config)
   try{
+    expect(store.one("SELECT operation,detail FROM audit WHERE target='normal'")).toEqual({operation:'role.save',detail:null})
     expect(store.user(id)).toMatchObject({isOwner:true,roleIds:['normal']})
     expect(store.user(coOwner)).toMatchObject({isOwner:true,roleIds:[]})
     expect(store.user(player).isOwner).toBe(false)

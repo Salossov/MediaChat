@@ -247,7 +247,7 @@ async function signOut(){
           </button>
         </div>
         <CommunityBell v-if="site.online&&site.user" :key="site.user.id" ref="communityBell" @open="openNotifications"/>
-        <div class="identity-avatar"><Avatar :look="site.account.look" :url="site.user?.avatarUrl"/></div><span>{{site.account.name}}</span>
+        <div class="identity-avatar"><Avatar :look="site.account.look" :url="site.user?.avatarUrl" :skin-url="site.user?.effectiveLook?.skin ?? site.user?.look?.skin"/></div><span>{{site.account.name}}</span>
         <button class="icon shell-sign-out" :aria-label="site.t('Выйти','Sign out')" @click="askLogout"><LogOut :size="19" aria-hidden="true"/></button>
       </div>
       <button v-else class="secondary" @click="site.page=site.microsoftRegistration?'register':'login'">{{site.t('Войти','Sign in')}}</button>

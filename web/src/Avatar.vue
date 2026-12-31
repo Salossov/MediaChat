@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import {computed,ref,watch,watchEffect} from 'vue'
-import {UserRound} from 'lucide-vue-next'
 import { Wardrobe,type Look } from './model'
 import { siteUrl } from './api'
+import defaultFace from './default-player-face.png'
 
 const props=defineProps<{look:Look, url?:string|null, skinUrl?:string|null}>()
 const el=ref<HTMLCanvasElement>()
@@ -42,12 +42,11 @@ watch([safeSkinUrl,hasSkinBitmap,el],()=>{
   <canvas v-else-if="hasSkinBitmap" ref="el" class="avatar-canvas" width="8" height="8" aria-hidden="true"/>
   <template v-else-if="safeSkinUrl">
     <canvas v-show="skinReady" ref="el" class="avatar-canvas" width="8" height="8" aria-hidden="true"/>
-    <div v-if="!skinReady" class="avatar-empty" aria-hidden="true"><UserRound :size="18"/></div>
+    <img v-if="!skinReady" :src="defaultFace" alt="" class="avatar-canvas">
   </template>
-  <div v-else class="avatar-empty" aria-hidden="true"><UserRound :size="18"/></div>
+  <img v-else :src="defaultFace" alt="" class="avatar-canvas">
 </template>
 <style scoped>
 .avatar-img{display:block;width:100%;height:100%;object-fit:cover}
 .avatar-canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
-.avatar-empty{display:inline-grid;place-items:center;width:100%;height:100%;color:var(--dim);background:var(--night)}
 </style>

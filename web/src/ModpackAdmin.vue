@@ -1652,7 +1652,7 @@ onBeforeUnmount(() => {
               <span>{{ ch.fileCount }} файлов · {{ bytes(ch.totalSize) }}<template v-if="ch.neoForgeVersion"> · NeoForge {{ ch.neoForgeVersion }}</template></span>
               <span>Ревизия {{ ch.revision }} · {{ formatDate(ch.updatedAt) }}</span>
               <span v-if="ch.updatedByName">{{ ch.updatedByName }}</span>
-              <span>Установили: {{ ch.installedCount ?? 0 }} {{ pluralPlayers(ch.installedCount ?? 0) }}</span>
+              <span>Установили: {{ pluralPlayers(ch.installedCount ?? 0) }}</span>
             </div>
             <div class="pack-actions pack-channel-actions">
               <button
@@ -1764,7 +1764,7 @@ onBeforeUnmount(() => {
                     <span>{{ rel.fileCount }} файлов · {{ bytes(rel.totalSize) }}<template v-if="rel.neoForgeVersion"> · NeoForge {{ rel.neoForgeVersion }}</template></span>
                     <span>{{ formatDate(rel.createdAt) }}</span>
                     <span v-if="rel.createdByName">{{ rel.createdByName }}</span>
-                    <span>Установили: {{ rel.installedCount ?? 0 }} {{ pluralPlayers(rel.installedCount ?? 0) }}</span>
+                    <span>Установили: {{ pluralPlayers(rel.installedCount ?? 0) }}</span>
                     <span v-if="rel.promotedAt">Продвинут в stable {{ formatDate(rel.promotedAt) }}<template v-if="rel.promotedByName"> · {{ rel.promotedByName }}</template></span>
                   </div>
                   <p v-if="rel.note" class="pack-release-note">{{ rel.note }}</p>

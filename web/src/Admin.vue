@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue'
 import {
   Activity,
   ExternalLink,
@@ -10,7 +10,6 @@ import {
   Lock,
   Menu,
   Package,
-  Plus,
   Search,
   Server,
   Shield,
@@ -26,13 +25,19 @@ import './workspace-surfaces.css'
 import './admin.css'
 import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'
-import { MAX_ROLE_GRADIENT_STOPS, ROLE_COLOR_PATTERN, sampleRoleColor, validRoleGradient, type RoleGradientStop } from './roleGradient'
+import { ROLE_COLOR_PATTERN, sampleRoleColor, validRoleGradient, type RoleGradientStop } from './roleGradient'
+import { playerQuotaBytes, playerQuotaDraft, playerQuotaUnits, type PlayerQuotaDraft, type PlayerQuotaUnit } from './playerQuota'
+import { lookImage } from './api'
+import type { Look as PlayerLook, Part } from './model'
 import AdminSkinFace from './AdminSkinFace.vue'
+import EntityPicker from './EntityPicker.vue'
+import Player from './Player.vue'
 import ModpackAdmin from './ModpackAdmin.vue'
 import Servers from './Servers.vue'
 import Metrics from './Metrics.vue'
 import Moderation from './Moderation.vue'
 import MinecraftRolePermissions from './MinecraftRolePermissions.vue'
+import RoleGradientEditor from './RoleGradientEditor.vue'
 import OutboundProxyAdmin from './OutboundProxyAdmin.vue'
 
 const site = useSite()
@@ -48,6 +53,8 @@ type User = {
   id: string
   name: string
   email: string
+  handle?: string
+  minecraftName?: string
   linked?: boolean
   isOwner: boolean
   permissions: string[]
@@ -56,6 +63,7 @@ type User = {
   quota: number
   avatarUrl?: string | null
   look?: Look
+  effectiveLook?: Look
 }
 
 type Role = {
@@ -68,7 +76,7 @@ type Role = {
   deny: string[]
   system: boolean
 }
-type RoleEvent = { id: number; actorName: string | null; createdAt: string }
+type RoleEvent = { id: number; actorName: string | null; createdAt: string; operation: string; member: { id: string; name: string } | null }
 type RoleTab = 'basic' | 'permissions' | 'minecraft' | 'members' | 'history'
 const DEFAULT_ROLE_COLOR = '#82dfbf'
 const DEFAULT_GRADIENT_END = '#a1b5ff'
@@ -132,12 +140,7 @@ const permissionGroups = [
   { title: 'Сообщество', items: ['reports.view', 'chat.send', 'chat.moderate', 'groups.create', 'game.join'] },
 ]
 
-const quotaPresets = [
-  { label: '512 МиБ', bytes: 512 * 1024 ** 2 },
-  { label: '2 ГиБ', bytes: 2 * 1024 ** 3 },
-  { label: '5 ГиБ', bytes: 5 * 1024 ** 3 },
-  { label: '10 ГиБ', bytes: 10 * 1024 ** 3 },
-]
+const quotaPresets = [512 * 1024 ** 2, 2 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]
 
 const chatMediaPresets = [
   { label: '5 МиБ', mib: '5' },
@@ -185,8 +188,13 @@ const notice = ref('')
 // Players master-detail state
 const userSearch = ref('')
 const selectedUserId = ref('')
-const quotaDraft = ref<Record<string, string>>({})
+const quotaDraft = ref<Record<string, PlayerQuotaDraft>>({})
 const roleDraftIds = ref<Record<string, string[]>>({})
+const appearanceDialog = ref<HTMLDialogElement>()
+const appearanceLook = shallowRef<PlayerLook | null>(null)
+const appearancePreview = shallowRef<{ player: string; part: Part; title: string } | null>(null)
+const appearanceError = ref('')
+let appearanceRequest = 0
 
 // Roles master-detail state
 const selectedRoleId = ref('')
@@ -196,6 +204,8 @@ const confirmDeleteRoleId = ref('')
 const roleSearch = ref('')
 const permissionSearch = ref('')
 const roleTab = ref<RoleTab>('basic')
+const roleMemberToAdd = ref('')
+const confirmRemoveMemberId = ref('')
 const roleHistory = ref<RoleEvent[]>([])
 const historyLoading = ref(false)
 const historyError = ref('')
@@ -241,33 +251,6 @@ function setRoleGradient(enabled: boolean) {
   draft.gradientStops = enabled
     ? [{ color: draft.color, position: 0 }, { color: DEFAULT_GRADIENT_END, position: 100 }]
     : null
-}
-
-function addGradientStop() {
-  const stops = roleDraft.value?.gradientStops
-  if (!stops || stops.length >= MAX_ROLE_GRADIENT_STOPS) return
-  let gap = 1
-  for (let index = 2; index < stops.length; index++) {
-    if (stops[index]!.position - stops[index - 1]!.position > stops[gap]!.position - stops[gap - 1]!.position) gap = index
-  }
-  const position = Math.floor((stops[gap - 1]!.position + stops[gap]!.position) / 2)
-  stops.splice(gap, 0, { color: sampleRoleColor(stops, position), position })
-}
-
-function setGradientPosition(index: number, event: Event) {
-  const stops = roleDraft.value?.gradientStops
-  if (!stops || index === 0 || index >= stops.length - 1) return
-  const input = event.target as HTMLInputElement
-  const stop = stops[index]!
-  if (Number.isFinite(input.valueAsNumber)) {
-    stop.position = Math.max(stops[index - 1]!.position + 1, Math.min(stops[index + 1]!.position - 1, Math.round(input.valueAsNumber)))
-  }
-  input.value = String(stop.position)
-}
-
-function removeGradientStop(index: number) {
-  const stops = roleDraft.value?.gradientStops
-  if (stops && index > 0 && index < stops.length - 1) stops.splice(index, 1)
 }
 
 function rolePositionOf(user: User): number {
@@ -380,6 +363,27 @@ const roleMembers = computed(() => {
   const id = selectedRole.value?.id
   return id ? users.value.filter(user => user.roleIds.includes(id)) : []
 })
+function canManageRoleMembers(role: Role): boolean {
+  if (!can('roles.assign') || role.id === 'owner') return false
+  if (minecraftRoleIds.value.has(role.id) && !can('minecraft.permissions.manage')) return false
+  if (role.id === 'everyone' && me.value?.isOwner) return true
+  return !role.system && role.position < myPosition.value && rolePermissionsCovered(role)
+}
+function canChangeRoleMember(role: Role, user: User, assigned: boolean): boolean {
+  return canEditUserRoles(user) && canManageRoleMembers(role) && (role.id !== 'everyone' || assigned || !!user.isOwner)
+}
+const roleMemberOptions = computed(() => {
+  const role = selectedRole.value
+  if (!role) return []
+  return users.value.filter(user => !user.roleIds.includes(role.id) && canChangeRoleMember(role, user, true)).map(user => ({
+    value: user.id,
+    label: user.name,
+    detail: [user.handle ? `@${user.handle}` : '', user.minecraftName !== user.name ? user.minecraftName : ''].filter(Boolean).join(' · '),
+    avatar: { name: user.name, skinUrl: skinOf(user) },
+    avatarUrl: user.avatarUrl,
+  }))
+})
+const pickedRoleMember = computed(() => users.value.find(user => user.id === roleMemberToAdd.value) ?? null)
 const filteredPermissions = computed(() => {
   const term = permissionSearch.value.trim().toLocaleLowerCase('ru')
   return permissionGroups.map(group => ({
@@ -534,12 +538,20 @@ const visibleUsers = computed(() => {
 const selectedUser = computed(() =>
   users.value.find(user => user.id === selectedUserId.value) ?? visibleUsers.value[0] ?? null
 )
+const selectedQuota = computed(() => {
+  const draft = selectedUser.value && quotaDraft.value[selectedUser.value.id]
+  return draft ? playerQuotaBytes(draft) : null
+})
+
+function skinOf(user: User) {
+  return user.effectiveLook?.skin ?? user.look?.skin ?? null
+}
 
 const moderationPlayers = computed(() =>
   users.value.map(user => ({
     value: user.name,
     label: user.name,
-    avatarUrl: user.avatarUrl ?? user.look?.skin ?? null,
+    avatarUrl: user.avatarUrl ?? skinOf(user),
   }))
 )
 
@@ -548,7 +560,7 @@ const packPlayers = computed(() =>
     id: user.id,
     name: user.name,
     email: user.email,
-    avatarUrl: user.avatarUrl ?? user.look?.skin ?? null,
+    avatarUrl: user.avatarUrl ?? skinOf(user),
   }))
 )
 
@@ -583,12 +595,54 @@ function quotaTone(user: User): string {
 }
 
 function lookSlots(user: User) {
-  const look = user.look
+  const look = user.effectiveLook ?? user.look
   return [
-    { key: 'skin' as const, label: 'Скин', url: look?.skin ?? null, hint: 'Не задан', icon: UserRound },
-    { key: 'cape' as const, label: 'Плащ', url: look?.cape ?? null, hint: 'Не задан', icon: Shirt },
-    { key: 'wings' as const, label: 'Элитры', url: look?.wings ?? null, hint: 'Не заданы', icon: Feather },
+    { key: 'skin' as const, label: 'Скин', url: look?.skin ?? null, hint: 'Не задан', icon: UserRound, preview: site.t('Показать скин', 'Show skin') },
+    { key: 'cape' as const, label: 'Плащ', url: look?.cape ?? null, hint: 'Не задан', icon: Shirt, preview: site.t('Показать плащ', 'Show cape') },
+    { key: 'wings' as const, label: 'Элитры', url: look?.wings ?? null, hint: 'Не заданы', icon: Feather, preview: site.t('Показать элитры', 'Show elytra') },
   ]
+}
+
+function closeAppearanceTextures(look: PlayerLook | null) {
+  look?.skin?.image.close()
+  look?.cape?.image.close()
+  look?.wings?.image.close()
+}
+
+function clearAppearancePreview() {
+  appearanceRequest++
+  closeAppearanceTextures(appearanceLook.value)
+  appearanceLook.value = null
+  appearancePreview.value = null
+  appearanceError.value = ''
+}
+
+async function showAppearance(user: User, part: Part, title: string) {
+  const dialog = appearanceDialog.value
+  const saved = user.effectiveLook ?? user.look
+  if (!dialog || dialog.open || !saved?.[part]) return
+
+  const current = ++appearanceRequest
+  appearancePreview.value = { player: user.name, part, title }
+  dialog.showModal()
+  const parts: Part[] = ['skin', part === 'wings' ? 'wings' : 'cape']
+  const results = await Promise.allSettled(parts.map(async key => {
+    const url = saved[key]
+    return url ? { image: await lookImage(url), name: key } : null
+  }))
+
+  const look: PlayerLook = { skin: null, cape: null, wings: null, thin: saved.thin }
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') look[parts[index]!] = result.value
+  })
+  if (current !== appearanceRequest || !dialog.open || !look[part]) {
+    closeAppearanceTextures(look)
+    if (current === appearanceRequest && dialog.open) {
+      appearanceError.value = site.t('Не удалось загрузить внешний вид игрока.', 'Could not load the player’s appearance.')
+    }
+    return
+  }
+  appearanceLook.value = look
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -635,7 +689,7 @@ async function loadAdmin(options: { quiet?: boolean; roleId?: string } = {}) {
       users.value = data.users
       allPermissions.value = data.permissions
       minecraftRoleIds.value = new Set(data.minecraftRoleIds)
-      quotaDraft.value = Object.fromEntries(data.users.map(user => [user.id, String(user.quota)]))
+      quotaDraft.value = Object.fromEntries(data.users.map(user => [user.id, quotaInput(user.quota)]))
       roleDraftIds.value = Object.fromEntries(data.users.map(user => [user.id, user.roleIds.filter(id => id !== 'owner')]))
       if (!selectedUserId.value || !users.value.some(user => user.id === selectedUserId.value)) {
         selectedUserId.value = users.value[0]?.id ?? ''
@@ -691,6 +745,44 @@ function showMember(user: User) {
   userSearch.value = ''
   selectedUserId.value = user.id
   selectSection('users')
+}
+
+async function setRoleMember(user: User, assigned: boolean) {
+  const role = selectedRole.value
+  if (!role || busy.value || !canChangeRoleMember(role, user, assigned)) return
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const data = await jsonPost<{roleIds: string[]}>(`/api/admin/roles/${encodeURIComponent(role.id)}/members`, { userId: user.id, assigned })
+    user.roleIds = data.roleIds
+    const draft = new Set(roleDraftIds.value[user.id] ?? data.roleIds)
+    if (data.roleIds.includes(role.id)) draft.add(role.id)
+    else draft.delete(role.id)
+    roleDraftIds.value[user.id] = [...draft]
+    roleMemberToAdd.value = ''
+    confirmRemoveMemberId.value = ''
+    notice.value = assigned
+      ? site.t(`Игроку ${user.name} назначена роль «${role.name}»`, `${user.name} was assigned ${role.name}`)
+      : site.t(`У игрока ${user.name} снята роль «${role.name}»`, `${role.name} was removed from ${user.name}`)
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : site.t('Не удалось изменить назначение роли', 'Could not change role membership')
+  } finally {
+    busy.value = false
+  }
+}
+
+function roleEventAction(event: RoleEvent): string {
+  const name = event.member?.name
+  switch (event.operation) {
+    case 'role.create': return site.t('Создал роль', 'Created the role')
+    case 'role.settings': return site.t('Изменил настройки роли', 'Changed role settings')
+    case 'role.permissions': return site.t('Изменил права сайта', 'Changed site permissions')
+    case 'role.minecraft': return site.t('Изменил права Minecraft', 'Changed Minecraft permissions')
+    case 'role.member.add': return name ? site.t(`Назначил роль игроку ${name}`, `Assigned the role to ${name}`) : site.t('Назначил роль игроку', 'Assigned the role to a player')
+    case 'role.member.remove': return name ? site.t(`Снял роль у игрока ${name}`, `Removed the role from ${name}`) : site.t('Снял роль у игрока', 'Removed the role from a player')
+    default: return site.t('Сохранил роль', 'Saved the role')
+  }
 }
 
 function resetRoleDraft() {
@@ -953,11 +1045,21 @@ async function saveSharedDriveQuota() {
   }
 }
 
+function quotaInput(bytes: number, unit?: PlayerQuotaUnit) {
+  return playerQuotaDraft(bytes, unit, site.locale === 'ru' ? ',' : '.')
+}
+
+function setQuotaUnit(user: User, unit: PlayerQuotaUnit) {
+  const draft = quotaDraft.value[user.id]
+  const bytes = playerQuotaBytes(draft)
+  quotaDraft.value[user.id] = bytes === null ? { value: draft.value, unit } : quotaInput(bytes, unit)
+}
+
 async function saveQuota(user: User) {
   if (!canEditUserQuota(user)) return
-  const quota = Number(quotaDraft.value[user.id])
-  if (!Number.isSafeInteger(quota) || quota < 0) {
-    error.value = 'Укажите целую квоту в байтах, не меньше нуля'
+  const quota = playerQuotaBytes(quotaDraft.value[user.id])
+  if (quota === null) {
+    error.value = site.t('Укажите допустимую квоту, не меньше нуля', 'Enter a valid quota of zero or more')
     return
   }
   busy.value = true
@@ -1003,6 +1105,11 @@ watch(active, () => {
   confirmDeleteRoleId.value = ''
 })
 
+watch([active, roleTab, selectedRoleId], () => {
+  roleMemberToAdd.value = ''
+  confirmRemoveMemberId.value = ''
+})
+
 watch([active, roleTab, selectedRole], async ([section, tab, role], _, onCleanup) => {
   roleHistory.value = []
   historyLoading.value = false
@@ -1028,6 +1135,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKeydown)
+  clearAppearancePreview()
 })
 </script>
 
@@ -1087,7 +1195,7 @@ onBeforeUnmount(() => {
           </nav>
 
           <div class="adm-rail-foot">
-            <AdminSkinFace :name="me.name" :avatar-url="me.avatarUrl" :skin-url="me.look?.skin" :size="28" />
+            <AdminSkinFace :name="me.name" :avatar-url="me.avatarUrl" :skin-url="skinOf(me)" :size="28" />
             <div>
               <strong>{{ me.name }}</strong>
               <span>{{ meRoleLabel }}</span>
@@ -1152,7 +1260,7 @@ onBeforeUnmount(() => {
                     :aria-selected="selectedUser?.id === user.id"
                     @click="selectedUserId = user.id"
                   >
-                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="user.look?.skin" :size="28" />
+                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="skinOf(user)" :size="28" />
                     <div class="adm-entity-copy">
                       <strong>
                         {{ user.name }}
@@ -1177,7 +1285,7 @@ onBeforeUnmount(() => {
               <article v-if="selectedUser" class="adm-detail-card">
                 <div class="adm-detail-head">
                   <div class="adm-detail-title">
-                    <AdminSkinFace :name="selectedUser.name" :avatar-url="selectedUser.avatarUrl" :skin-url="selectedUser.look?.skin" :size="44" />
+                    <AdminSkinFace :name="selectedUser.name" :avatar-url="selectedUser.avatarUrl" :skin-url="skinOf(selectedUser)" :size="44" />
                     <div>
                       <h3>
                         {{ selectedUser.name }}
@@ -1209,7 +1317,7 @@ onBeforeUnmount(() => {
                 <div class="adm-section-block">
                   <div class="adm-section-head">
                     <h4>Внешний вид</h4>
-                    <span class="admin-muted">{{ selectedUser.look?.thin ? 'Тонкие руки' : 'Обычные руки' }}</span>
+                    <span class="admin-muted">{{ (selectedUser.effectiveLook ?? selectedUser.look)?.thin ? 'Тонкие руки' : 'Обычные руки' }}</span>
                   </div>
                   <div class="adm-look-grid">
                     <div v-for="slot in lookSlots(selectedUser)" :key="slot.key" class="adm-look-card">
@@ -1225,7 +1333,9 @@ onBeforeUnmount(() => {
                       </div>
                       <div class="adm-look-copy">
                         <strong>{{ slot.label }}</strong>
-                        <a v-if="slot.url" :href="slot.url" target="_blank" rel="noopener noreferrer">Открыть PNG</a>
+                        <button v-if="slot.url" type="button" @click="showAppearance(selectedUser, slot.key, slot.label)">
+                          {{ slot.preview }}
+                        </button>
                         <span v-else>{{ slot.hint }}</span>
                       </div>
                     </div>
@@ -1296,36 +1406,46 @@ onBeforeUnmount(() => {
                   </div>
                   <template v-if="canEditUserQuota(selectedUser)">
                     <div class="adm-quota-controls">
-                      <label class="adm-quota-input">
-                        <span class="admin-sr-only">Квота в байтах</span>
+                      <div class="adm-quota-input adm-player-quota-input">
                         <input
                           :id="`quota-${selectedUser.id}`"
-                          v-model="quotaDraft[selectedUser.id]"
-                          type="number"
-                          min="0"
-                          step="1"
-                          inputmode="numeric"
+                          v-model="quotaDraft[selectedUser.id].value"
+                          type="text"
+                          inputmode="decimal"
+                          maxlength="64"
+                          :aria-label="site.t('Размер квоты', 'Quota size')"
+                          :aria-invalid="selectedQuota === null"
+                          :aria-describedby="selectedQuota === null ? `quota-error-${selectedUser.id}` : undefined"
                         >
-                        <span>байт</span>
-                      </label>
+                        <select :value="quotaDraft[selectedUser.id].unit"
+                          :aria-label="site.t('Единица квоты', 'Quota unit')"
+                          @change="setQuotaUnit(selectedUser, ($event.target as HTMLSelectElement).value as PlayerQuotaUnit)">
+                          <option v-for="unit in playerQuotaUnits" :key="unit.id" :value="unit.id">
+                            {{ site.t(unit.ru, unit.id) }}
+                          </option>
+                        </select>
+                      </div>
                       <button
                         type="button"
                         class="admin-button admin-button-small"
-                        :disabled="busy || Number(quotaDraft[selectedUser.id]) === selectedUser.quota"
+                        :disabled="busy || selectedQuota === null || selectedQuota === selectedUser.quota"
                         @click="saveQuota(selectedUser)"
                       >
                         Обновить
                       </button>
                     </div>
+                    <p v-if="selectedQuota === null" :id="`quota-error-${selectedUser.id}`" class="admin-hint">
+                      {{ site.t('Укажите допустимое число от нуля.', 'Enter a valid number of zero or more.') }}
+                    </p>
                     <div class="adm-preset-row">
                       <button
                         v-for="preset in quotaPresets"
-                        :key="preset.label"
+                        :key="preset"
                         type="button"
                         class="adm-preset-btn"
-                        @click="quotaDraft[selectedUser.id] = String(preset.bytes)"
+                        @click="quotaDraft[selectedUser.id] = quotaInput(preset)"
                       >
-                        {{ preset.label }}
+                        {{ formatBytes(preset) }}
                       </button>
                     </div>
                   </template>
@@ -1377,7 +1497,11 @@ onBeforeUnmount(() => {
                         {{ role.name }}
                         <span v-if="role.system" class="adm-chip">Системная</span>
                       </strong>
-                      <small>Приоритет {{ role.position }} · +{{ role.allow.length }} / -{{ role.deny.length }}</small>
+                      <small>{{ site.t(`Приоритет ${role.position}`, `Priority ${role.position}`) }}</small>
+                      <small class="adm-role-list-counts">
+                        {{ site.t(`Права сайта: ${role.allow.length} разрешено, ${role.deny.length} запрещено`,
+                          `Site permissions: ${role.allow.length} allowed, ${role.deny.length} denied`) }}
+                      </small>
                     </div>
                     <Lock v-if="!canEditRole(role)" :size="14" aria-hidden="true" />
                   </button>
@@ -1439,35 +1563,8 @@ onBeforeUnmount(() => {
                     >
                   </label>
                 </div>
-                <div v-if="roleDraft.gradientStops" class="adm-role-gradient">
-                  <div class="adm-role-gradient-bar" :style="roleColorStyle(roleDraft)" aria-hidden="true"></div>
-                  <div class="adm-role-gradient-stops">
-                    <div v-for="(stop, index) in roleDraft.gradientStops" :key="index" class="adm-role-gradient-stop">
-                      <input v-model="stop.color" type="color" :disabled="busy"
-                        :aria-label="site.t(`Цвет ${index + 1}`, `Color ${index + 1}`)">
-                      <label class="adm-role-gradient-position">
-                        <input v-if="index > 0 && index < roleDraft.gradientStops.length - 1"
-                          :value="stop.position" type="number" step="1" inputmode="numeric" :disabled="busy"
-                          :min="roleDraft.gradientStops[index - 1]!.position + 1"
-                          :max="roleDraft.gradientStops[index + 1]!.position - 1"
-                          :aria-label="site.t(`Позиция цвета ${index + 1}, %`, `Color ${index + 1} position, %`)"
-                          @change="setGradientPosition(index, $event)">
-                        <span v-else>{{ stop.position }}</span>
-                        <span aria-hidden="true">%</span>
-                      </label>
-                      <button v-if="index > 0 && index < roleDraft.gradientStops.length - 1" type="button"
-                        class="admin-icon-button" :disabled="busy"
-                        :aria-label="site.t(`Удалить цвет ${index + 1}`, `Remove color ${index + 1}`)"
-                        @click="removeGradientStop(index)">
-                        <X :size="14" aria-hidden="true" />
-                      </button>
-                    </div>
-                    <button v-if="roleDraft.gradientStops.length < MAX_ROLE_GRADIENT_STOPS" type="button"
-                      class="admin-button admin-button-small admin-button-quiet" :disabled="busy" @click="addGradientStop">
-                      <Plus :size="14" aria-hidden="true" /> {{ site.t('Добавить цвет', 'Add color') }}
-                    </button>
-                  </div>
-                </div>
+                <RoleGradientEditor v-if="roleDraft.gradientStops" :key="roleDraft.id"
+                  v-model="roleDraft.gradientStops" :disabled="busy" />
                 <label v-else class="admin-field">
                   {{ site.t('Цвет', 'Color') }}
                   <input v-model="roleDraft.color" type="color" :disabled="busy">
@@ -1534,18 +1631,48 @@ onBeforeUnmount(() => {
                 <MinecraftRolePermissions v-else-if="roleTab === 'minecraft' && selectedRole" :key="selectedRole.id"
                   :role-id="selectedRole.id" :editable="canEditMinecraft(selectedRole)" @changed="updateMinecraftRole"/>
                 <div v-else-if="roleTab === 'members'" class="adm-role-list">
-                  <p v-if="!roleMembers.length" class="admin-empty">Роль пока никому не назначена</p>
-                  <button v-for="user in roleMembers" :key="user.id" type="button" class="adm-entity-row" @click="showMember(user)">
-                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="user.look?.skin" :size="28" />
-                    <strong>{{ user.name }}</strong>
-                  </button>
+                  <form v-if="roleMemberOptions.length" class="adm-role-member-entry" @submit.prevent="pickedRoleMember && setRoleMember(pickedRoleMember, true)">
+                    <label class="admin-field" for="role-member-add">
+                      {{ site.t('Добавить участника', 'Add a member') }}
+                      <EntityPicker id="role-member-add" :key="selectedRoleId" v-model="roleMemberToAdd"
+                        :options="roleMemberOptions" :placeholder="site.t('Найти игрока', 'Find a player')" :disabled="busy" />
+                    </label>
+                    <button class="admin-button" type="submit" :disabled="busy || !pickedRoleMember">
+                      <Plus :size="15" aria-hidden="true" /> {{ site.t('Назначить роль', 'Assign role') }}
+                    </button>
+                  </form>
+                  <p v-else-if="selectedRole && canManageRoleMembers(selectedRole)" class="admin-hint">
+                    {{ site.t('Нет игроков, которым можно назначить эту роль.', 'No eligible players left to assign this role to.') }}
+                  </p>
+                  <p v-if="!roleMembers.length" class="admin-empty">{{ site.t('Роль пока никому не назначена', 'This role has no members') }}</p>
+                  <div v-for="user in roleMembers" :key="user.id" class="adm-role-member-entry">
+                    <button type="button" class="adm-entity-row" @click="showMember(user)">
+                      <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="skinOf(user)" :size="28" />
+                      <strong>{{ user.name }}</strong>
+                    </button>
+                    <template v-if="selectedRole && canChangeRoleMember(selectedRole, user, false)">
+                      <div v-if="confirmRemoveMemberId === user.id" class="adm-inline-confirm">
+                        <button type="button" class="admin-button admin-button-small admin-button-danger" :disabled="busy" @click="setRoleMember(user, false)">
+                          {{ site.t('Снять роль', 'Remove role') }}
+                        </button>
+                        <button type="button" class="admin-button admin-button-small" :disabled="busy" @click="confirmRemoveMemberId = ''">
+                          {{ site.t('Отмена', 'Cancel') }}
+                        </button>
+                      </div>
+                      <button v-else type="button" class="admin-icon-button" :disabled="busy"
+                        :aria-label="site.t(`Снять роль у игрока ${user.name}`, `Remove role from ${user.name}`)"
+                        :title="site.t('Снять роль', 'Remove role')" @click="confirmRemoveMemberId = user.id">
+                        <X :size="16" aria-hidden="true" />
+                      </button>
+                    </template>
+                  </div>
                 </div>
                 <div v-else class="adm-role-list" aria-live="polite">
                   <p v-if="historyLoading" class="admin-empty">Загрузка истории</p>
                   <p v-else-if="historyError" class="admin-alert" role="alert">{{ historyError }}</p>
                   <p v-else-if="!roleHistory.length" class="admin-empty">Изменений роли пока нет</p>
                   <div v-for="event in roleHistory" :key="event.id" class="adm-role-log-row">
-                    <strong>{{ event.actorName ?? 'Удаленный аккаунт' }}</strong>
+                    <span><strong>{{ event.actorName ?? site.t('Удаленный аккаунт', 'Deleted account') }}</strong> · {{ roleEventAction(event) }}</span>
                     <time :datetime="event.createdAt">{{ formatDate(event.createdAt) }}</time>
                   </div>
                 </div>
@@ -1810,5 +1937,18 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </template>
+    <dialog ref="appearanceDialog" class="adm-look-dialog" aria-labelledby="admin-appearance-title" @close="clearAppearancePreview">
+      <header class="adm-look-dialog-heading">
+        <div>
+          <h2 id="admin-appearance-title">{{ appearancePreview?.title }}</h2>
+          <span class="admin-muted">{{ appearancePreview?.player }}</span>
+        </div>
+        <button type="button" class="admin-icon-button" :aria-label="site.t('Закрыть', 'Close')" autofocus
+          @click="appearanceDialog?.close()"><X :size="18" aria-hidden="true" /></button>
+      </header>
+      <Player v-if="appearancePreview && appearanceLook" :look="appearanceLook" :part="appearancePreview.part" :show-theme-toggle="false" />
+      <p v-else-if="appearanceError" class="admin-alert" role="alert">{{ appearanceError }}</p>
+      <p v-else class="admin-muted" role="status">{{ site.t('Загрузка внешнего вида…', 'Loading appearance…') }}</p>
+    </dialog>
   </section>
 </template>

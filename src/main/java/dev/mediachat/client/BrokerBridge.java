@@ -2,6 +2,7 @@ package dev.mediachat.client;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.sun.jna.Platform;
 import dev.mediachat.game.GameApi;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -37,19 +38,21 @@ final class BrokerBridge {
             return server == null || server.isBlank() ? List.of() : List.of(server);
         }
         try {
-            var servers = readConfig().getAsJsonArray("trustedServers");
-            if (servers == null) return List.of();
-            List<String> addresses = new ArrayList<>();
-            for (var entry : servers) {
-                if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) {
-                    addresses.add(entry.getAsString());
-                }
-            }
-            return addresses;
+            return configuredServers(readConfig());
         } catch (IOException | RuntimeException failure) {
             LOGGER.warn("MediaChat: unable to read configured servers ({})", failure.getClass().getSimpleName());
             return List.of();
         }
+    }
+
+    private static List<String> configuredServers(JsonObject config) {
+        var servers = config.getAsJsonArray("trustedServers");
+        if (servers == null) return List.of();
+        List<String> addresses = new ArrayList<>();
+        for (var entry : servers) {
+            if (entry.isJsonPrimitive() && entry.getAsJsonPrimitive().isString()) addresses.add(entry.getAsString());
+        }
+        return addresses;
     }
 
     private static JsonObject readConfig() throws IOException {
@@ -62,18 +65,16 @@ final class BrokerBridge {
         return config;
     }
 
-    static CompletableFuture<JsonObject> login() {
+    static CompletableFuture<GameSessionCache.Session> requestMenuSession() {
         try {
             JsonObject config = readConfig();
-            String server = System.getenv("MEDIA_CHAT_SERVER_ADDRESS");
-            if ((server == null || server.isBlank()) && config.getAsJsonArray("trustedServers").size() == 1)
-                server = config.getAsJsonArray("trustedServers").get(0).getAsString();
-            if (server == null || server.isBlank()) throw new IOException("Choose a trusted MediaChat server first");
-            server = server.strip().toLowerCase(java.util.Locale.ROOT);
-            return request(config, server, nonce()).thenCompose(token -> GameApi.get("/api/me", token).thenApply(user -> {
-                user.addProperty("_gameToken", token);
-                return user;
-            }));
+            String preferred = System.getenv("MEDIA_CHAT_SERVER_ADDRESS");
+            List<String> servers = configuredServers(config);
+            if (servers.isEmpty()) throw new IOException("Choose a trusted MediaChat server first");
+            String server = preferred == null ? servers.getFirst() : servers.stream()
+                    .filter(address -> address.equalsIgnoreCase(preferred.strip()))
+                    .findFirst().orElse(servers.getFirst());
+            return request(config, server, nonce());
         } catch (Exception failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -125,7 +126,7 @@ final class BrokerBridge {
         }
     }
 
-    static CompletableFuture<String> requestSession(String server, String challengeNonce) {
+    static CompletableFuture<GameSessionCache.Session> requestSession(String server, String challengeNonce) {
         try {
             return request(readConfig(), server, challengeNonce);
         } catch (Exception failure) {
@@ -139,8 +140,9 @@ final class BrokerBridge {
         return HexFormat.of().formatHex(random);
     }
 
-    private static CompletableFuture<String> request(JsonObject config, String server, String nonce) {
+    private static CompletableFuture<GameSessionCache.Session> request(JsonObject config, String server, String nonce) {
         try {
+            if (!Platform.isWindows()) throw new IOException("Local MediaChat broker requires Windows");
             final String trustedServer = server.strip().toLowerCase(java.util.Locale.ROOT);
             boolean trusted = config.getAsJsonArray("trustedServers").asList().stream()
                     .anyMatch(value -> value.getAsString().equalsIgnoreCase(trustedServer));
@@ -172,11 +174,8 @@ final class BrokerBridge {
                 redeem.addProperty("code", reply.get("code").getAsString());
                 redeem.addProperty("nonce", nonce);
                 redeem.addProperty("server", trustedServer);
-                return GameApi.post("/api/broker/redeem", redeem, null).thenApply(result -> {
-                String token = GameApi.string(result.get("token"));
-                if (token.isBlank() || token.length() > 256) throw new IllegalArgumentException("Invalid broker game token");
-                return token;
-                });
+                return GameApi.post("/api/broker/redeem", redeem, null).thenApply(result ->
+                        GameSessionCache.issued(GameApi.string(result.get("token")), result.get("expiresIn").getAsLong()));
             });
         } catch (Exception failure) {
             return CompletableFuture.failedFuture(failure);

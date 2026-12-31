@@ -218,9 +218,8 @@ final class AccountPreview extends Screen {
         if (!initialSyncDone || screenClosed) {
             screenClosed = false;
             initialSyncDone = true;
-            if (GameSession.hasGameSession()) {
-                refreshAccount(false);
-            }
+            if (page == Page.LOGIN) restoreAccount();
+            else if (GameSession.hasGameSession()) refreshAccount(false);
         }
         boolean wardrobe = page == Page.WARDROBE;
         x = (width - (wardrobe ? PANEL : LOGIN_WIDTH)) / 2;
@@ -306,6 +305,22 @@ final class AccountPreview extends Screen {
                         }
                     }
                 }));
+    }
+
+    private void restoreAccount() {
+        long requestEpoch = ++sessionEpoch;
+        GameSession.loginAutomatically().whenComplete((user, failure) -> minecraft.execute(() -> {
+            if (failure != null || user == null || requestEpoch != sessionEpoch || screenClosed
+                    || minecraft.screen != this || !GameSession.hasGameSession()) return;
+            try {
+                profile.applyUser(user);
+            } catch (RuntimeException ignored) {
+                return;
+            }
+            releaseRemoteTextures();
+            fetchRemoteLooks(requestEpoch);
+            select(Tab.PROFILE);
+        }));
     }
 
     private void refreshAccount(boolean showFeedback) {

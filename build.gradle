@@ -84,6 +84,14 @@ def chatOpenDiagnosticsTest = tasks.register('chatOpenDiagnosticsTest', JavaExec
 }
 tasks.named('check') { dependsOn chatOpenDiagnosticsTest }
 
+def gameSessionCacheTest = tasks.register('gameSessionCacheTest', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.mediachat.client.GameSessionCacheTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') { dependsOn gameSessionCacheTest }
+
 def gamePolicyTest = tasks.register('gamePolicyTest', JavaExec) {
     dependsOn tasks.named('testClasses')
     classpath = sourceSets.test.runtimeClasspath

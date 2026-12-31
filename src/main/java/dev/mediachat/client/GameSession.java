@@ -5,19 +5,57 @@ import dev.mediachat.game.GameApi;
 import dev.mediachat.game.GamePayloads;
 import dev.mediachat.game.GamePolicy;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 final class GameSession {
-    private static String token;
+    private static GameSessionCache.Session session;
+    private static boolean cacheLoaded;
+    private static boolean automaticEnabled = true;
+    private static CompletableFuture<JsonObject> automaticLogin;
     private static volatile net.minecraft.network.Connection trustedConnection;
     private static volatile long generation;
 
     static synchronized CompletableFuture<JsonObject> login(Consumer<URI> open) {
         return loginInBrowser(open);
+    }
+
+    static synchronized CompletableFuture<JsonObject> loginAutomatically() {
+        if (!automaticEnabled) return CompletableFuture.completedFuture(null);
+        if (automaticLogin != null && !automaticLogin.isDone()) return automaticLogin;
+        String current = accessToken();
+        long attempt = generation;
+        if (current == null) {
+            automaticLogin = loginWithBroker(attempt);
+        } else {
+            automaticLogin = readAccount(current).exceptionallyCompose(error -> {
+                if (ChatNetwork.statusCode(error) != 401) return CompletableFuture.failedFuture(error);
+                synchronized (GameSession.class) {
+                    if (generation != attempt || !Objects.equals(current, accessToken())) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    clearSession();
+                    return loginWithBroker(generation);
+                }
+            });
+        }
+        return automaticLogin;
+    }
+
+    private static CompletableFuture<JsonObject> loginWithBroker(long attempt) {
+        if (!BrokerBridge.configured()) return CompletableFuture.completedFuture(null);
+        return BrokerBridge.requestMenuSession().thenCompose(issued ->
+                readAccount(issued.token()).thenApply(user -> installBrokerToken(issued, attempt) ? user : null));
+    }
+
+    private static CompletableFuture<JsonObject> readAccount(String token) {
+        return GameApi.get("/api/me", token);
     }
 
     private static synchronized CompletableFuture<JsonObject> loginInBrowser(Consumer<URI> open) {
@@ -45,8 +83,9 @@ final class GameSession {
                         JsonObject user = result.getAsJsonObject("user");
                         synchronized (GameSession.class) {
                             if (generation != attempt) throw new IllegalStateException("Cancelled");
-                            token = GameApi.string(result.get("token"));
-                            generation++;
+                            installSession(GameSessionCache.issued(GameApi.string(result.get("token")),
+                                    GameSessionCache.DAY_SECONDS));
+                            automaticEnabled = true;
                         }
                         WaterMediaBridge.refreshAfterLogin();
                         return user;
@@ -61,18 +100,25 @@ final class GameSession {
     }
 
     static synchronized void logout() {
+        String old = accessToken();
+        automaticEnabled = false;
+        clearSession();
+        if (old != null) GameApi.post("/api/logout", new JsonObject(), old);
+    }
+
+    private static void clearSession() {
         generation++;
-        String old = token;
-        token = null;
+        session = null;
+        GameSessionCache.clear(GameSessionCache.path());
         var previous = trustedConnection;
         trustedConnection = null;
         ChatConnectionStatus.resetIfMatches(previous);
         WaterMediaBridge.clear();
         net.minecraft.client.Minecraft.getInstance().execute(ChatImageCache::ensureSession);
-        if (old != null) GameApi.post("/api/logout", new JsonObject(), old);
     }
 
     static synchronized CompletableFuture<IssuedTicket> requestTicket(String nonce) {
+        String token = accessToken();
         if (token == null) return CompletableFuture.failedFuture(new IllegalStateException("Not signed in"));
         long attempt = generation;
         JsonObject body = new JsonObject();
@@ -87,12 +133,13 @@ final class GameSession {
     }
 
     static synchronized boolean sendIfCurrent(IssuedTicket ticket, Consumer<String> send) {
-        if (token == null || generation != ticket.generation()) return false;
+        if (accessToken() == null || generation != ticket.generation()) return false;
         send.accept(ticket.value());
         return true;
     }
 
     static synchronized CompletableFuture<ClaimedNonce> claim(String nonce) {
+        String token = accessToken();
         if (token == null) return CompletableFuture.failedFuture(new IllegalStateException("Not signed in"));
         long attempt = generation;
         JsonObject body = new JsonObject();
@@ -107,25 +154,73 @@ final class GameSession {
     }
 
     static synchronized boolean isClaimCurrent(ClaimedNonce claimed) {
-        return token != null && claimed != null && generation == claimed.generation();
+        return accessToken() != null && claimed != null && generation == claimed.generation();
     }
 
-    static synchronized void installBrokerToken(String value) {
-        if (value == null || value.isBlank() || value.length() > 256) throw new IllegalArgumentException("Invalid broker game token");
-        token = value;
+    private static synchronized boolean installBrokerToken(GameSessionCache.Session issued, long attempt) {
+        if (generation != attempt || !automaticEnabled) return false;
+        installSession(issued);
+        WaterMediaBridge.refreshAfterLogin();
+        return true;
+    }
+
+    private static void installSession(GameSessionCache.Session issued) {
+        cacheLoaded = true;
+        session = issued;
         generation++;
         var previous = trustedConnection;
         trustedConnection = null;
         if (previous != null) ChatConnectionStatus.resetIfMatches(previous);
-        WaterMediaBridge.refreshAfterLogin();
+        GameSessionCache.save(GameSessionCache.path(), GameApi.origin().toString(), issued);
+    }
+
+    static synchronized <T> CompletableFuture<T> withBrokerSession(String server, String nonce,
+                                                                    Supplier<CompletableFuture<T>> action) {
+        String current = accessToken();
+        if (current == null) return brokerThen(server, nonce, action);
+        long attempt = generation;
+        return action.get().exceptionallyCompose(error -> {
+            if (ChatNetwork.statusCode(error) != 401) return CompletableFuture.failedFuture(error);
+            synchronized (GameSession.class) {
+                if (generation != attempt || !Objects.equals(current, accessToken())) {
+                    return CompletableFuture.failedFuture(error);
+                }
+                clearSession();
+                return brokerThen(server, nonce, action);
+            }
+        });
+    }
+
+    private static <T> CompletableFuture<T> brokerThen(String server, String nonce, Supplier<CompletableFuture<T>> action) {
+        if (!automaticEnabled) return CompletableFuture.failedFuture(new IllegalStateException("Not signed in"));
+        long attempt = generation;
+        return BrokerBridge.requestSession(server, nonce).thenCompose(issued -> {
+            synchronized (GameSession.class) {
+                if (!installBrokerToken(issued, attempt) && accessToken() == null) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Account changed during sign-in"));
+                }
+                return action.get();
+            }
+        });
     }
 
     static synchronized boolean hasGameSession() {
-        return token != null && !token.isBlank();
+        return accessToken() != null;
     }
 
     public static synchronized String accessToken() {
-        return token;
+        if (!cacheLoaded) {
+            cacheLoaded = true;
+            var path = GameSessionCache.path();
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    session = GameSessionCache.read(path, GameApi.origin().toString(), System.currentTimeMillis());
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        if (session != null && session.expiresAt() <= System.currentTimeMillis()) clearSession();
+        return session == null ? null : session.token();
     }
 
     public static boolean connectedToNetwork() {
@@ -134,7 +229,7 @@ final class GameSession {
     }
 
     static boolean isTrustedConnection(net.minecraft.network.Connection connection) {
-        return connection != null && connection == trustedConnection && connection.isConnected();
+        return connection != null && connection == trustedConnection && connection.isConnected() && hasGameSession();
     }
 
     static synchronized void markTrustedConnection(net.minecraft.network.Connection connection) {
@@ -150,6 +245,7 @@ final class GameSession {
     }
 
     static synchronized CompletableFuture<WaterMediaBridge.Credential> requestWaterMediaCredential() {
+        String token = accessToken();
         if (token == null) return CompletableFuture.failedFuture(new IllegalStateException("Not signed in"));
         String gameToken = token;
         long attempt = generation;
@@ -160,7 +256,7 @@ final class GameSession {
                 throw new IllegalArgumentException("Invalid WaterMedia upload credential");
             }
             synchronized (GameSession.class) {
-                if (!gameToken.equals(token) || generation != attempt) {
+                if (!gameToken.equals(accessToken()) || generation != attempt) {
                     throw new IllegalStateException("Account changed during WaterMedia authorization");
                 }
             }
@@ -170,7 +266,7 @@ final class GameSession {
     }
 
     static synchronized boolean isWaterMediaCredentialCurrent(WaterMediaBridge.Credential credential) {
-        return credential != null && token != null && generation == credential.generation();
+        return credential != null && accessToken() != null && generation == credential.generation();
     }
 
     record IssuedTicket(String value, long generation) {

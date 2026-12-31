@@ -40,6 +40,7 @@ public final class PreviewKeys {
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F9, "key.categories.mediachat");
 
     private static boolean openingVanillaExplicitly;
+    private static boolean initialAccountCheck;
     private static ChatNetwork.SessionStamp switchSession;
     private static ChatPreview pausedMediaChat;
     private static String pausedVanillaDraft = "";
@@ -215,6 +216,10 @@ public final class PreviewKeys {
     public static void onMenu(ScreenEvent.Init.Post event) {
         var font = Minecraft.getInstance().font;
         if (event.getScreen() instanceof TitleScreen menu) {
+            if (!initialAccountCheck) {
+                initialAccountCheck = true;
+                GameSession.loginAutomatically().exceptionally(error -> null);
+            }
             event.addListener(new AccountButton(menu.width, false, () ->
                     Minecraft.getInstance().setScreen(new AccountPreview(menu, profile))));
         } else if (event.getScreen() instanceof PauseScreen menu) {

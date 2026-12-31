@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS complaints(
  id TEXT PRIMARY KEY, author TEXT NOT NULL REFERENCES users(id), subject TEXT NOT NULL REFERENCES users(id),
  reason TEXT NOT NULL, createdAt TEXT NOT NULL, resolved TEXT, resolution TEXT, resolvedBy TEXT REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS messages(messageId TEXT PRIMARY KEY,author TEXT REFERENCES users(id),text TEXT,createdAt TEXT);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT REFERENCES users(id),operation TEXT,target TEXT,createdAt TEXT);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT REFERENCES users(id),operation TEXT,target TEXT,createdAt TEXT,detail TEXT);
 CREATE TABLE IF NOT EXISTS identities(
  userId TEXT PRIMARY KEY REFERENCES users(id),profileId TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS challenges(

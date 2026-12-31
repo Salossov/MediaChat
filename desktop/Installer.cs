@@ -276,6 +276,7 @@ internal sealed class Installer
         internal Mod Mod;
         internal bool IsMod;
         internal string Path;
+        internal string RelativePath;
         internal string Expected;
         internal string Before;
         internal string Staged;
@@ -310,6 +311,45 @@ internal sealed class Installer
         if (!HasEntries(pack)) return false;
         var plan = Plan(Paths.Local(folder), pack, managed, livePacksOnly, CancellationToken.None, independentManaged);
         return plan.Changes.Count != 0 || !Same(plan.Ledger, managed);
+    }
+
+    internal sealed class ChangePreview
+    {
+        internal string[] Downloads { get; }
+        internal string[] Disables { get; }
+        internal int Preserved { get; }
+        internal bool IsEmpty => Downloads.Length == 0 && Disables.Length == 0;
+
+        private ChangePreview(string[] downloads, string[] disables, int preserved)
+        {
+            Downloads = downloads;
+            Disables = disables;
+            Preserved = preserved;
+        }
+
+        private static string[] PathsFor(IEnumerable<(string Path, bool Download)> changes, bool download) => changes
+            .Where(change => change.Download == download).Select(change => change.Path)
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
+
+        internal static ChangePreview Empty { get; } = new(Array.Empty<string>(), Array.Empty<string>(), 0);
+
+        internal static ChangePreview Preview(string folder, Pack pack, IReadOnlyDictionary<string, string> managed,
+            IReadOnlyDictionary<string, string> independentManaged, bool liveOnly, bool repairMissing, CancellationToken ct)
+        {
+            Validate(pack);
+            if (!HasEntries(pack)) return Empty;
+            var plan = Plan(Paths.Local(folder), pack, managed, liveOnly, ct, independentManaged, repairMissing && !liveOnly);
+            return FromPlan(plan.Changes.Select(change => (change.RelativePath, change.Mod != null)), plan.Preserved);
+        }
+
+        internal void CheckCurrent(ChangePreview current)
+        {
+            if (!Downloads.SequenceEqual(current.Downloads) || !Disables.SequenceEqual(current.Disables))
+                throw new IOException("Список файлов изменился после проверки. Повторите операцию.");
+        }
+
+        internal static ChangePreview FromPlan(IEnumerable<(string Path, bool Download)> changes, int preserved) =>
+            new(PathsFor(changes, true), PathsFor(changes, false), preserved);
     }
 
     internal static bool HasPendingMediaChatChanges(string folder, Pack pack,
@@ -372,7 +412,7 @@ internal sealed class Installer
             }
             next[relative] = mod.sha256.ToLowerInvariant();
             if (before != next[relative])
-                changes.Add(new Change { Mod = mod, IsMod = entry.IsMod, Path = target, Before = before, Expected = next[relative] });
+                changes.Add(new Change { Mod = mod, IsMod = entry.IsMod, Path = target, RelativePath = relative, Before = before, Expected = next[relative] });
         }
         foreach (var old in managed)
         {
@@ -396,7 +436,7 @@ internal sealed class Installer
                 continue;
             }
             if (current == old.Value)
-                changes.Add(new Change { Path = target, Before = old.Value });
+                changes.Add(new Change { Path = target, RelativePath = old.Key, Before = old.Value });
         }
         return (next, changes, preserved);
     }
@@ -445,7 +485,8 @@ internal sealed class Installer
     }
 
     internal async Task<string> Install(string folder, Pack pack, string token, CancellationToken ct,
-        bool livePacksOnly = false, Action<OperationProgress> onProgress = null, bool repairMissing = false)
+        bool livePacksOnly = false, Action<OperationProgress> onProgress = null, bool repairMissing = false,
+        ChangePreview confirmed = null)
     {
         Validate(pack);
         folder = Paths.Local(folder);
@@ -456,6 +497,7 @@ internal sealed class Installer
         var independent = storage.MediaChatManaged(folder);
         var (next, changes, preserved) = Plan(folder, pack, managed, livePacksOnly, ct,
             independent.Count == 0 ? null : independent, repairMissing && !livePacksOnly);
+        if (confirmed != null) confirmed.CheckCurrent(ChangePreview.FromPlan(changes.Select(c => (c.RelativePath, c.Mod != null)), preserved));
         if (changes.Count == 0 && Same(next, managed))
         {
             var status = livePacksOnly ? "Ресурспаки и шейдерпаки актуальны." :
@@ -655,16 +697,27 @@ internal sealed class Installer
 
     private static string PreservedFiles(int count) => count > 0 ? $" Сохранено личных или удаленных файлов: {count}." : "";
 
-    internal static bool MatchesPack(string folder, Pack pack, CancellationToken ct)
+    internal static bool MatchesInstalledPack(string folder, Pack pack, IReadOnlyDictionary<string, string> managed,
+        IReadOnlyDictionary<string, string> independentManaged, CancellationToken ct)
     {
-        return HasEntries(pack) && pack.mods.Select(mod => (Mod: mod, IsMod: true))
-            .Concat((pack.files ?? Array.Empty<Mod>()).Select(file => (Mod: file, IsMod: false)))
-            .All(entry =>
-            {
-                ct.ThrowIfCancellationRequested();
-                var path = Target(folder, RelativePath(entry.Mod, entry.IsMod));
-                return string.Equals(Current(path), entry.Mod.sha256, StringComparison.OrdinalIgnoreCase);
-            });
+        return HasEntries(pack) && Entries(pack).All(entry =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var relative = RelativePath(entry.Mod, entry.IsMod);
+            var target = Target(folder, relative);
+            managed.TryGetValue(relative, out var saved);
+            var expected = entry.Mod.sha256;
+            if (relative.StartsWith("config/", StringComparison.Ordinal) &&
+                string.Equals(saved, expected, StringComparison.OrdinalIgnoreCase))
+                return Paths.Exists(target) && File.Exists(target);
+
+            var actual = Current(target);
+            if (string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase)) return true;
+            if (actual == null || !IsMediaChatModPath(relative)) return false;
+            return string.Equals(actual, saved, StringComparison.OrdinalIgnoreCase) ||
+                (independentManaged.TryGetValue(relative, out var independent) &&
+                 string.Equals(actual, independent, StringComparison.OrdinalIgnoreCase));
+        });
     }
 
     internal static bool HasInstalledPack(string folder, IReadOnlyDictionary<string, string> managed,

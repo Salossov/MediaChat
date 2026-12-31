@@ -80,6 +80,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private bool packPublished;
     private bool packCheckPending;
     private bool packCheckQueued;
+    private readonly HashSet<string> reportedPackInstalls = new(StringComparer.Ordinal);
     private bool packUpdateAvailable;
     private bool buildInstalled;
     private bool mediaChatCheckPending;
@@ -331,7 +332,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public bool HasMediaChatUpdate => mediaChatUpdateAvailable;
     public bool HasAppUpdate => availableAppVersion != null;
     public string PackActionLabel => packUpdateAvailable ? T("Обновить", "Update")
-        : managedPack ? T("Восстановить сборку", "Repair modpack") : T("Установить", "Install");
+        : managedPack || buildInstalled ? T("Проверить файлы", "Verify files") : T("Установить", "Install");
     internal enum PlayCommand { Running, SelectPack, Resume, Repair, Install, Update, Play, SelectLauncher }
     internal PlayCommand PrimaryCommand => IsGameRunning ? PlayCommand.Running : SelectedProfile == null ? PlayCommand.SelectPack :
         retryPack ? PlayCommand.Resume : !buildInstalled ? (managedPack ? PlayCommand.Repair : PlayCommand.Install) :
@@ -341,7 +342,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         PlayCommand.Running => T("Игра запущена", "Game running"),
         PlayCommand.SelectPack => T("Выбрать сборку", "Select a modpack"),
         PlayCommand.Resume => T("Продолжить загрузку", "Resume download"),
-        PlayCommand.Repair => T("Восстановить сборку", "Repair modpack"),
+        PlayCommand.Repair => T("Проверить сборку", "Verify modpack"),
         PlayCommand.Install => T("Установить сборку", "Install modpack"),
         PlayCommand.Update => T("Обновить сборку", "Update modpack"),
         PlayCommand.Play => T("Играть", "Play"),
@@ -1174,6 +1175,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         profileRefreshQueued = false;
         packPublished = false;
         packCheckPending = false;
+        reportedPackInstalls.Clear();
         mediaChatCheckPending = false;
         SetPackAction(false, false);
         SetMediaChatAction(false, false);
@@ -1226,7 +1228,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private void QueuePackCheck()
     {
         if (packCheckQueued || !packCheckPending || !IsReady || !IsAuthenticated ||
-            (SelectedProfile == null && (!Automatic || session?.Folder == null))) return;
+            (SelectedProfile == null && session?.Folder == null)) return;
         packCheckQueued = window.DispatcherQueue.TryEnqueue(async () =>
         {
             packCheckQueued = false;
@@ -1730,7 +1732,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
                         T($"Не удалось подготовить архив для {launcher.Name}: {ex.Message}", $"Could not prepare archive for {launcher.Name}: {ex.Message}"),
-                        pack, selectedOptional, ct);
+                        pack, selectedOptional, ct, manifest);
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -1741,7 +1743,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
                         T($"Не удалось открыть импорт в {launcher.Name}.", $"Could not open import in {launcher.Name}."),
-                        pack, selectedOptional, ct);
+                        pack, selectedOptional, ct, manifest);
                 }
 
                 Status = T($"Подтвердите импорт в {launcher.Name}.", $"Confirm import in {launcher.Name}.");
@@ -1755,7 +1757,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         ResetProgress();
                         return await OfferDirectFolderInstallAsync(
                             T($"{launcher.Name} завершил запуск импорта с кодом {process.ExitCode}.", $"{launcher.Name} exited import launch with code {process.ExitCode}."),
-                            pack, selectedOptional, ct);
+                            pack, selectedOptional, ct, manifest);
                     }
                     var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, launcher, ct);
                     var created = profiles.FirstOrDefault(profile =>
@@ -1897,7 +1899,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 ResetProgress();
                 return await OfferDirectFolderInstallAsync(
                     T($"Не удалось создать архив для {launcherName}: {ex.Message}", $"Could not create archive for {launcherName}: {ex.Message}"),
-                    pack, optionalSelection, ct);
+                    pack, optionalSelection, ct, manifest);
             }
 
             ResetProgress();
@@ -1926,7 +1928,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         });
 
     private async Task<string> OfferDirectFolderInstallAsync(string reason, Pack readyPack,
-        string[] optionalSelection, CancellationToken ct)
+        string[] optionalSelection, CancellationToken ct, Pack manifest = null)
     {
         var prompt = reason + T(
             "\n\nМожно выбрать папку игры и установить сборку напрямую. Обновления и отслеживание файлов сохранятся.",
@@ -1943,11 +1945,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
         if (readyPack == null)
         {
-            var manifest = await FetchManifestAsync(session.Token, ct);
+            manifest = await FetchManifestAsync(session.Token, ct);
             readyPack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, profile.Folder, ct));
         }
         return await InstallManifestAsync(profile.Folder, readyPack, background: false, liveOnly: false, ct,
-            optionalSelection: optionalSelection);
+            optionalSelection: optionalSelection, rawManifest: manifest);
     }
 
     private static void TryDeleteImportFile(string path)
@@ -2077,7 +2079,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             finally { dialogs.Release(); }
             if (selected == null) return T("Выбор дополнительных модов отменен.", "Optional mod selection cancelled.");
             return await InstallManifestAsync(folder, OptionalMods.Select(manifest, selected), false, false, ct,
-                optionalSelection: selected);
+                optionalSelection: selected, rawManifest: manifest);
         });
 
     internal Task InstallAsync(bool repairMissing = false) => !CanInstall ? Task.CompletedTask :
@@ -2094,8 +2096,6 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 var manifest = await FetchManifestAsync(session.Token, ct);
                 var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, folder, ct));
                 var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
-                if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
-                    return T("Закройте игру, чтобы обновить остальные файлы сборки.", "Close the game to update the remaining modpack files.");
                 return await InstallManifestAsync(folder, pack, false, liveOnly, ct, rawManifest: manifest, repairMissing: repairMissing);
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
@@ -2242,6 +2242,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Task.Run(() => Installer.HasPendingChanges(folder, pack, storage.Managed(folder), liveOnly,
             storage.MediaChatManaged(folder)), ct);
 
+    private Task<Installer.ChangePreview> PreviewPackChangesAsync(string folder, Pack pack, bool liveOnly,
+        bool repairMissing, CancellationToken ct) => Task.Run(() => Installer.ChangePreview.Preview(folder, pack,
+            storage.Managed(folder), storage.MediaChatManaged(folder), liveOnly, repairMissing, ct), ct);
+
     private async Task<string> CheckAnnouncedMediaChatAsync(CancellationToken ct)
     {
         var target = SelectedProfile?.Folder;
@@ -2312,7 +2316,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private async Task<string> CheckAnnouncedPackAsync(CancellationToken ct)
     {
         var target = Automatic ? session.Folder : null;
-        var selected = SelectedProfile?.Folder;
+        var selected = SelectedProfile?.Folder ?? session.Folder;
         if (target == null && selected == null) return null;
         Pack manifest;
         try { manifest = await FetchManifestAsync(session.Token, ct); }
@@ -2337,6 +2341,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 }, ct);
                 if (EqualPath(SelectedProfile?.Folder, selected))
                     SetPackAction(buildInstalled, packPublished && hasUpdate);
+                await TryReportVerifiedPackInstallAsync(selected, manifest, ct);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
                 SerializationException or InvalidDataException)
@@ -2354,6 +2359,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             if (EqualPath(SelectedProfile?.Folder, target)) SetPackAction(buildInstalled, packPublished && pending);
             if (!pending || !packPublished)
             {
+                if (packPublished) await TryReportVerifiedPackInstallAsync(target, manifest, ct);
                 ResetDeferral();
                 return null;
             }
@@ -2366,7 +2372,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 return packPublished ? await InstallManifestAsync(target, pack, true, true, ct) : null;
             }
             if (!packPublished) return null;
-            var result = await InstallManifestAsync(target, pack, true, false, ct);
+            var result = await InstallManifestAsync(target, pack, true, false, ct, rawManifest: manifest);
             ResetDeferral();
             return result;
         }
@@ -2386,16 +2392,34 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private async Task TryReportPackInstallAsync(string releaseId, CancellationToken ct)
     {
-        if (releaseId == null) return;
-        try { await api.ReportPackInstallAsync(session.Token, releaseId, ct); }
+        if (releaseId == null || reportedPackInstalls.Contains(releaseId)) return;
+        try
+        {
+            await api.ReportPackInstallAsync(session.Token, releaseId, ct);
+            reportedPackInstalls.Add(releaseId);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ApiError or
             HttpRequestException or OperationCanceledException) { }
+    }
+
+    private async Task TryReportVerifiedPackInstallAsync(string folder, Pack pack, CancellationToken ct)
+    {
+        if (pack.releaseId == null || reportedPackInstalls.Contains(pack.releaseId)) return;
+        try
+        {
+            var installed = await Task.Run(() => Installer.MatchesInstalledPack(folder, pack, storage.Managed(folder),
+                storage.MediaChatManaged(folder), ct), ct);
+            if (installed) await TryReportPackInstallAsync(pack.releaseId, ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or
+            CryptographicException or SerializationException) { }
     }
 
     private async Task<string> InstallManifestAsync(string folder, Pack pack, bool background, bool liveOnly,
         CancellationToken ct, string[] optionalSelection = null, Pack rawManifest = null, bool repairMissing = false)
     {
         var knownFolder = EqualPath(session.Folder, folder);
+        Installer.ChangePreview confirmed = null;
         if (!background && !liveOnly)
         {
             var receipt = await Task.Run(() =>
@@ -2427,13 +2451,35 @@ internal sealed class DesktopController : INotifyPropertyChanged
         }
         if (!background)
         {
-            var mods = pack.mods.Select(mod => Installer.RelativePath(mod, true));
-            var files = mods.Concat((pack.files ?? Array.Empty<Mod>()).Select(file => Installer.RelativePath(file, false)))
-                .Where(file => !liveOnly || Installer.IsLivePackPath(file)).ToArray();
-            if (!liveOnly && files.Length == 0 && !knownFolder && !await HasPendingPackChangesAsync(folder, pack, ct))
+            if (pack.mods.Length == 0 && (pack.files?.Length ?? 0) == 0)
                 return T("В наборе нет файлов для установки.", "There are no files to install in this pack.");
+            confirmed = await PreviewPackChangesAsync(folder, pack, liveOnly, repairMissing, ct);
+            if (confirmed.IsEmpty && liveOnly)
+            {
+                confirmed = await PreviewPackChangesAsync(folder, pack, false, repairMissing, ct);
+                if (!confirmed.IsEmpty)
+                    return T("Закройте игру, чтобы обновить остальные файлы сборки.", "Close the game to update the remaining modpack files.");
+            }
+            if (confirmed.IsEmpty && optionalSelection == null && (knownFolder || repairMissing || liveOnly))
+            {
+                await TryReportVerifiedPackInstallAsync(folder, rawManifest ?? pack, ct);
+                if (EqualPath(SelectedProfile?.Folder, folder))
+                {
+                    SetPackAction(buildInstalled, false);
+                    await RefreshBuildStatusAsync(folder, storage, ct);
+                }
+                return T("Проверка завершена. Менять файлы сборки не требуется.", "Verification complete. No modpack files need changes.") +
+                    (confirmed.Preserved > 0 ? T($" Сохранено пользовательских файлов: {confirmed.Preserved}.",
+                        $" Preserved user files: {confirmed.Preserved}.") : "");
+            }
+        }
+        if (confirmed is { IsEmpty: false })
+        {
+            if (!liveOnly && await Task.Run(() => GameProcess.IsRunning(folder), ct))
+                return T("Закройте игру, чтобы обновить файлы сборки.", "Close the game to update modpack files.");
             var details = new StackPanel { Spacing = 6 };
-            details.Children.Add(DialogText(T($"Версия {pack.version}, файлов: {files.Length}", $"Version {pack.version}, files: {files.Length}")));
+            details.Children.Add(DialogText(T($"Версия {pack.version}. Скачать файлов: {confirmed.Downloads.Length}. Отключить: {confirmed.Disables.Length}.",
+                $"Version {pack.version}. Files to download: {confirmed.Downloads.Length}. To disable: {confirmed.Disables.Length}.")));
             if (!liveOnly)
             {
                 var profile = EqualPath(SelectedProfile?.Folder, folder)
@@ -2452,6 +2498,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         Message = compat.Message
                     });
             }
+            var files = confirmed.Downloads.Concat(confirmed.Disables).ToArray();
             foreach (var file in files.Take(8))
                 details.Children.Add(new LocationLink { Location = Path.Combine(folder, file), Caption = file });
             if (files.Length > 8) details.Children.Add(DialogText(T("И еще ", "And ") + (files.Length - 8) + T("", " more")));
@@ -2469,7 +2516,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             var title = liveOnly ? T("Обновление ресурсов", "Update resources")
                 : repairMissing ? T("Восстановление сборки", "Repair modpack")
                 : T("Установка сборки", "Install modpack");
-            if (!await ConfirmAsync(title, details, ct, liveOnly ? T("Обновить", "Update") : T("Установить", "Install")))
+            var accept = liveOnly ? T("Обновить", "Update") : repairMissing ? T("Восстановить", "Repair") : T("Установить", "Install");
+            if (!await ConfirmAsync(title, details, ct, accept))
                 return T("Установка отменена.", "Installation cancelled.");
         }
         if (!liveOnly) await CheckInstallFolderAsync(folder, ct);
@@ -2477,17 +2525,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
             background ? T("Обновляем сборку...", "Updating modpack...") : T("Проверяем файлы и устанавливаем набор...", "Verifying files and installing modpack...");
         ReportProgress(OperationProgress.Indeterminate(), force: true);
         var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly,
-            onProgress: progress => ReportProgress(progress), repairMissing: repairMissing), ct);
+            onProgress: progress => ReportProgress(progress), repairMissing: repairMissing, confirmed: confirmed), ct);
         ResetProgress();
-        if (!liveOnly && pack.releaseId != null)
-        {
-            try
-            {
-                if (await Task.Run(() => Installer.MatchesPack(folder, pack, ct), ct))
-                    await TryReportPackInstallAsync(pack.releaseId, ct);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException) { }
-        }
+        if (!liveOnly) await TryReportVerifiedPackInstallAsync(folder, rawManifest ?? pack, ct);
         if (!knownFolder && !liveOnly)
         {
             await SaveSessionAsync(folder, Automatic, CancellationToken.None);

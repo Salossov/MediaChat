@@ -59,12 +59,7 @@ public final class GameTicketClient {
         LOGGER.info("MediaChat: claiming login query for trusted server {}", formatRemote(connection.getRemoteAddress()));
         updateStatus.accept(Component.translatable("connect.negotiating"));
         int transactionId = packet.transactionId();
-        final String brokerServer = trustedServer;
-        var claim = GameSession.hasGameSession() ? GameSession.claim(nonce.get()) :
-                BrokerBridge.requestSession(brokerServer, nonce.get()).thenApply(token -> {
-                    GameSession.installBrokerToken(token);
-                    return token;
-                }).thenCompose(ignored -> GameSession.claim(nonce.get()));
+        var claim = GameSession.withBrokerSession(trustedServer, nonce.get(), () -> GameSession.claim(nonce.get()));
         claim.whenComplete((claimed, error) -> connection.channel().eventLoop().execute(() -> {
             if (!connection.isConnected() || connection.getPacketListener() != listener) {
                 return;
@@ -118,11 +113,8 @@ public final class GameTicketClient {
         ChatConnectionStatus.markPending(connection);
         LOGGER.info("MediaChat: verifying configuration challenge for trusted server {}",
                 formatRemote(connection.getRemoteAddress()));
-        var ready = GameSession.hasGameSession()
-                ? java.util.concurrent.CompletableFuture.<Void>completedFuture(null)
-                : BrokerBridge.requestSession(trustedServer, challenge.nonce())
-                        .thenAccept(GameSession::installBrokerToken);
-        ready.thenCompose(ignored -> GameSession.requestTicket(challenge.nonce())).whenComplete((ticket, error) -> context.enqueueWork(() -> {
+        GameSession.withBrokerSession(trustedServer, challenge.nonce(), () -> GameSession.requestTicket(challenge.nonce()))
+                .whenComplete((ticket, error) -> context.enqueueWork(() -> {
             if (!connection.isConnected() || connection.getPacketListener() != context.listener()) return;
             if (resolveTrustedServer(connection.getRemoteAddress()) == null) {
                 String reason = describeTrustFailure(connection.getRemoteAddress());

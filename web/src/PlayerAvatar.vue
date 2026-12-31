@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed, onMounted, ref, watch} from 'vue'
 import {siteUrl} from './api'
+import defaultFace from './default-player-face.png'
 
 const props=withDefaults(defineProps<{
   name:string
@@ -33,12 +34,6 @@ const effectiveSkin=computed(()=>{
 
 const showAvatarImg=computed(()=>Boolean(safeAvatar.value&&!avatarFailed.value))
 
-const hue=computed(()=>{
-  let hash=0
-  for(const char of props.name)hash=(hash*31+char.charCodeAt(0))|0
-  return ((hash%360)+360)%360
-})
-const initial=computed(()=>props.name.trim().slice(0,1).toLocaleUpperCase()||'?')
 let token=0
 
 function draw(){
@@ -71,15 +66,15 @@ watch(effectiveSkin,draw)
 </script>
 
 <template>
-  <span class="player-avatar" :style="{width:`${size}px`,height:`${size}px`,backgroundColor:`hsl(${hue} 42% 34%)`}" aria-hidden="true">
+  <span class="player-avatar" :style="{width:`${size}px`,height:`${size}px`}" aria-hidden="true">
     <img v-if="showAvatarImg" :src="safeAvatar!" alt="" loading="lazy" decoding="async" @error="avatarFailed=true">
     <canvas v-show="!showAvatarImg&&ready" ref="canvas" width="8" height="8" />
-    <span v-if="!showAvatarImg&&!ready">{{initial}}</span>
+    <img v-if="!showAvatarImg&&!ready" :src="defaultFace" alt="" class="player-avatar-default">
   </span>
 </template>
 
 <style scoped>
 .player-avatar{display:inline-grid;flex:0 0 auto;place-items:center;overflow:hidden;border:1px solid color-mix(in srgb,var(--line),transparent 25%);border-radius:6px;color:#fff;font-size:12px;font-weight:600;line-height:1}
 .player-avatar img{display:block;width:100%;height:100%;object-fit:cover}
-.player-avatar canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
+.player-avatar canvas,.player-avatar .player-avatar-default{display:block;width:100%;height:100%;image-rendering:pixelated}
 </style>
