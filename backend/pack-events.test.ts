@@ -38,7 +38,7 @@ test('streams only the effective published release to active desktop sessions',a
       const frame=pending.slice(0,end)
       pending=pending.slice(end+2)
       expect(frame).toStartWith('event: pack\ndata: ')
-      return JSON.parse(frame.slice('event: pack\ndata: '.length)) as {version:string|null}
+      return JSON.parse(frame.slice('event: pack\ndata: '.length)) as {version:string|null,name:string|null}
     }
   }
   async function change(path:string,body?:object){
@@ -73,39 +73,39 @@ test('streams only the effective published release to active desktop sessions',a
 
     const stable=await connect('stable-token')
     const tester=await connect('tester-token')
-    expect(await stable()).toEqual({version:null})
-    expect(await tester()).toEqual({version:null})
+    expect(await stable()).toEqual({version:null,name:null})
+    expect(await tester()).toEqual({version:null,name:null})
 
     await change('access',{userId:'tester',channel:'test'})
-    await change('publish',{channel:'stable',version:'1.0'})
-    expect(await stable()).toEqual({version:'1.0'})
-    expect(await tester()).toEqual({version:'1.0'})
+    await change('publish',{channel:'stable',version:'1.0',name:'Stable Pack'})
+    expect(await stable()).toEqual({version:'1.0',name:'Stable Pack'})
+    expect(await tester()).toEqual({version:'1.0',name:'Stable Pack'})
 
-    await change('publish',{channel:'test',version:'1.0'})
-    expect(await tester()).toEqual({version:'1.0'})
-    await change('publish',{channel:'stable',version:'2.0'})
-    expect(await stable()).toEqual({version:'2.0'})
-    await change('publish',{channel:'test',version:'test-2'})
-    expect(await tester()).toEqual({version:'test-2'})
+    await change('publish',{channel:'test',version:'1.0',name:'Test Pack'})
+    expect(await tester()).toEqual({version:'1.0',name:'Test Pack'})
+    await change('publish',{channel:'stable',version:'2.0',name:'Stable Pack'})
+    expect(await stable()).toEqual({version:'2.0',name:'Stable Pack'})
+    await change('publish',{channel:'test',version:'test-2',name:'Test Pack'})
+    expect(await tester()).toEqual({version:'test-2',name:'Test Pack'})
     await change('rollback',{channel:'test',version:'1.0'})
-    expect(await tester()).toEqual({version:'1.0'})
+    expect(await tester()).toEqual({version:'1.0',name:'Test Pack'})
 
     await change('access/tester')
-    expect(await tester()).toEqual({version:'2.0'})
+    expect(await tester()).toEqual({version:'2.0',name:'Stable Pack'})
     await change('access',{userId:'tester',channel:'test'})
-    expect(await tester()).toEqual({version:'1.0'})
+    expect(await tester()).toEqual({version:'1.0',name:'Test Pack'})
     await change('access',{userId:'tester',channel:'stable'})
-    expect(await tester()).toEqual({version:'2.0'})
+    expect(await tester()).toEqual({version:'2.0',name:'Stable Pack'})
 
     db.run('DELETE FROM sessions WHERE hash=?',hash('tester-token'))
     await change('rollback',{channel:'stable',version:'1.0'})
-    expect(await stable()).toEqual({version:'1.0'})
+    expect(await stable()).toEqual({version:'1.0',name:'Stable Pack'})
     expect(await tester()).toBeNull()
     const reconnected=await connect('stable-token')
-    expect(await reconnected()).toEqual({version:'1.0'})
+    expect(await reconnected()).toEqual({version:'1.0',name:'Stable Pack'})
 
-    expect(await (await connect('stable-token'))()).toEqual({version:'1.0'})
-    expect(await (await connect('stable-token'))()).toEqual({version:'1.0'})
+    expect(await (await connect('stable-token'))()).toEqual({version:'1.0',name:'Stable Pack'})
+    expect(await (await connect('stable-token'))()).toEqual({version:'1.0',name:'Stable Pack'})
     const limit=await fetch(eventsUrl,{headers:authorize('stable-token')})
     expect(limit.status).toBe(429)
     await limit.text()
