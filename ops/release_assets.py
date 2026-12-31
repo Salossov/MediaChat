@@ -14,10 +14,10 @@ if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version) or sys.argv[1:] != ["v" + ve
 manifest, = (build / "signed").rglob("manifest.json")
 meta = json.loads(manifest.read_bytes())["metadata"]
 exe = build / "MediaChat.exe"
-digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+with exe.open("rb") as executable:
+    digest = hashlib.file_digest(executable, "sha256").hexdigest()
 if (meta["version"] != version or meta["channel"] != "stable" or meta["fileName"] != exe.name
-        or meta["sha256"] != digest or meta["size"] != exe.stat().st_size
-        or (manifest.parent / "files" / (digest + ".exe")).read_bytes() != exe.read_bytes()):
+        or meta["sha256"] != digest or meta["size"] != exe.stat().st_size):
     raise SystemExit("EXE and signed update differ")
 jar = build / "libs/mediachat.jar"
 with ZipFile(jar) as archive:

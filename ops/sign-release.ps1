@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([string]$Tag, [switch]$Local, [string]$Notes = '')
+param([string]$Tag, [switch]$Local, [string]$Notes = '', [switch]$ManifestOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $exe = Join-Path $root 'build/MediaChat.exe'
@@ -57,7 +57,10 @@ $envelope = [ordered]@{
 $json = [Text.Encoding]::UTF8.GetBytes(($envelope | ConvertTo-Json -Depth 4 -Compress))
 [MediaChat.ReleaseBundle]::Verify($json, $publicKey)
 $dest = Join-Path $root "build/releases/$Tag"
-[IO.Directory]::CreateDirectory("$dest/files") | Out-Null
-[IO.File]::WriteAllBytes("$dest/files/$($meta.sha256).exe", $bytes)
+[IO.Directory]::CreateDirectory($dest) | Out-Null
+if (!$ManifestOnly) {
+    [IO.Directory]::CreateDirectory("$dest/files") | Out-Null
+    [IO.File]::WriteAllBytes("$dest/files/$($meta.sha256).exe", $bytes)
+}
 [IO.File]::WriteAllBytes("$dest/manifest.json", $json)
 Write-Output "Verified signed update $Tag ($($meta.sha256))"

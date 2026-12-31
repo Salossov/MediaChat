@@ -1,5 +1,8 @@
 #requires -Version 7.4
-param([string]$ReleasePath, [switch]$DatabaseOnly, [switch]$ContainerOnly, [switch]$UseBuiltWeb)
+param(
+    [string]$ReleasePath, [switch]$DatabaseOnly, [switch]$ContainerOnly, [switch]$UseBuiltWeb,
+    [string]$RegistryCache, [switch]$WriteRegistryCache
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path $PSScriptRoot)
@@ -35,7 +38,8 @@ if ($DatabaseOnly) { return }
 $revision = git rev-parse HEAD
 $tag = 'ci-' + [guid]::NewGuid().ToString('N')
 $image = 'mediachat-local'
-& ./ops/build-images.ps1 -Image $image -Tag $tag -UseBuiltWeb:$UseBuiltWeb
+& ./ops/build-images.ps1 -Image $image -Tag $tag -UseBuiltWeb:$UseBuiltWeb `
+    -RegistryCache $RegistryCache -WriteRegistryCache:$WriteRegistryCache
 $tests = (Resolve-Path backend).Path
 docker run --rm --network none --mount "type=bind,source=$tests/avif-frames.test.ts,target=/app/backend/avif-frames.test.ts,readonly" --mount "type=bind,source=$tests/fixtures,target=/app/backend/fixtures,readonly" "${image}:$tag" sh -ec 'ffmpeg -version >/dev/null; ffprobe -version >/dev/null; bun test ./avif-frames.test.ts'
 $runtime = docker image inspect --format '{{.Id}}' "${image}:$tag"

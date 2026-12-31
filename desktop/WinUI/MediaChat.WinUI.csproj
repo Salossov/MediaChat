@@ -18,6 +18,8 @@
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <!-- The Windows App SDK requires all-content extraction for an unpackaged single EXE. -->
+    <NoWarn>$(NoWarn);NETSDK1244</NoWarn>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
