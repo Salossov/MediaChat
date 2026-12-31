@@ -1,5 +1,9 @@
 package dev.mediachat.client;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -11,6 +15,7 @@ public final class ChatMediaInputTest {
 
     public static void main(String[] args) throws Exception {
         defaultLimitIsTwentyMiBAndFormatsUnits();
+        backendJpegDecodesWithoutWaterMedia();
         systemMessageClassificationDistinguishesPublicService();
         Path dir = Files.createTempDirectory("mediachat-image-limit");
         try {
@@ -26,6 +31,33 @@ public final class ChatMediaInputTest {
 
     private static void assertEquals(Object expected, Object actual) {
         if (!Objects.equals(expected, actual)) throw new AssertionError(expected + " != " + actual);
+    }
+
+    private static void backendJpegDecodesWithoutWaterMedia() throws IOException {
+        var fixture = new BufferedImage(12, 9, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < fixture.getHeight(); y++) {
+            for (int x = 0; x < fixture.getWidth(); x++) fixture.setRGB(x, y, 0xD13726);
+        }
+        var buffer = new ByteArrayOutputStream();
+        assertEquals(true, ImageIO.write(fixture, "JPEG", buffer));
+        byte[] bytes = buffer.toByteArray();
+        assertEquals("JPEG", WaterMediaBridge.sniffRasterFormat(bytes));
+        try (var image = ChatImageCache.decodeStaticImage(bytes, true)) {
+            assertEquals(12, image.getWidth());
+            assertEquals(9, image.getHeight());
+            int pixel = image.getPixelRGBA(5, 5);
+            assertEquals(255, pixel >>> 24);
+            assertEquals(true, (pixel & 0xFF) > 180);
+            assertEquals(true, ((pixel >>> 16) & 0xFF) < 70);
+        }
+
+        buffer.reset();
+        assertEquals(true, ImageIO.write(new BufferedImage(4097, 1, BufferedImage.TYPE_BYTE_GRAY), "JPEG", buffer));
+        try (var image = ChatImageCache.decodeStaticImage(buffer.toByteArray(), true)) {
+            throw new AssertionError("Accepted a JPEG wider than the decode limit");
+        } catch (IOException expected) {
+            assertEquals("JPEG dimensions exceed the media cache limit", expected.getMessage());
+        }
     }
 
     private static void systemMessageClassificationDistinguishesPublicService() {

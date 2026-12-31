@@ -68,6 +68,8 @@ final class ChatMenus {
     private static EnumSet<Setting> settings = EnumSet.of(Setting.COLORS, Setting.AVATARS, Setting.REACTIONS,
             Setting.SERVER, Setting.GROUP, Setting.PERSONAL);
     private static int chatScale = 100, stickerScale = 200;
+    private static boolean useChatShell = true;
+    private static boolean showPingNumbers;
 
     static {
         loadSettings();
@@ -136,6 +138,14 @@ final class ChatMenus {
             var saved = JsonParser.parseString(Files.readString(SETTINGS_FILE)).getAsJsonObject();
             if (saved.has("chatScale")) chatScale = Mth.clamp(saved.get("chatScale").getAsInt(), CHAT_SCALE_MIN, CHAT_SCALE_MAX);
             if (saved.has("stickerScale")) stickerScale = Mth.clamp(saved.get("stickerScale").getAsInt(), STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+            if (saved.has("useChatShell") && saved.get("useChatShell").isJsonPrimitive()
+                    && saved.get("useChatShell").getAsJsonPrimitive().isBoolean()) {
+                useChatShell = saved.get("useChatShell").getAsBoolean();
+            }
+            if (saved.has("showPingNumbers") && saved.get("showPingNumbers").isJsonPrimitive()
+                    && saved.get("showPingNumbers").getAsJsonPrimitive().isBoolean()) {
+                showPingNumbers = saved.get("showPingNumbers").getAsBoolean();
+            }
             if (saved.get("enabled") instanceof JsonArray enabled) {
                 settings = EnumSet.noneOf(Setting.class);
                 for (Setting setting : Setting.values()) {
@@ -166,6 +176,18 @@ final class ChatMenus {
         return settings.contains(setting);
     }
 
+    static boolean isEnabled(Setting setting) {
+        return settings.contains(setting);
+    }
+
+    static boolean useChatShell() {
+        return useChatShell;
+    }
+
+    static boolean showPingNumbers() {
+        return showPingNumbers;
+    }
+
     static EnumSet<Setting> copySettings() {
         return settings.clone();
     }
@@ -178,6 +200,10 @@ final class ChatMenus {
 
     static int stickerScalePercent() { return stickerScale; }
 
+    static int stickerSizeForHud(int base) {
+        return Math.max(1, Math.round(base * (stickerScale / 100f)));
+    }
+
     int stickerSize(int base) {
         return Math.max(1, Math.round(base * stickerScale()));
     }
@@ -185,15 +211,37 @@ final class ChatMenus {
     void allowCustom() { settings.add(Setting.CUSTOM); }
 
     static void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale) {
+        saveSettings(nextSettings, nextChatScale, nextStickerScale, useChatShell);
+    }
+
+    static void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale,
+                             boolean nextUseChatShell) {
+        saveSettings(nextSettings, nextChatScale, nextStickerScale, nextUseChatShell, showPingNumbers);
+    }
+
+    static void saveSettings(Set<Setting> nextSettings, int nextChatScale, int nextStickerScale,
+                             boolean nextUseChatShell, boolean nextShowPingNumbers) {
+        int boundedStickerScale = Mth.clamp(nextStickerScale, STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+        boolean nativeLayoutChanged = stickerScale != boundedStickerScale
+                || settings.contains(Setting.AVATARS) != nextSettings.contains(Setting.AVATARS)
+                || settings.contains(Setting.CUSTOM) != nextSettings.contains(Setting.CUSTOM)
+                || settings.contains(Setting.SERVER) != nextSettings.contains(Setting.SERVER)
+                || settings.contains(Setting.GROUP) != nextSettings.contains(Setting.GROUP)
+                || settings.contains(Setting.PERSONAL) != nextSettings.contains(Setting.PERSONAL);
         settings = nextSettings.isEmpty() ? EnumSet.noneOf(Setting.class) : EnumSet.copyOf(nextSettings);
         chatScale = Mth.clamp(nextChatScale, CHAT_SCALE_MIN, CHAT_SCALE_MAX);
-        stickerScale = Mth.clamp(nextStickerScale, STICKER_SCALE_MIN, STICKER_SCALE_MAX);
+        stickerScale = boundedStickerScale;
+        useChatShell = nextUseChatShell;
+        showPingNumbers = nextShowPingNumbers;
+        if (nativeLayoutChanged) ChatHud.reflowNativeMessages();
         JsonArray enabled = new JsonArray();
         settings.forEach(setting -> enabled.add(setting.name()));
         JsonObject saved = new JsonObject();
         saved.add("enabled", enabled);
         saved.addProperty("chatScale", chatScale);
         saved.addProperty("stickerScale", stickerScale);
+        saved.addProperty("useChatShell", useChatShell);
+        saved.addProperty("showPingNumbers", showPingNumbers);
         try {
             Files.createDirectories(SETTINGS_FILE.getParent());
             Files.writeString(SETTINGS_FILE, saved.toString());

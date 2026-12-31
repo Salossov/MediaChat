@@ -4,6 +4,7 @@ import com.google.common.net.InetAddresses;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
@@ -11,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
 public final class GameApi {
@@ -63,6 +65,27 @@ public final class GameApi {
 
     public static CompletableFuture<JsonObject> get(String path, String bearer) {
         return request(path, null, bearer);
+    }
+
+    public static CompletableFuture<HttpResponse<InputStream>> openEventStream(
+            String path, String bearer, String cursor) {
+        try {
+            URI base = origin();
+            URI resolved = base.resolve(path);
+            if (!Objects.equals(base.getScheme(), resolved.getScheme())
+                    || !Objects.equals(base.getAuthority(), resolved.getAuthority())) {
+                throw new IllegalArgumentException("Unexpected MediaChat origin");
+            }
+            HttpRequest.Builder request = HttpRequest.newBuilder(resolved)
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .GET();
+            if (bearer != null) request.header("Authorization", "Bearer " + bearer);
+            if (cursor != null && !cursor.isBlank()) request.header("Last-Event-ID", cursor);
+            return HTTP.sendAsync(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     static CompletableFuture<WebSocket> openMetricsSocket(String bearer, WebSocket.Listener listener) {

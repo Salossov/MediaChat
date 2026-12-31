@@ -78,6 +78,22 @@ internal sealed class Storage
     internal void RememberOrigin(string origin) =>
         Write(Path.Combine(root, "backend-address"), Encoding.UTF8.GetBytes(Api.NormalizeOrigin(origin)));
 
+    internal static string PreferredLanguage(string root)
+    {
+        try
+        {
+            Paths.Local(root, false);
+            var file = Path.Combine(root, "language");
+            if (Paths.Exists(file) && new FileInfo(file).Length <= 16 && File.ReadAllText(file).Trim() == "en")
+                return "en";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+        return "ru";
+    }
+
+    internal void RememberLanguage(string language) =>
+        Write(Path.Combine(root, "language"), Encoding.UTF8.GetBytes(language == "en" ? "en" : "ru"));
+
     internal DesktopPreferences LoadPreferences(bool automaticAppUpdatesForNew = false) =>
         Read<DesktopPreferences>(preferencesPath) ?? new() { AutomaticAppUpdates = automaticAppUpdatesForNew };
     internal void RememberPreferences(DesktopPreferences preferences) => Save(preferencesPath, preferences);

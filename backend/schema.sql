@@ -8,13 +8,17 @@ CREATE TABLE IF NOT EXISTS users(
  minecraftName TEXT, minecraftNameChangedAt TEXT, displayNameChangedAt TEXT,
  avatar BLOB, avatarRevision INTEGER NOT NULL DEFAULT 0,
  officialSkinValue TEXT, officialSkinSignature TEXT, officialSkinAt INTEGER,
- officialSkin BLOB, officialCape BLOB, officialWings BLOB, officialThin INTEGER NOT NULL DEFAULT 0);
+ officialSkin BLOB, officialCape BLOB, officialWings BLOB, officialThin INTEGER NOT NULL DEFAULT 0,
+ chatNameStyle TEXT NOT NULL DEFAULT 'minecraft' CHECK(chatNameStyle IN ('minecraft','display')));
 CREATE TABLE IF NOT EXISTS account_handles(
  userId TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
  handle TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS roles(
  id TEXT PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL,color TEXT NOT NULL,position INTEGER NOT NULL,
  allow TEXT NOT NULL,deny TEXT NOT NULL,system INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS role_gradients(
+ roleId TEXT PRIMARY KEY REFERENCES roles(id) ON DELETE CASCADE,
+ gradientEnd TEXT NOT NULL,gradientStops TEXT);
 CREATE TABLE IF NOT EXISTS membership(
  userId TEXT REFERENCES users(id),roleId TEXT REFERENCES roles(id) ON DELETE CASCADE,PRIMARY KEY(userId,roleId));
 CREATE TABLE IF NOT EXISTS minecraft_permission_nodes(

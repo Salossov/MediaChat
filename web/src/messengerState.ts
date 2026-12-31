@@ -265,6 +265,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
 
   let onReadyListener: ((ev: MessageEvent<string>) => void) | null = null
   let onChatListener: ((ev: MessageEvent<string>) => void) | null = null
+  let onProfileListener: ((ev: MessageEvent<string>) => void) | null = null
 
   function syncReactiveLocks() {
     sendingChannelIds.value = Array.from(sendingChannels)
@@ -564,6 +565,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     if (sse) {
       if (onReadyListener) sse.removeEventListener('ready', onReadyListener)
       if (onChatListener) sse.removeEventListener('chat', onChatListener)
+      if (onProfileListener) sse.removeEventListener('profile', onProfileListener)
       sse.onopen = null
       sse.onerror = null
       sse.close()
@@ -571,6 +573,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
     }
     onReadyListener = null
     onChatListener = null
+    onProfileListener = null
   }
 
   function startFallbackPolling() {
@@ -670,8 +673,18 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       scheduleRefresh(debounceMs)
     }
 
+    onProfileListener = (ev: MessageEvent<string>) => {
+      if (stopped || sse !== source) return
+      const payload = parseEventData(ev.data)
+      if (payload && payload.type !== undefined && payload.type !== 'profile') return
+      if (payload && payload.userId !== undefined && typeof payload.userId !== 'string') return
+      recordEventId(ev, payload)
+      scheduleRefresh(debounceMs)
+    }
+
     source.addEventListener('ready', onReadyListener)
     source.addEventListener('chat', onChatListener)
+    source.addEventListener('profile', onProfileListener)
 
     source.onerror = () => {
       if (stopped || sse !== source) return
@@ -811,7 +824,9 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       if (target) {
         replyPreview = {
           id: replyToId,
-          senderName: target.senderMinecraftName || target.senderName,
+          senderName: target.senderName,
+          senderMinecraftName: target.senderMinecraftName || target.senderName,
+          senderChatNameStyle: target.senderChatNameStyle ?? 'minecraft',
           text: target.text.slice(0, 200),
         }
       }
@@ -824,6 +839,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
       senderId,
       senderName,
       senderMinecraftName: me?.minecraftName || senderName,
+      senderChatNameStyle: me?.chatNameStyle ?? 'minecraft',
       senderHandle: me?.handle || senderName,
       clientId,
       text: rawText,

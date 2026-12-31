@@ -129,9 +129,12 @@ final class GameSession {
     }
 
     public static boolean connectedToNetwork() {
-        var connection = trustedConnection;
         var listener = net.minecraft.client.Minecraft.getInstance().getConnection();
-        return connection != null && connection.isConnected() && listener != null && listener.getConnection() == connection;
+        return listener != null && isTrustedConnection(listener.getConnection());
+    }
+
+    static boolean isTrustedConnection(net.minecraft.network.Connection connection) {
+        return connection != null && connection == trustedConnection && connection.isConnected();
     }
 
     static synchronized void markTrustedConnection(net.minecraft.network.Connection connection) {

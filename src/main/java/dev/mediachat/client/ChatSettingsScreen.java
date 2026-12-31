@@ -8,6 +8,7 @@ import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.ContainerObjectSelectionList;
 import net.minecraft.client.gui.components.CycleButton;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.layouts.HeaderAndFooterLayout;
 import net.minecraft.client.gui.layouts.LinearLayout;
@@ -30,6 +31,14 @@ final class ChatSettingsScreen extends Screen {
     private final EnumSet<Setting> draftSettings;
     private int draftChatScale;
     private int draftStickerScale;
+    private boolean draftUseChatShell;
+    private boolean draftShowPingNumbers;
+    private String initialNameStyle;
+    private String draftNameStyle;
+    private boolean nameStyleDirty;
+    private boolean nameStyleFetchStarted;
+    private boolean saving;
+    private CycleButton<String> nameStyleButton;
 
     private HeaderAndFooterLayout layout;
     private SettingsList list;
@@ -40,6 +49,10 @@ final class ChatSettingsScreen extends Screen {
         this.draftSettings = ChatMenus.copySettings();
         this.draftChatScale = ChatMenus.chatScalePercent();
         this.draftStickerScale = ChatMenus.stickerScalePercent();
+        this.draftUseChatShell = ChatMenus.useChatShell();
+        this.draftShowPingNumbers = ChatMenus.showPingNumbers();
+        this.initialNameStyle = ChatNameStyle.selfPreference();
+        this.draftNameStyle = this.initialNameStyle;
     }
 
     @Override
@@ -52,13 +65,68 @@ final class ChatSettingsScreen extends Screen {
         list = layout.addToContents(new SettingsList(minecraft, width, layout.getContentHeight(), layout.getHeaderHeight()));
         int initialRowWidth = list.getRowWidth();
 
-        list.addSection("Оформление");
+        list.addSection(Component.translatable("screen.mediachat.settings.section.identity"));
+        boolean connected = ChatNetwork.available();
+        nameStyleButton = CycleButton.<String>builder(value -> Component.translatable(
+                        ChatNameStyle.DISPLAY.equals(value)
+                                ? "screen.mediachat.settings.name_style.display"
+                                : "screen.mediachat.settings.name_style.minecraft"))
+                .withValues(ChatNameStyle.MINECRAFT, ChatNameStyle.DISPLAY)
+                .withInitialValue(draftNameStyle)
+                .create(0, 0, initialRowWidth, 20,
+                        Component.translatable("screen.mediachat.settings.name_style"),
+                        (button, value) -> {
+                            draftNameStyle = ChatNameStyle.normalize(value);
+                            nameStyleDirty = true;
+                        });
+        nameStyleButton.active = connected && !saving;
+        nameStyleButton.setTooltip(Tooltip.create(Component.translatable(connected
+                ? "screen.mediachat.settings.name_style.tooltip"
+                : "screen.mediachat.settings.name_style.offline")));
+        list.addOption(nameStyleButton);
+
+        CycleButton<Boolean> shellToggle = CycleButton.booleanBuilder(
+                        Component.translatable("screen.mediachat.settings.toggle.on"),
+                        Component.translatable("screen.mediachat.settings.toggle.off"))
+                .withInitialValue(draftUseChatShell)
+                .create(0, 0, initialRowWidth, 20,
+                        Component.translatable("screen.mediachat.settings.use_chat_shell"),
+                        (button, enabled) -> draftUseChatShell = enabled);
+        shellToggle.setTooltip(Tooltip.create(Component.translatable("screen.mediachat.settings.use_chat_shell.tooltip")));
+        list.addOption(shellToggle);
+
+        CycleButton<Boolean> pingToggle = CycleButton.booleanBuilder(
+                        Component.translatable("screen.mediachat.settings.toggle.on"),
+                        Component.translatable("screen.mediachat.settings.toggle.off"))
+                .withInitialValue(draftShowPingNumbers)
+                .create(0, 0, initialRowWidth, 20,
+                        Component.translatable("screen.mediachat.settings.tab_ping_numbers"),
+                        (button, enabled) -> draftShowPingNumbers = enabled);
+        pingToggle.setTooltip(Tooltip.create(Component.translatable("screen.mediachat.settings.tab_ping_numbers.tooltip")));
+        list.addOption(pingToggle);
+
+        if (connected && !nameStyleFetchStarted) {
+            nameStyleFetchStarted = true;
+            ChatNameStyle.fetchSelfPreference().thenAccept(style -> {
+                if (minecraft != null) {
+                    minecraft.execute(() -> {
+                        initialNameStyle = ChatNameStyle.normalize(style);
+                        if (!nameStyleDirty) {
+                            draftNameStyle = initialNameStyle;
+                            if (nameStyleButton != null) nameStyleButton.setValue(draftNameStyle);
+                        }
+                    });
+                }
+            });
+        }
+
+        list.addSection(Component.translatable("screen.mediachat.settings.section.style"));
         for (Setting setting : ChatMenus.STYLE_OPTIONS) {
             list.addOption(createToggle(setting, initialRowWidth));
         }
         list.addOption(new ScaleSlider(
                 initialRowWidth,
-                "Масштаб чата",
+                Component.translatable("screen.mediachat.settings.scale.chat").getString(),
                 draftChatScale,
                 ChatMenus.CHAT_SCALE_MIN,
                 ChatMenus.CHAT_SCALE_MAX,
@@ -67,7 +135,7 @@ final class ChatSettingsScreen extends Screen {
         ));
         list.addOption(new ScaleSlider(
                 initialRowWidth,
-                "Размер стикеров",
+                Component.translatable("screen.mediachat.settings.scale.sticker").getString(),
                 draftStickerScale,
                 ChatMenus.STICKER_SCALE_MIN,
                 ChatMenus.STICKER_SCALE_MAX,
@@ -75,17 +143,17 @@ final class ChatSettingsScreen extends Screen {
                 value -> draftStickerScale = value
         ));
 
-        list.addSection("Медиа");
+        list.addSection(Component.translatable("screen.mediachat.settings.section.media"));
         for (Setting setting : ChatMenus.MEDIA_OPTIONS) {
             list.addOption(createToggle(setting, initialRowWidth));
         }
 
         int buttonWidth = Math.min(150, Math.max(70, (width - 28) / 2));
         LinearLayout footer = layout.addToFooter(LinearLayout.horizontal().spacing(8));
-        footer.addChild(Button.builder(Component.literal("Отмена"), button -> onClose())
+        footer.addChild(Button.builder(Component.translatable("screen.mediachat.settings.cancel"), button -> onClose())
                 .width(buttonWidth)
                 .build());
-        footer.addChild(Button.builder(Component.literal("Сохранить"), button -> saveAndClose())
+        footer.addChild(Button.builder(Component.translatable("screen.mediachat.settings.save"), button -> saveAndClose())
                 .width(buttonWidth)
                 .build());
 
@@ -105,7 +173,9 @@ final class ChatSettingsScreen extends Screen {
     }
 
     private CycleButton<Boolean> createToggle(Setting setting, int rowWidth) {
-        return CycleButton.booleanBuilder(Component.literal("Вкл"), Component.literal("Выкл"))
+        return CycleButton.booleanBuilder(
+                        Component.translatable("screen.mediachat.settings.toggle.on"),
+                        Component.translatable("screen.mediachat.settings.toggle.off"))
                 .withInitialValue(draftSettings.contains(setting))
                 .create(0, 0, rowWidth, 20, Component.literal(setting.label), (button, enabled) -> {
                     if (enabled) draftSettings.add(setting);
@@ -114,8 +184,38 @@ final class ChatSettingsScreen extends Screen {
     }
 
     private void saveAndClose() {
-        ChatMenus.saveSettings(draftSettings, draftChatScale, draftStickerScale);
-        onClose();
+        ChatMenus.saveSettings(draftSettings, draftChatScale, draftStickerScale, draftUseChatShell, draftShowPingNumbers);
+        boolean shouldSyncNameStyle = ChatNetwork.available()
+                && (nameStyleDirty || !draftNameStyle.equals(initialNameStyle));
+        if (!shouldSyncNameStyle) {
+            onClose();
+            return;
+        }
+        if (saving) return;
+        saving = true;
+        if (nameStyleButton != null) nameStyleButton.active = false;
+        String targetStyle = ChatNameStyle.normalize(draftNameStyle);
+        Minecraft mc = minecraft;
+        ChatNameStyle.saveSelfPreference(targetStyle).whenComplete((saved, error) -> {
+            if (mc == null) return;
+            mc.execute(() -> {
+                saving = false;
+                if (error != null) {
+                    if (mc.player != null) {
+                        mc.player.displayClientMessage(
+                                Component.translatable("screen.mediachat.settings.name_style.save_failed"), true);
+                    }
+                    if (nameStyleButton != null) nameStyleButton.active = ChatNetwork.available();
+                    return;
+                }
+                initialNameStyle = saved;
+                draftNameStyle = saved;
+                ChatNameStyle.invalidateAndRefresh(mc);
+                if (mc.screen == this) {
+                    onClose();
+                }
+            });
+        });
     }
 
     @Override
@@ -184,8 +284,8 @@ final class ChatSettingsScreen extends Screen {
             super(minecraft, width, height, y, ROW_HEIGHT);
         }
 
-        void addSection(String title) {
-            addEntry(new HeaderEntry(Component.literal(title)));
+        void addSection(Component title) {
+            addEntry(new HeaderEntry(title));
         }
 
         void addOption(AbstractWidget widget) {

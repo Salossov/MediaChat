@@ -1,5 +1,6 @@
+import {timingSafeEqual} from 'node:crypto'
 import {randomBytes} from 'node:crypto'
-import {check,permit,session,Store,validParent,type Routes} from './core'
+import {check,hash,permit,session,Store,validParent,type Routes} from './core'
 import {PostgresStoreDb} from './postgres'
 import {blocked} from './community'
 import {license} from './identity'
@@ -51,6 +52,7 @@ export function canAccessServerChannel(s:Store,userId:string,channelId:string,at
 
 export const MAX_TOTAL_CLIENTS=256
 export const MAX_CLIENTS_PER_USER=4
+export const MAX_SERVER_CLIENTS=4
 export const MAX_HISTORY=256
 export const MAX_STREAM_QUEUE=64
 export const HEARTBEAT_MS=20_000
@@ -79,13 +81,20 @@ type ChatEventRecord={
   targetUserIds:Set<string>|null
 }
 
-type EventRecord=LookEventRecord|ChatEventRecord
+type ProfileEventRecord={
+  type:'profile'
+  epoch:string
+  seq:number
+  userId:string
+}
+
+type EventRecord=LookEventRecord|ChatEventRecord|ProfileEventRecord
 
 type Subscriber={
-  userId:string
-  sessionHash:string
-  sessionKind:'game'|'web'
-  streamKind:'game'|'chat'
+  userId:string|null
+  sessionHash:string|null
+  sessionKind:'game'|'web'|'desktop'|'server'
+  streamKind:'game'|'chat'|'profile'|'server'
   expiresAt:number
   closed:boolean
   controller:ReadableStreamDefaultController<Uint8Array>
@@ -98,6 +107,8 @@ type EventHub={
   history:EventRecord[]
   clients:Set<Subscriber>
   userCounts:Map<string,number>
+  profileUserCounts:Map<string,number>
+  serverCount:number
   heartbeat:ReturnType<typeof setInterval>|null
 }
 
@@ -109,18 +120,27 @@ function sseFrame(id:string,event:string,payload:Record<string,unknown>){
   return 'id: '+id+'\nevent: '+event+'\ndata: '+JSON.stringify(payload)+'\n\n'
 }
 
-function validSession(s:Store,sessionHash:string,userId:string,kind:'game'|'web'){
+function validSession(s:Store,sessionHash:string,userId:string,kind:'game'|'web'|'desktop',requireGameJoin:boolean){
   const row=s.one<{userId:string,kind:string}>(
     'SELECT userId,kind FROM sessions WHERE hash=? AND expires>?',
     sessionHash,Date.now()
   )
   if(!row||row.kind!==kind||row.userId!==userId)return false
   if(kind==='game'&&!validParent(s,sessionHash))return false
+  if(!requireGameJoin)return true
   try{
     return s.gameUser(userId).permissions.includes('game.join')
   }catch{
     return false
   }
+}
+
+function validSubscriber(s:Store,sub:Subscriber){
+  if(sub.streamKind==='server'){
+    return Boolean(s.config.serverKey)
+  }
+  if(!sub.sessionHash||!sub.userId||sub.sessionKind==='server')return false
+  return validSession(s,sub.sessionHash,sub.userId,sub.sessionKind,sub.streamKind!=='profile')
 }
 
 function canReceiveChat(s:Store,userId:string,event:ChatEventRecord){
@@ -141,6 +161,20 @@ function canReceiveChat(s:Store,userId:string,event:ChatEventRecord){
 }
 
 function formatForSubscriber(s:Store,sub:Subscriber,record:EventRecord):string|null{
+  if(record.type==='profile'){
+    if(sub.streamKind==='profile'){
+      if(sub.userId!==record.userId)return null
+    }else if(sub.streamKind!=='server'){
+      if(sub.userId!==null&&sub.userId!==record.userId&&blocked(s,sub.userId,record.userId))return null
+    }
+    return sseFrame(record.epoch+':'+record.seq,'profile',{
+      epoch:record.epoch,
+      seq:record.seq,
+      type:'profile',
+      userId:record.userId
+    })
+  }
+  if(sub.streamKind==='profile'||sub.streamKind==='server')return null
   if(record.type==='look'){
     if(sub.streamKind==='chat')return null
     const isSelf=sub.userId===record.userId
@@ -155,7 +189,7 @@ function formatForSubscriber(s:Store,sub:Subscriber,record:EventRecord):string|n
     if(isSelf)payload.self=true
     return sseFrame(record.epoch+':'+record.seq,'look',payload)
   }
-  if(!canReceiveChat(s,sub.userId,record))return null
+  if(sub.userId===null||!canReceiveChat(s,sub.userId,record))return null
   return sseFrame(record.epoch+':'+record.seq,'chat',{
     epoch:record.epoch,
     seq:record.seq,
@@ -184,9 +218,14 @@ function closeSubscriber(hub:EventHub,sub:Subscriber){
   if(sub.closed)return
   sub.closed=true
   if(hub.clients.delete(sub)){
-    const remaining=(hub.userCounts.get(sub.userId)??1)-1
-    if(remaining<=0)hub.userCounts.delete(sub.userId)
-    else hub.userCounts.set(sub.userId,remaining)
+    if(sub.streamKind==='server'){
+      hub.serverCount=Math.max(0,hub.serverCount-1)
+    }else if(sub.userId!==null){
+      const counts=sub.streamKind==='profile'?hub.profileUserCounts:hub.userCounts
+      const remaining=(counts.get(sub.userId)??1)-1
+      if(remaining<=0)counts.delete(sub.userId)
+      else counts.set(sub.userId,remaining)
+    }
   }
   sub.cleanup()
   try{sub.controller.close()}catch{}
@@ -201,7 +240,7 @@ function ensureHeartbeat(s:Store,hub:EventHub){
   hub.heartbeat=setInterval(()=>{
     const currentTime=Date.now()
     for(const sub of Array.from(hub.clients)){
-      if(currentTime>=sub.expiresAt||!validSession(s,sub.sessionHash,sub.userId,sub.sessionKind)){
+      if(currentTime>=sub.expiresAt||!validSubscriber(s,sub)){
         closeSubscriber(hub,sub)
         continue
       }
@@ -219,7 +258,7 @@ function recordAndBroadcast(s:Store,hub:EventHub,record:EventRecord){
   if(hub.clients.size===0)return
   const currentTime=Date.now()
   for(const sub of Array.from(hub.clients)){
-    if(currentTime>=sub.expiresAt||!validSession(s,sub.sessionHash,sub.userId,sub.sessionKind)){
+    if(currentTime>=sub.expiresAt||!validSubscriber(s,sub)){
       closeSubscriber(hub,sub)
       continue
     }
@@ -264,11 +303,25 @@ function getOrCreateHub(s:Store):EventHub{
       history:[],
       clients:new Set(),
       userCounts:new Map(),
+      profileUserCounts:new Map(),
+      serverCount:0,
       heartbeat:null
     }
     hubs.set(s,hub)
   }
   return hub
+}
+
+export function publishProfileEvent(s:Store,userId:string){
+  const hub=hubs.get(s)
+  if(!hub)return
+  const seq=++hub.seq
+  recordAndBroadcast(s,hub,{
+    type:'profile',
+    epoch:hub.epoch,
+    seq,
+    userId
+  })
 }
 
 export function publishLookEvent(s:Store,userId:string){
@@ -278,14 +331,21 @@ export function publishLookEvent(s:Store,userId:string){
   if(!row)return
   const bound=s.one<{profileId:string}>('SELECT profileId FROM identities WHERE userId=?',userId)
   const profileId=bound?.profileId??license(s,userId)
-  const seq=++hub.seq
+  const lookSeq=++hub.seq
   recordAndBroadcast(s,hub,{
     type:'look',
     epoch:hub.epoch,
-    seq,
+    seq:lookSeq,
     userId,
     profileId,
     revision:Number(row.revision)
+  })
+  const profileSeq=++hub.seq
+  recordAndBroadcast(s,hub,{
+    type:'profile',
+    epoch:hub.epoch,
+    seq:profileSeq,
+    userId
   })
 }
 
@@ -321,14 +381,17 @@ export function closeEvents(s:Store){
   }
 }
 
-function openEventStream(s:Store,hub:EventHub,req:Request,kind:'game'|'web',streamKind:'game'|'chat'){
-  const active=session(s,req,kind)
-  const viewer=s.gameUser(active.userId)
-  permit(viewer,'game.join')
-  check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
-  const userCount=hub.userCounts.get(viewer.id)??0
-  check(userCount<MAX_CLIENTS_PER_USER,'Слишком много подключений событий для этого аккаунта.',429)
-
+function buildEventResponse(
+  s:Store,
+  hub:EventHub,
+  req:Request,
+  meta:{
+    userId:string|null
+    sessionHash:string|null
+    sessionKind:'game'|'web'|'desktop'|'server'
+    streamKind:'game'|'chat'|'profile'|'server'
+  }
+){
   const cursor=parseCursor(req)
   const replay=replaySlice(hub,cursor)
   let sub:Subscriber|null=null
@@ -337,17 +400,22 @@ function openEventStream(s:Store,hub:EventHub,req:Request,kind:'game'|'web',stre
   const stream=new ReadableStream<Uint8Array>({
     start(controller){
       sub={
-        userId:viewer.id,
-        sessionHash:active.hash,
-        sessionKind:kind,
-        streamKind,
+        userId:meta.userId,
+        sessionHash:meta.sessionHash,
+        sessionKind:meta.sessionKind,
+        streamKind:meta.streamKind,
         expiresAt:Date.now()+MAX_STREAM_MS,
         closed:false,
         controller,
         cleanup:()=>req.signal?.removeEventListener('abort',onAbort)
       }
       hub.clients.add(sub)
-      hub.userCounts.set(viewer.id,userCount+1)
+      if(meta.streamKind==='server'){
+        hub.serverCount+=1
+      }else if(meta.userId!==null){
+        const counts=meta.streamKind==='profile'?hub.profileUserCounts:hub.userCounts
+        counts.set(meta.userId,(counts.get(meta.userId)??0)+1)
+      }
       ensureHeartbeat(s,hub)
       req.signal?.addEventListener('abort',onAbort,{once:true})
       if(req.signal?.aborted){
@@ -385,8 +453,38 @@ function openEventStream(s:Store,hub:EventHub,req:Request,kind:'game'|'web',stre
   })
 }
 
+function openEventStream(s:Store,hub:EventHub,req:Request,kind:'game'|'web',streamKind:'game'|'chat'){
+  const active=session(s,req,kind)
+  const viewer=s.gameUser(active.userId)
+  permit(viewer,'game.join')
+  check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
+  const userCount=hub.userCounts.get(viewer.id)??0
+  check(userCount<MAX_CLIENTS_PER_USER,'Слишком много подключений событий для этого аккаунта.',429)
+  return buildEventResponse(s,hub,req,{userId:viewer.id,sessionHash:active.hash,sessionKind:kind,streamKind})
+}
+
+function openProfileEventStream(s:Store,hub:EventHub,req:Request){
+  const active=session(s,req)
+  check(active.kind==='web'||active.kind==='desktop','Этот сеанс не подходит для операции.',403)
+  check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
+  const userCount=hub.profileUserCounts.get(active.userId)??0
+  check(userCount<MAX_CLIENTS_PER_USER,'Слишком много подключений событий для этого аккаунта.',429)
+  return buildEventResponse(s,hub,req,{userId:active.userId,sessionHash:active.hash,sessionKind:active.kind,streamKind:'profile'})
+}
+
+function openServerEventStream(s:Store,hub:EventHub,req:Request){
+  const serverKey=s.config.serverKey
+  const value=req.headers.get('authorization')||''
+  check(serverKey&&timingSafeEqual(Buffer.from(hash(value)),Buffer.from(hash('Bearer '+serverKey))),'Нужен ключ игрового сервера.',403)
+  check(hub.clients.size<MAX_TOTAL_CLIENTS,'Слишком много активных подключений событий.',503)
+  check(hub.serverCount<MAX_SERVER_CLIENTS,'Слишком много активных подключений событий сервера.',429)
+  return buildEventResponse(s,hub,req,{userId:null,sessionHash:null,sessionKind:'server',streamKind:'server'})
+}
+
 export function events(s:Store,route:Routes){
   const hub=getOrCreateHub(s)
   route('GET','/api/game/events',req=>openEventStream(s,hub,req,'game','game'))
   route('GET','/api/chat/events',req=>openEventStream(s,hub,req,'web','chat'))
+  route('GET','/api/profile/events',req=>openProfileEventStream(s,hub,req))
+  route('GET','/api/game/server-events',req=>openServerEventStream(s,hub,req))
 }

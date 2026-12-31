@@ -1,4 +1,5 @@
 export type SavedLook = Record<'skin' | 'cape' | 'wings', string | null> & { thin: boolean }
+export type ChatNameStyle = 'minecraft' | 'display'
 
 export interface SkinHistoryItem {
   id: string
@@ -22,6 +23,7 @@ export interface User {
   minecraftNameLocked?: boolean
   displayNameNextAt?: string | null
   minecraftNameNextAt?: string | null
+  chatNameStyle?: ChatNameStyle
   avatarUrl?: string | null
   email: string
   linked: boolean

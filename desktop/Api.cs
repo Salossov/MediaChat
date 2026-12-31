@@ -18,12 +18,16 @@ public sealed class Account
     public string id { get; set; }
     public string name { get; set; }
     public string handle { get; set; }
+    public string minecraftName { get; set; }
+    public string chatNameStyle { get; set; }
     public string avatarUrl { get; set; }
     public AccountLook look { get; set; }
     public AccountLook effectiveLook { get; set; }
 }
 
 public sealed class AccountLook { public string skin { get; set; } }
+
+public sealed class ChatNamePreference { public string nameStyle { get; set; } }
 
 public sealed class Device
 {
@@ -244,6 +248,9 @@ internal sealed partial class Api : IDisposable
     }
 
     internal Task<Account> Me(string token, CancellationToken ct) => Read<Account>("/api/me", token, null, ct);
+    internal Task<ChatNamePreference> UpdateChatNamePreference(string token, string style, CancellationToken ct) =>
+        Read<ChatNamePreference>("/api/chat/name-preference", token,
+            Encoding.UTF8.GetString(Json.Encode(new ChatNamePreference { nameStyle = style })), ct);
     internal Task<DiagnosticInbox> DiagnosticInbox(string token, CancellationToken ct) =>
         Read<DiagnosticInbox>("/api/metrics/diagnostics", token, null, ct);
 
@@ -275,6 +282,8 @@ internal sealed partial class Api : IDisposable
     }
     internal Task<HttpResponseMessage> PackEvents(string token, CancellationToken ct) =>
         Request("/api/pack/events", token, null, ct);
+    internal Task<HttpResponseMessage> ProfileEvents(string token, CancellationToken ct) =>
+        Request("/api/profile/events", token, null, ct);
     internal async Task<byte[]> ModIcon(Mod mod, string token, CancellationToken ct)
     {
         if (mod?.sha256?.Length != 64 || !mod.sha256.All(Uri.IsHexDigit) ||

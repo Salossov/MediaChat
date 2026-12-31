@@ -8,6 +8,8 @@ import net.minecraft.resources.ResourceLocation;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -29,6 +31,7 @@ final class ChatImageCache {
     static final int MAX_ENCODED_ENTRY_BYTES = 4 * 1024 * 1024;
     private static final int MAX_IN_FLIGHT_NETWORK = 6;
     private static final int MAX_IN_FLIGHT_DECODE = 4;
+    private static final int MAX_JPEG_SIDE = 4096;
     private static final long RETRY_COOLDOWN_MS = 15_000L;
     private static final Logger LOGGER = LogManager.getLogger("mediachat");
     private static final AtomicInteger SEQUENCE = new AtomicInteger();
@@ -649,13 +652,52 @@ final class ChatImageCache {
                     shortKey(key), WaterMediaBridge.sniffRasterFormat(bytes));
         }
         try {
-            NativeImage image = NativeImage.read(new ByteArrayInputStream(bytes));
-            recordNativeImageDecode(sessionOrigin, sessionToken, sessionGeneration);
-            LOGGER.info("MediaChat decoded image via NativeImage: key={} {}x{}",
-                    shortKey(key), image.getWidth(), image.getHeight());
+            boolean jpeg = "JPEG".equals(WaterMediaBridge.sniffRasterFormat(bytes));
+            NativeImage image = decodeStaticImage(bytes, jpeg);
+            if (!jpeg) recordNativeImageDecode(sessionOrigin, sessionToken, sessionGeneration);
+            LOGGER.info("MediaChat decoded image via {}: key={} {}x{}",
+                    jpeg ? "ImageIO (JPEG)" : "NativeImage", shortKey(key), image.getWidth(), image.getHeight());
             return new ImageData(image, image.getWidth(), image.getHeight(), 1, null);
         } catch (IOException error) {
             throw new IllegalStateException("Не удалось декодировать изображение", error);
+        }
+    }
+
+    static NativeImage decodeStaticImage(byte[] bytes, boolean jpeg) throws IOException {
+        if (!jpeg) return NativeImage.read(new ByteArrayInputStream(bytes));
+
+        try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+            var readers = ImageIO.getImageReadersByFormatName("JPEG");
+            if (!readers.hasNext()) throw new IOException("JPEG decoder unavailable");
+            var reader = readers.next();
+            try {
+                reader.setInput(input, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                if (width <= 0 || height <= 0 || width > MAX_JPEG_SIDE || height > MAX_JPEG_SIDE
+                        || (long) width * height * 4 > MAX_CACHE_BYTES) {
+                    throw new IOException("JPEG dimensions exceed the media cache limit");
+                }
+                var decoded = reader.read(0);
+                int[] row = new int[width];
+                NativeImage image = new NativeImage(width, height, false);
+                try {
+                    for (int y = 0; y < height; y++) {
+                        decoded.getRGB(0, y, width, 1, row, 0, width);
+                        for (int x = 0; x < width; x++) {
+                            int rgb = row[x];
+                            int rgba = 0xff000000 | ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >>> 16) & 0xff);
+                            image.setPixelRGBA(x, y, rgba);
+                        }
+                    }
+                    return image;
+                } catch (RuntimeException | Error failure) {
+                    image.close();
+                    throw failure;
+                }
+            } finally {
+                reader.dispose();
+            }
         }
     }
 

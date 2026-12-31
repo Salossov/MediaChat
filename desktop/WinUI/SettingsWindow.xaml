@@ -3,7 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:MediaChat"
-    Title="Настройки MediaChat">
+    Title="MediaChat">
     <Grid x:Name="Shell" Background="{ThemeResource MediaChatWindowSurface}">
         <Grid.Resources>
             <ResourceDictionary>
@@ -58,7 +58,8 @@
                     <Border Background="{ThemeResource BrandBrush}" CornerRadius="6" Width="25" Height="25">
                         <FontIcon Glyph="&#xE8BD;" FontSize="13" Foreground="{ThemeResource BrandTextBrush}" />
                     </Border>
-                    <TextBlock Text="Настройки MediaChat" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <TextBlock Text="{x:Bind Controller.L('Настройки MediaChat', 'MediaChat Settings', Controller.Language), Mode=OneWay}"
+                               FontWeight="SemiBold" VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Grid>
@@ -69,25 +70,25 @@
                         IsBackButtonVisible="Collapsed" IsSettingsVisible="False" AlwaysShowHeader="False"
                         SelectionChanged="Navigate">
             <NavigationView.MenuItems>
-                <NavigationViewItem x:Name="ConnectionNav" Content="Подключение" Tag="connection">
+                <NavigationViewItem x:Name="ConnectionNav" Content="{x:Bind Controller.L('Подключение', 'Connection', Controller.Language), Mode=OneWay}" Tag="connection">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE968;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="AccountNav" Content="Аккаунт" Tag="account">
+                <NavigationViewItem x:Name="AccountNav" Content="{x:Bind Controller.L('Аккаунт', 'Account', Controller.Language), Mode=OneWay}" Tag="account">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE77B;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="BuildNav" Content="Сборка" Tag="build">
+                <NavigationViewItem x:Name="BuildNav" Content="{x:Bind Controller.L('Сборка', 'Modpack', Controller.Language), Mode=OneWay}" Tag="build">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE7FC;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="MediaChatNav" Content="Мод MediaChat" Tag="mediachat">
+                <NavigationViewItem x:Name="MediaChatNav" Content="{x:Bind Controller.L('Мод MediaChat', 'MediaChat Mod', Controller.Language), Mode=OneWay}" Tag="mediachat">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE8BD;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="LauncherNav" Content="Лаунчер" Tag="launcher">
+                <NavigationViewItem x:Name="LauncherNav" Content="{x:Bind Controller.L('Лаунчер', 'Launcher', Controller.Language), Mode=OneWay}" Tag="launcher">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="UpdatesNav" Content="Обновления" Tag="updates">
+                <NavigationViewItem x:Name="UpdatesNav" Content="{x:Bind Controller.L('Обновления', 'Updates', Controller.Language), Mode=OneWay}" Tag="updates">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE895;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Диагностика" Tag="diagnostics">
+                <NavigationViewItem x:Name="DiagnosticsNav" Content="{x:Bind Controller.L('Диагностика', 'Diagnostics', Controller.Language), Mode=OneWay}" Tag="diagnostics">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE9D9;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
@@ -100,7 +101,7 @@
                 <ScrollViewer x:Name="SectionScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
                     <Grid Margin="24" MaxWidth="720" HorizontalAlignment="Stretch">
                         <StackPanel x:Name="ConnectionPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Подключение" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Подключение', 'Connection', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
                                     <Grid ColumnSpacing="8">
@@ -108,26 +109,41 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="Address" Header="Сервер MediaChat" MaxLength="2048"
-                                                 PlaceholderText="Домен или IP[:порт]" TextWrapping="NoWrap"
-                                                 AutomationProperties.Name="Адрес сервера MediaChat"
+                                        <TextBox x:Name="Address" Header="{x:Bind Controller.L('Сервер MediaChat', 'MediaChat server', Controller.Language), Mode=OneWay}" MaxLength="2048"
+                                                 PlaceholderText="{x:Bind Controller.L('Домен или IP[:порт]', 'Domain or IP[:port]', Controller.Language), Mode=OneWay}" TextWrapping="NoWrap"
+                                                 AutomationProperties.Name="{x:Bind Controller.L('Адрес сервера MediaChat', 'MediaChat server address', Controller.Language), Mode=OneWay}"
                                                  TextChanged="AddressChanged" KeyDown="AddressKeyDown" />
-                                        <Button x:Name="ApplyServer" Grid.Column="1" Content="Применить"
+                                        <Button x:Name="ApplyServer" Grid.Column="1" Content="{x:Bind Controller.L('Применить', 'Apply', Controller.Language), Mode=OneWay}"
                                                 IsEnabled="False" VerticalAlignment="Bottom" Click="ApplyAddress" />
                                     </Grid>
                                     <TextBlock x:Name="ConnectionText" Style="{StaticResource SecondaryText}"
                                                AutomationProperties.LiveSetting="Polite" />
                                     <local:LocationLink x:Name="ServerLink" Visibility="Collapsed"
-                                                        AutomationProperties.Name="Открыть сервер MediaChat в браузере" />
+                                                        AutomationProperties.Name="{x:Bind Controller.L('Открыть сервер MediaChat в браузере', 'Open MediaChat server in browser', Controller.Language), Mode=OneWay}" />
                                     <TextBlock x:Name="AddressError" TextWrapping="Wrap" Visibility="Collapsed"
                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                                                AutomationProperties.LiveSetting="Assertive" />
                                 </StackPanel>
                             </Border>
+                            <Border Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{x:Bind Controller.L('Язык', 'Language', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
+                                    <ComboBox x:Name="LanguageChoice"
+                                              Header="{x:Bind Controller.L('Язык интерфейса', 'Interface language', Controller.Language), Mode=OneWay}"
+                                              AutomationProperties.Name="{x:Bind Controller.L('Язык интерфейса', 'Interface language', Controller.Language), Mode=OneWay}"
+                                              HorizontalAlignment="Left" MinWidth="220"
+                                              SelectionChanged="SelectLanguage">
+                                        <ComboBoxItem x:Name="LanguageRussianOption" Tag="ru" Content="Русский" />
+                                        <ComboBoxItem x:Name="LanguageEnglishOption" Tag="en" Content="English" />
+                                    </ComboBox>
+                                    <TextBlock Text="{x:Bind Controller.L('Применяется сразу к интерфейсу приложения.', 'Applies immediately to the app interface.', Controller.Language), Mode=OneWay}"
+                                               Style="{StaticResource SecondaryText}" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
 
                         <StackPanel x:Name="AccountPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Аккаунт" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Аккаунт', 'Account', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
@@ -138,22 +154,47 @@
                                     <PersonPicture Width="40" Height="40" VerticalAlignment="Center"
                                                    ProfilePicture="{x:Bind Controller.Avatar, Mode=OneWay}"
                                                    Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}"
-                                                   AutomationProperties.Name="Аватар" />
+                                                   AutomationProperties.Name="{x:Bind Controller.L('Аватар', 'Avatar', Controller.Language), Mode=OneWay}" />
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
                                         <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontWeight="SemiBold"
-                                                   AutomationProperties.HelpText="Текущий ник" IsTextSelectionEnabled="True"
+                                                   AutomationProperties.HelpText="{x:Bind Controller.L('Текущий ник', 'Current display name', Controller.Language), Mode=OneWay}" IsTextSelectionEnabled="True"
                                                    TextTrimming="CharacterEllipsis" />
                                         <TextBlock x:Name="AccountHandleText" Text="{x:Bind Controller.AccountHandle, Mode=OneWay}"
-                                                   Style="{StaticResource SecondaryText}" AutomationProperties.HelpText="Постоянный @handle"
+                                                   Style="{StaticResource SecondaryText}"
+                                                   AutomationProperties.HelpText="{x:Bind Controller.L('Постоянный @handle', 'Permanent @handle', Controller.Language), Mode=OneWay}"
                                                    IsTextSelectionEnabled="True" Visibility="Collapsed" />
                                     </StackPanel>
                                     <Button x:Name="AccountAction" Grid.Column="2" VerticalAlignment="Center"
                                             Content="{x:Bind Controller.LoginLabel, Mode=OneWay}" Click="Authenticate" />
                                 </Grid>
                             </Border>
+                            <Border x:Name="ChatNameStylePanel" Style="{StaticResource CardSurface}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{x:Bind Controller.L('Как вас видят в Minecraft', 'How others see your name in Minecraft', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Выберите, какое имя отображается для других игроков.', 'Choose which name is shown to other players.', Controller.Language), Mode=OneWay}"
+                                               Style="{StaticResource SecondaryText}" />
+                                    <StackPanel Spacing="4">
+                                        <RadioButton x:Name="ChatNameMinecraftOption" GroupName="ChatNameStyle" Tag="minecraft"
+                                                     Content="{x:Bind Controller.L('Ник Minecraft', 'Minecraft name', Controller.Language), Mode=OneWay}"
+                                                     Click="SelectChatNameStyle" />
+                                        <TextBlock x:Name="ChatNameMinecraftPreview" Margin="28,-4,0,0" FontSize="12"
+                                                   Style="{StaticResource SecondaryText}" IsTextSelectionEnabled="True" Visibility="Collapsed" />
+                                    </StackPanel>
+                                    <StackPanel Spacing="4">
+                                        <RadioButton x:Name="ChatNameDisplayOption" GroupName="ChatNameStyle" Tag="display"
+                                                     Content="{x:Bind Controller.L('Отображаемое имя', 'Display name', Controller.Language), Mode=OneWay}"
+                                                     Click="SelectChatNameStyle" />
+                                        <TextBlock x:Name="ChatNameDisplayPreview" Margin="28,-4,0,0" FontSize="12"
+                                                   Style="{StaticResource SecondaryText}" IsTextSelectionEnabled="True" Visibility="Collapsed" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ChatNameAuthHint"
+                                               Text="{x:Bind Controller.L('Войдите в аккаунт, чтобы изменить эту настройку.', 'Sign in to change this setting.', Controller.Language), Mode=OneWay}"
+                                               Style="{StaticResource SecondaryText}" Visibility="Collapsed" />
+                                </StackPanel>
+                            </Border>
                             <Border x:Name="AccountIdPanel" Style="{StaticResource CardSurface}" Visibility="Collapsed">
                                 <StackPanel Spacing="5">
-                                    <TextBlock Text="UUID аккаунта" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('UUID аккаунта', 'Account UUID', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <TextBlock Text="{x:Bind Controller.AccountId, Mode=OneWay}"
                                                Style="{StaticResource SecondaryText}" IsTextSelectionEnabled="True" />
                                 </StackPanel>
@@ -161,22 +202,23 @@
                         </StackPanel>
 
                         <StackPanel x:Name="BuildPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Сборка Minecraft" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Сборка Minecraft', 'Minecraft modpack', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="10">
                                     <TextBlock x:Name="PackNameText" Text="{x:Bind Controller.PackName, Mode=OneWay}"
                                                Style="{StaticResource SectionHeading}" TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                                     <TextBlock Text="{x:Bind Controller.BuildStatus, Mode=OneWay}" Style="{StaticResource SectionHeading}"
                                                AutomationProperties.LiveSetting="Polite" />
-                                    <HyperlinkButton x:Name="BuildSignInHint" Content="Перейти к аккаунту" Click="OpenAccountSection" Visibility="Collapsed" />
-                                    <HyperlinkButton x:Name="BuildLauncherHint" Content="Выбрать лаунчер" Click="OpenLauncherSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="BuildSignInHint" Content="{x:Bind Controller.L('Перейти к аккаунту', 'Go to account', Controller.Language), Mode=OneWay}" Click="OpenAccountSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="BuildLauncherHint" Content="{x:Bind Controller.L('Выбрать лаунчер', 'Choose launcher', Controller.Language), Mode=OneWay}" Click="OpenLauncherSection" Visibility="Collapsed" />
                                     <Grid ColumnSpacing="8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="1.25*" />
                                         </Grid.ColumnDefinitions>
-                                        <ComboBox x:Name="BuildLauncherChoice" Header="Лаунчер" PlaceholderText="Выберите лаунчер"
-                                                  AutomationProperties.Name="Лаунчер Minecraft" HorizontalAlignment="Stretch"
+                                        <ComboBox x:Name="BuildLauncherChoice" Header="{x:Bind Controller.L('Лаунчер', 'Launcher', Controller.Language), Mode=OneWay}"
+                                                  PlaceholderText="{x:Bind Controller.L('Выберите лаунчер', 'Select a launcher', Controller.Language), Mode=OneWay}"
+                                                  AutomationProperties.Name="{x:Bind Controller.L('Лаунчер Minecraft', 'Minecraft launcher', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                                   HorizontalContentAlignment="Stretch" MaxDropDownHeight="248"
                                                   ItemsSource="{x:Bind Controller.Launchers}"
                                                   SelectedItem="{x:Bind Controller.SelectedLauncher, Mode=OneWay}"
@@ -196,8 +238,9 @@
                                                 </DataTemplate>
                                             </ComboBox.ItemTemplate>
                                         </ComboBox>
-                                        <ComboBox x:Name="ProfileSelector" Grid.Column="1" Header="Инстанс" PlaceholderText="Выберите инстанс"
-                                                  AutomationProperties.Name="Инстанс Minecraft" HorizontalAlignment="Stretch"
+                                        <ComboBox x:Name="ProfileSelector" Grid.Column="1" Header="{x:Bind Controller.L('Инстанс', 'Instance', Controller.Language), Mode=OneWay}"
+                                                  PlaceholderText="{x:Bind Controller.L('Выберите инстанс', 'Select an instance', Controller.Language), Mode=OneWay}"
+                                                  AutomationProperties.Name="{x:Bind Controller.L('Инстанс Minecraft', 'Minecraft instance', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                                   HorizontalContentAlignment="Stretch" MaxDropDownHeight="260"
                                                   ItemsSource="{x:Bind Controller.Profiles}"
                                                   SelectedItem="{x:Bind Controller.SelectedProfile, Mode=OneWay}"
@@ -225,11 +268,11 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <local:LocationLink Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
-                                                            AutomationProperties.Name="Папка сборки" VerticalAlignment="Center" />
-                                        <HyperlinkButton Grid.Column="1" Content="Единый вход"
+                                        <local:LocationLink x:Name="BuildSelectedPathLink" Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Controller.L('Папка сборки', 'Modpack folder', Controller.Language), Mode=OneWay}" VerticalAlignment="Center" />
+                                        <HyperlinkButton Grid.Column="1" Content="{x:Bind Controller.L('Единый вход', 'Single sign-on', Controller.Language), Mode=OneWay}"
                                                          IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="ConfigureBroker" />
-                                        <HyperlinkButton Grid.Column="2" Content="Снять выбор"
+                                        <HyperlinkButton Grid.Column="2" Content="{x:Bind Controller.L('Снять выбор', 'Clear selection', Controller.Language), Mode=OneWay}"
                                                          IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="ClearInstance" />
                                     </Grid>
                                     <InfoBar x:Name="LoaderNoticeBar"
@@ -241,15 +284,15 @@
                                              Visibility="Collapsed" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button Style="{StaticResource AccentButtonStyle}" MinWidth="100" MinHeight="36"
-                                                AutomationProperties.Name="Играть"
+                                                AutomationProperties.Name="{x:Bind Controller.L('Играть', 'Play', Controller.Language), Mode=OneWay}"
                                                 IsEnabled="{x:Bind Controller.CanPlay, Mode=OneWay}" Click="Play">
                                             <StackPanel Orientation="Horizontal" Spacing="8">
                                                 <FontIcon Glyph="&#xE768;" FontSize="14" />
-                                                <TextBlock Text="Играть" />
+                                                <TextBlock Text="{x:Bind Controller.L('Играть', 'Play', Controller.Language), Mode=OneWay}" />
                                             </StackPanel>
                                         </Button>
-                                        <Button x:Name="DiscoverButton" Content="Обновить инстансы" MinHeight="36" Click="Discover" />
-                                        <Button x:Name="BrowseButton" Content="Выбрать папку" MinHeight="36" Click="Browse" />
+                                        <Button x:Name="DiscoverButton" Content="{x:Bind Controller.L('Обновить инстансы', 'Refresh instances', Controller.Language), Mode=OneWay}" MinHeight="36" Click="Discover" />
+                                        <Button x:Name="BrowseButton" Content="{x:Bind Controller.L('Выбрать папку', 'Choose folder', Controller.Language), Mode=OneWay}" MinHeight="36" Click="Browse" />
                                     </StackPanel>
                                     <StackPanel x:Name="PrismImport" Spacing="6" Visibility="Collapsed">
                                         <Button Content="{x:Bind Controller.PrismImportLabel, Mode=OneWay}" IsEnabled="{x:Bind Controller.CanImportPrism, Mode=OneWay}"
@@ -263,17 +306,17 @@
                                                    Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
                                     <TextBlock x:Name="DirectFolderHint" Visibility="Collapsed"
-                                               Text="Лаунчер не поддерживает импорт. Выберите папку игры."
+                                               Text="{x:Bind Controller.L('Лаунчер не поддерживает импорт. Выберите папку игры.', 'This launcher does not support import. Select the game folder.', Controller.Language), Mode=OneWay}"
                                                Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="Моды и файлы" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Моды и файлы', 'Mods and files', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="PackUpdateAction" Content="{x:Bind Controller.PackActionLabel, Mode=OneWay}"
                                                 IsEnabled="{x:Bind Controller.CanInstall, Mode=OneWay}" Click="Install" />
-                                        <Button Content="Необязательные моды" Style="{StaticResource SubtleButtonStyle}"
+                                        <Button Content="{x:Bind Controller.L('Необязательные моды', 'Optional mods', Controller.Language), Mode=OneWay}" Style="{StaticResource SubtleButtonStyle}"
                                                 IsEnabled="{x:Bind Controller.CanConfigureOptional, Mode=OneWay}" Click="ConfigureOptional" />
                                     </StackPanel>
                                     <CheckBox x:Name="AutomaticMods" Content="{x:Bind Controller.AutomaticLabel, Mode=OneWay}"
@@ -282,23 +325,23 @@
                                     <CheckBox x:Name="LivePacks"
                                               IsChecked="{x:Bind Controller.AllowLivePacks, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="SetLivePacks">
-                                        <TextBlock Text="Обновлять ресурспаки и шейдерпаки во время игры" TextWrapping="Wrap" />
+                                        <TextBlock Text="{x:Bind Controller.L('Обновлять ресурспаки и шейдерпаки во время игры', 'Update resource packs and shader packs while playing', Controller.Language), Mode=OneWay}" TextWrapping="Wrap" />
                                     </CheckBox>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
 
                         <StackPanel x:Name="MediaChatPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Мод MediaChat" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Мод MediaChat', 'MediaChat Mod', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="10">
                                     <TextBlock Text="{x:Bind Controller.MediaChatStatus, Mode=OneWay}" Style="{StaticResource SectionHeading}"
                                                AutomationProperties.LiveSetting="Polite" />
-                                    <HyperlinkButton x:Name="MediaChatSignInHint" Content="Перейти к аккаунту" Click="OpenAccountSection" Visibility="Collapsed" />
-                                    <HyperlinkButton x:Name="MediaChatInstanceHint" Content="Выбрать инстанс" Click="OpenBuildSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="MediaChatSignInHint" Content="{x:Bind Controller.L('Перейти к аккаунту', 'Go to account', Controller.Language), Mode=OneWay}" Click="OpenAccountSection" Visibility="Collapsed" />
+                                    <HyperlinkButton x:Name="MediaChatInstanceHint" Content="{x:Bind Controller.L('Выбрать инстанс', 'Select an instance', Controller.Language), Mode=OneWay}" Click="OpenBuildSection" Visibility="Collapsed" />
                                     <StackPanel x:Name="MediaChatProfileDetails" Spacing="6" Visibility="Collapsed">
-                                        <local:LocationLink Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
-                                                            AutomationProperties.Name="Папка выбранного инстанса" />
+                                        <local:LocationLink x:Name="MediaChatSelectedPathLink" Location="{x:Bind Controller.SelectedPath, Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Controller.L('Папка выбранного инстанса', 'Selected instance folder', Controller.Language), Mode=OneWay}" />
                                         <InfoBar x:Name="MediaChatLoaderNoticeBar"
                                                  IsOpen="{x:Bind Controller.ShowLoaderNotice, Mode=OneWay}"
                                                  IsClosable="False"
@@ -316,23 +359,24 @@
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="Обновления" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Обновления', 'Updates', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <CheckBox x:Name="AutomaticMediaChatMod" Content="{x:Bind Controller.AutomaticMediaChatLabel, Mode=OneWay}"
                                               IsChecked="{x:Bind Controller.AutomaticMediaChat, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.CanToggleAutomaticMediaChat, Mode=OneWay}"
                                               Click="SetAutomaticMediaChat" />
-                                    <TextBlock Text="Установка после выхода из игры"
+                                    <TextBlock Text="{x:Bind Controller.L('Установка после выхода из игры', 'Installs after closing the game', Controller.Language), Mode=OneWay}"
                                                Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>
 
                         <StackPanel x:Name="LauncherPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Лаунчер Minecraft" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Лаунчер Minecraft', 'Minecraft launcher', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="10">
-                                    <ComboBox x:Name="LauncherChoice" Header="Лаунчер" PlaceholderText="Выберите лаунчер"
-                                              AutomationProperties.Name="Лаунчер Minecraft" HorizontalAlignment="Stretch"
+                                    <ComboBox x:Name="LauncherChoice" Header="{x:Bind Controller.L('Лаунчер', 'Launcher', Controller.Language), Mode=OneWay}"
+                                              PlaceholderText="{x:Bind Controller.L('Выберите лаунчер', 'Select a launcher', Controller.Language), Mode=OneWay}"
+                                              AutomationProperties.Name="{x:Bind Controller.L('Лаунчер Minecraft', 'Minecraft launcher', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                               ItemsSource="{x:Bind Controller.Launchers}" SelectedItem="{x:Bind Controller.SelectedLauncher, Mode=OneWay}"
                                               MaxDropDownHeight="248" SelectionChanged="SelectLauncher"
                                               IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}">
@@ -346,17 +390,17 @@
                                         </ComboBox.ItemTemplate>
                                     </ComboBox>
                                     <StackPanel Spacing="4">
-                                        <TextBlock Text="Исполняемый файл" />
+                                        <TextBlock Text="{x:Bind Controller.L('Исполняемый файл', 'Executable', Controller.Language), Mode=OneWay}" />
                                         <local:LocationLink x:Name="LauncherPathLink"
                                                             Location="{x:Bind Controller.SelectedLauncher.ExecutablePath, Mode=OneWay}"
-                                                            AutomationProperties.Name="Путь к лаунчеру" Visibility="Collapsed" />
-                                        <TextBlock x:Name="LauncherPathEmpty" Text="Лаунчер не выбран"
+                                                            AutomationProperties.Name="{x:Bind Controller.L('Путь к лаунчеру', 'Launcher path', Controller.Language), Mode=OneWay}" Visibility="Collapsed" />
+                                        <TextBlock x:Name="LauncherPathEmpty" Text="{x:Bind Controller.L('Лаунчер не выбран', 'No launcher selected', Controller.Language), Mode=OneWay}"
                                                    Style="{StaticResource SecondaryText}" />
                                     </StackPanel>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button Content="Найти лаунчеры" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="DiscoverLaunchers" />
-                                        <Button Content="Выбрать EXE…" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="ChooseLauncher" />
-                                        <Button Content="Сбросить" Style="{StaticResource SubtleButtonStyle}"
+                                        <Button Content="{x:Bind Controller.L('Найти лаунчеры', 'Find launchers', Controller.Language), Mode=OneWay}" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="DiscoverLaunchers" />
+                                        <Button Content="{x:Bind Controller.L('Выбрать EXE…', 'Choose EXE…', Controller.Language), Mode=OneWay}" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="ChooseLauncher" />
+                                        <Button Content="{x:Bind Controller.L('Сбросить', 'Reset', Controller.Language), Mode=OneWay}" Style="{StaticResource SubtleButtonStyle}"
                                                 IsEnabled="{x:Bind Controller.CanClearLauncher, Mode=OneWay}" Click="ClearLauncher" />
                                     </StackPanel>
                                 </StackPanel>
@@ -372,14 +416,17 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="1.1*" />
                                         </Grid.ColumnDefinitions>
-                                        <ComboBox x:Name="JavaVendor" Header="Вендор" PlaceholderText="Вендор"
-                                                  AutomationProperties.Name="Вендор" HorizontalAlignment="Stretch"
+                                        <ComboBox x:Name="JavaVendor" Header="{x:Bind Controller.L('Вендор', 'Vendor', Controller.Language), Mode=OneWay}"
+                                                  PlaceholderText="{x:Bind Controller.L('Вендор', 'Vendor', Controller.Language), Mode=OneWay}"
+                                                  AutomationProperties.Name="{x:Bind Controller.L('Вендор', 'Vendor', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                                   MaxDropDownHeight="272" SelectionChanged="SelectJavaVendor" />
-                                        <ComboBox x:Name="JavaMajor" Grid.Column="1" Header="Версия Java" PlaceholderText="Версия"
-                                                  AutomationProperties.Name="Версия Java" HorizontalAlignment="Stretch"
+                                        <ComboBox x:Name="JavaMajor" Grid.Column="1" Header="{x:Bind Controller.L('Версия Java', 'Java version', Controller.Language), Mode=OneWay}"
+                                                  PlaceholderText="{x:Bind Controller.L('Версия', 'Version', Controller.Language), Mode=OneWay}"
+                                                  AutomationProperties.Name="{x:Bind Controller.L('Версия Java', 'Java version', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                                   MaxDropDownHeight="272" SelectionChanged="SelectJavaMajor" />
-                                        <ComboBox x:Name="JavaExact" Grid.Column="2" Header="Точная версия" PlaceholderText="Версия"
-                                                  AutomationProperties.Name="Точная версия" HorizontalAlignment="Stretch"
+                                        <ComboBox x:Name="JavaExact" Grid.Column="2" Header="{x:Bind Controller.L('Точная версия', 'Exact version', Controller.Language), Mode=OneWay}"
+                                                  PlaceholderText="{x:Bind Controller.L('Версия', 'Version', Controller.Language), Mode=OneWay}"
+                                                  AutomationProperties.Name="{x:Bind Controller.L('Точная версия', 'Exact version', Controller.Language), Mode=OneWay}" HorizontalAlignment="Stretch"
                                                   MaxDropDownHeight="272" SelectionChanged="SelectJavaExact">
                                             <ComboBox.ItemTemplate>
                                                 <DataTemplate x:DataType="local:JavaRelease">
@@ -388,16 +435,16 @@
                                             </ComboBox.ItemTemplate>
                                         </ComboBox>
                                     </Grid>
-                                    <Button Content="Установить" IsEnabled="{x:Bind Controller.CanInstallJava, Mode=OneWay}"
-                                            AutomationProperties.Name="Установить выбранную Java" Click="InstallJava" />
+                                    <Button Content="{x:Bind Controller.L('Установить', 'Install', Controller.Language), Mode=OneWay}" IsEnabled="{x:Bind Controller.CanInstallJava, Mode=OneWay}"
+                                            AutomationProperties.Name="{x:Bind Controller.L('Установить выбранную Java', 'Install selected Java', Controller.Language), Mode=OneWay}" Click="InstallJava" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="10">
-                                    <TextBlock Text="Установленные Java" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Установленные Java', 'Installed Java', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <TextBlock x:Name="InstalledJavaMessage" Style="{StaticResource SecondaryText}"
                                                Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
-                                    <ItemsControl ItemsSource="{x:Bind Controller.InstalledJavaRuntimes}">
+                                    <ItemsControl x:Name="InstalledJavaList" ItemsSource="{x:Bind Controller.InstalledJavaRuntimes}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="local:InstalledJava">
                                                 <Border BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
@@ -414,8 +461,7 @@
                                                             <TextBlock Grid.Column="2" Text="{x:Bind Architecture}"
                                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                         </Grid>
-                                                        <local:LocationLink Location="{x:Bind ExecutablePath}"
-                                                                            AutomationProperties.Name="Путь к Java" />
+                                                        <local:LocationLink Location="{x:Bind ExecutablePath}" />
                                                     </StackPanel>
                                                 </Border>
                                             </DataTemplate>
@@ -426,13 +472,13 @@
                         </StackPanel>
 
                         <StackPanel x:Name="UpdatesPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Обновления MediaChat" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Обновления MediaChat', 'MediaChat Updates', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="{x:Bind Controller.AppVersion, Mode=OneWay}" Style="{StaticResource SecondaryText}" />
                                     <CheckBox x:Name="AutomaticApp" IsChecked="{x:Bind Controller.AutomaticAppUpdates, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.CanToggleAutomaticApp, Mode=OneWay}" Click="SetAutomaticApp">
-                                        <TextBlock Text="Устанавливать обновления MediaChat автоматически" TextWrapping="Wrap" />
+                                        <TextBlock Text="{x:Bind Controller.L('Устанавливать обновления MediaChat автоматически', 'Install MediaChat updates automatically', Controller.Language), Mode=OneWay}" TextWrapping="Wrap" />
                                     </CheckBox>
                                     <Button x:Name="AppUpdateAction" Content="{x:Bind Controller.AppUpdateActionLabel, Mode=OneWay}"
                                             IsEnabled="{x:Bind Controller.CanUpdateApp, Mode=OneWay}" Click="CheckAppUpdate" />
@@ -440,20 +486,20 @@
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="Запуск Windows" Style="{StaticResource SectionHeading}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Запуск Windows', 'Windows startup', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <CheckBox x:Name="BackgroundService" IsChecked="{x:Bind Controller.BackgroundServiceEnabled, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.CanConfigureBackgroundService, Mode=OneWay}"
-                                              Click="SetBackgroundService" Content="Фоновая служба Windows" />
-                                    <TextBlock Text="Готовит обновления до входа в Windows. После закрытия окна приложение остается в трее."
+                                              Click="SetBackgroundService" Content="{x:Bind Controller.L('Фоновая служба Windows', 'Windows background service', Controller.Language), Mode=OneWay}" />
+                                    <TextBlock Text="{x:Bind Controller.L('Готовит обновления до входа в Windows. После закрытия окна приложение остается в трее.', 'Prepares updates before Windows sign-in. Closing the window leaves the app in the system tray.', Controller.Language), Mode=OneWay}"
                                                Style="{StaticResource SecondaryText}" />
-                                    <local:LocationLink Location="{x:Bind Controller.ApplicationLocation}"
-                                                        AutomationProperties.Name="Путь к приложению" />
+                                    <local:LocationLink x:Name="ApplicationPathLink" Location="{x:Bind Controller.ApplicationLocation}"
+                                                        AutomationProperties.Name="{x:Bind Controller.L('Путь к приложению', 'Application path', Controller.Language), Mode=OneWay}" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>
 
                         <StackPanel x:Name="DiagnosticsPane" Spacing="16" Visibility="Collapsed">
-                            <TextBlock Text="Диагностика" Style="{StaticResource Heading}" />
+                            <TextBlock Text="{x:Bind Controller.L('Диагностика', 'Diagnostics', Controller.Language), Mode=OneWay}" Style="{StaticResource Heading}" />
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="12">
                                     <TextBlock Text="Simple Voice Chat" Style="{StaticResource SectionHeading}" />
@@ -462,17 +508,17 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="108" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="VoiceHost" Header="Сервер" />
-                                        <NumberBox x:Name="VoicePort" Grid.Column="1" Header="Порт UDP"
+                                        <TextBox x:Name="VoiceHost" Header="{x:Bind Controller.L('Сервер', 'Server', Controller.Language), Mode=OneWay}" />
+                                        <NumberBox x:Name="VoicePort" Grid.Column="1" Header="{x:Bind Controller.L('Порт UDP', 'UDP port', Controller.Language), Mode=OneWay}"
                                                    Value="24454" Minimum="1" Maximum="65535" />
                                     </Grid>
-                                    <Button Content="Проверить UDP" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="TestVoiceChat" />
+                                    <Button Content="{x:Bind Controller.L('Проверить UDP', 'Test UDP', Controller.Language), Mode=OneWay}" IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="TestVoiceChat" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource CardSurface}">
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="Журнал Minecraft" Style="{StaticResource SectionHeading}" />
-                                    <Button x:Name="SendDiagnosticLogButton" Content="Проверить запрос на журнал" Click="SendDiagnosticLog" />
+                                    <TextBlock Text="{x:Bind Controller.L('Журнал Minecraft', 'Minecraft log', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
+                                    <Button x:Name="SendDiagnosticLogButton" Content="{x:Bind Controller.L('Проверить запрос на журнал', 'Check log request', Controller.Language), Mode=OneWay}" Click="SendDiagnosticLog" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -495,7 +541,7 @@
                             <ProgressBar x:Name="OperationProgressBar" Minimum="0" Maximum="100"
                                          HorizontalAlignment="Stretch" Visibility="Collapsed" />
                         </StackPanel>
-                        <Button x:Name="CancelOperation" Grid.Column="2" Content="Отменить"
+                        <Button x:Name="CancelOperation" Grid.Column="2" Content="{x:Bind Controller.L('Отменить', 'Cancel', Controller.Language), Mode=OneWay}"
                                 VerticalAlignment="Center" Click="Cancel" />
                     </Grid>
                 </Border>

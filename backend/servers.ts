@@ -263,6 +263,9 @@ export type ServerSettings={
   maintenance:boolean
 }
 
+type TabSettings={tabHeader:string,tabFooter:string,tabMetricsFormat:string|null}
+const DEFAULT_TAB_SETTINGS:TabSettings={tabHeader:'',tabFooter:'',tabMetricsFormat:null}
+
 export type ServerRow={
   id:string
   name:string
@@ -310,7 +313,7 @@ export type AdminServerView=PublicServerView&{
   activeSessionsCount:number
   createdAt:string
   updatedAt:string
-  settings:ServerSettings
+  settings:ServerSettings&TabSettings
 }
 
 export const MAX_HEARTBEAT_STALE_MS=300_000
@@ -383,6 +386,41 @@ function settingsOf(row:ServerRow):ServerSettings{
   }
 }
 
+function tabSettingsOf(s:Store,id:string){
+  return s.one<TabSettings>('SELECT tabHeader,tabFooter,tabMetricsFormat FROM server_tab_settings WHERE serverId=?',id)??DEFAULT_TAB_SETTINGS
+}
+
+function parseTabSettings(raw:Record<string,unknown>):Partial<TabSettings>{
+  const parsed:Partial<TabSettings>={}
+  for(const key of ['tabHeader','tabFooter'] as const){
+    const text=raw[key]
+    if(text===undefined)continue
+    check(typeof text==='string'&&!/[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(text),'Заголовок и нижний текст TAB могут содержать только текст и переносы строк.')
+    const normalized=text.replace(/\r\n?/g,'\n')
+    check(normalized.length<=512&&normalized.split('\n').length<=8,'Заголовок и нижний текст TAB могут содержать до 512 символов и 8 строк.')
+    parsed[key]=normalized
+  }
+  const format=raw.tabMetricsFormat
+  if(format!==undefined){
+    check(format===null||typeof format==='string'&&format.length<=240&&!/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(format),
+      'Формат метрик TAB может содержать до 240 символов в одной строке.')
+    if(format!==null){
+      check(!/[{}]/.test(format.replace(/\{(?:tps|mspt|used|allocated)\}/g,'')),
+        'В строке метрик можно использовать {tps}, {mspt}, {used} и {allocated}.')
+    }
+    parsed.tabMetricsFormat=format
+  }
+  return parsed
+}
+
+function saveTabSettings(s:Store,id:string,settings:Partial<TabSettings>){
+  const columns=Object.keys(settings) as Array<keyof TabSettings>
+  if(!columns.length)return
+  s.run(`INSERT INTO server_tab_settings(serverId,${columns.join(',')}) VALUES(?,${columns.map(()=>'?').join(',')})
+    ON CONFLICT(serverId) DO UPDATE SET ${columns.map(key=>`${key}=excluded.${key}`).join(',')}`,
+    id,...columns.map(key=>settings[key]??null))
+}
+
 function toPublicView(row:ServerRow,atMs=Date.now()):PublicServerView{
   const isOnline=isServerOnline(row,atMs)
   return {
@@ -417,7 +455,7 @@ function toAdminView(s:Store,row:ServerRow,atMs=Date.now()):AdminServerView{
     activeSessionsCount:activeSessions,
     createdAt:row.createdAt,
     updatedAt:row.updatedAt,
-    settings:settingsOf(row),
+    settings:{...settingsOf(row),...tabSettingsOf(s,row.id)},
   }
 }
 
@@ -506,6 +544,12 @@ export function servers(s:Store,route:Routes){
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS server_tab_settings(
+      serverId TEXT PRIMARY KEY REFERENCES game_servers(id) ON DELETE CASCADE,
+      tabHeader TEXT NOT NULL DEFAULT '',
+      tabFooter TEXT NOT NULL DEFAULT '',
+      tabMetricsFormat TEXT
+    );
     CREATE TABLE IF NOT EXISTS server_presence(
       serverId TEXT NOT NULL REFERENCES game_servers(id) ON DELETE CASCADE,
       userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -590,6 +634,7 @@ export function servers(s:Store,route:Routes){
     const enabled=parseBool(b.enabled,existing?Boolean(existing.enabled):true)
     const sortOrder=parseIntRange(b.sortOrder,-1000,10000,existing?Number(existing.sortOrder):0,'Неверный порядок сортировки.')
     const inputSettings=(b.settings&&typeof b.settings==='object'&&!Array.isArray(b.settings)?b.settings:b) as Record<string,unknown>
+    const tabSettings=parseTabSettings(inputSettings)
     const motd=parseOptionalStr(inputSettings.motd,160,existing?.motd??'')
     const maxPlayers=parseIntRange(inputSettings.maxPlayers,1,1000,existing?Number(existing.maxPlayers):20,'Максимум игроков должен быть от 1 до 1000.')
     const heartbeatIntervalSec=parseIntRange(inputSettings.heartbeatIntervalSec,5,120,existing?Number(existing.heartbeatIntervalSec):15,'Интервал сигнала должен быть от 5 до 120 секунд.')
@@ -611,6 +656,7 @@ export function servers(s:Store,route:Routes){
         id,name,address,description,enabled?1:0,sortOrder,motd,maxPlayers,heartbeatIntervalSec,
         trackStats?1:0,trackAchievements?1:0,publicVisible?1:0,maintenance?1:0,stamp,stamp
       )
+      saveTabSettings(s,id,tabSettings)
       if(!enabled&&existing?.enabled){
         closeActiveSessionsForServer(s,id,atMs,sessionCapSec(heartbeatIntervalSec))
         s.run('UPDATE game_servers SET lastHeartbeat=0,onlineCount=0 WHERE id=?',id)
@@ -624,9 +670,10 @@ export function servers(s:Store,route:Routes){
   route('POST','/api/admin/servers/:id/settings',async(req,{id:rawId})=>{
     const me=requireOwner(s,req)
     const id=parseServerId(rawId)
+    const b=await json(req,8192)
     const existing=s.one<ServerRow>('SELECT * FROM game_servers WHERE id=?',id)
     check(existing,'Сервер не найден.',404)
-    const b=await json(req,8192)
+    const tabSettings=parseTabSettings(b)
     const motd=parseOptionalStr(b.motd,160,existing.motd)
     const maxPlayers=parseIntRange(b.maxPlayers,1,1000,Number(existing.maxPlayers),'Максимум игроков должен быть от 1 до 1000.')
     const heartbeatIntervalSec=parseIntRange(b.heartbeatIntervalSec,5,120,Number(existing.heartbeatIntervalSec),'Интервал сигнала должен быть от 5 до 120 секунд.')
@@ -639,6 +686,7 @@ export function servers(s:Store,route:Routes){
         `UPDATE game_servers SET motd=?,maxPlayers=?,heartbeatIntervalSec=?,trackStats=?,trackAchievements=?,publicVisible=?,maintenance=?,updatedAt=? WHERE id=?`,
         motd,maxPlayers,heartbeatIntervalSec,trackStats?1:0,trackAchievements?1:0,publicVisible?1:0,maintenance?1:0,now(),id
       )
+      saveTabSettings(s,id,tabSettings)
       s.audit(me.id,'server.settings',id)
       return s.one<ServerRow>('SELECT * FROM game_servers WHERE id=?',id)!
     })
@@ -882,6 +930,15 @@ export function servers(s:Store,route:Routes){
       enabled:Boolean(row.enabled),
       settings:settingsOf(row),
     }
+  })
+
+  route('GET','/api/game/servers/:id/tab',(req,{id:rawId})=>{
+    requireServer(s,req)
+    const id=parseServerId(rawId)
+    const row=s.one<{enabled:number}>('SELECT enabled FROM game_servers WHERE id=?',id)
+    check(row,'Сервер не зарегистрирован.',404)
+    check(row.enabled,'Сервер отключен.',403)
+    return tabSettingsOf(s,id)
   })
 
   route('POST','/api/game/servers/heartbeat',async req=>{

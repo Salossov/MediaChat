@@ -20,18 +20,23 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientChatEvent;
 import net.neoforged.neoforge.client.event.ClientChatReceivedEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
+import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 
 @EventBusSubscriber(modid = "mediachat", value = Dist.CLIENT)
@@ -39,6 +44,9 @@ public final class ClientEvents {
     interface ChatListener {
         void onChatInvalidated(String channelId, String action);
         void onResync();
+        default void onProfileInvalidated(String userId) {
+            onResync();
+        }
     }
 
     private static final String EVENTS_PATH = "/api/game/events";
@@ -98,20 +106,62 @@ public final class ClientEvents {
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         resetSession(null, null);
+        PreviewKeys.clearChatSwitch();
         ChatConnectionStatus.reset();
         ChatVanillaBridge.clear();
+        ChatNameStyle.clear();
         Minecraft.getInstance().execute(ChatImageCache::clear);
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onSystemChat(ClientChatReceivedEvent.System event) {
-        ChatVanillaBridge.onSystemChat(event);
-        if (!event.isOverlay()) ChatHud.onVanillaMessage(Minecraft.getInstance());
+        if (!event.isOverlay()) {
+            ChatVanillaBridge.markNativeSource(event.getMessage(), ChatVanillaBridge.NativeSource.SERVER);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void onDisguisedChat(ClientChatReceivedEvent event) {
+        if (event.getClass() == ClientChatReceivedEvent.class) {
+            ChatVanillaBridge.markNativeSource(event.getMessage(), ChatVanillaBridge.NativeSource.SERVER);
+        }
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onPlayerChat(ClientChatReceivedEvent.Player event) {
-        ChatHud.onVanillaMessage(Minecraft.getInstance());
+        var client = Minecraft.getInstance();
+        event.setMessage(ChatNameStyle.decorateNativeMessage(client, event.getSender(), event.getMessage()));
+        ChatVanillaBridge.markNativeSource(event.getMessage(), ChatVanillaBridge.NativeSource.PLAYER);
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void sendVanillaChat(ClientChatEvent event) {
+        var session = ChatNetwork.sessionStamp();
+        String text = event.getMessage().strip();
+        if (event.isCanceled() || !session.valid() || text.isEmpty() || text.startsWith("/")) return;
+        event.setCanceled(true);
+        sendVanillaChat(Minecraft.getInstance(), session, text, UUID.randomUUID().toString(), 2);
+    }
+
+    private static void sendVanillaChat(Minecraft client, ChatNetwork.SessionStamp session, String text,
+                                        String clientId, int retriesLeft) {
+        if (!session.equals(ChatNetwork.sessionStamp())) return;
+        ChatNetwork.send("current-server", clientId, text, null).whenComplete((result, error) -> client.execute(() -> {
+            if (!session.equals(ChatNetwork.sessionStamp())) return;
+            if (error == null && result != null && result.get("message") instanceof JsonObject message) {
+                ChatHud.observe(client, message.get("channelId").getAsString(), "server", message);
+                return;
+            }
+            int status = ChatNetwork.statusCode(error);
+            if (status == 409 && retriesLeft > 0) {
+                CompletableFuture.delayedExecutor(1500, TimeUnit.MILLISECONDS, client)
+                        .execute(() -> sendVanillaChat(client, session, text, clientId, retriesLeft - 1));
+                return;
+            }
+            String key = status == 409
+                    ? "mediachat.chat.server_unavailable" : "mediachat.chat.send_failed";
+            client.gui.getChat().addMessage(Component.translatable(key));
+        }));
     }
 
     @SubscribeEvent
@@ -127,8 +177,16 @@ public final class ClientEvents {
     public static void renderChatHud(RenderGuiLayerEvent.Post event) {
         if (VanillaGuiLayers.CHAT.equals(event.getName())) {
             Minecraft mc = Minecraft.getInstance();
-            ChatHud.render(mc, event.getGuiGraphics());
             ChatHud.renderHudNotifications(mc, event.getGuiGraphics());
+        }
+    }
+
+    @SubscribeEvent
+    public static void renderVanillaPlayerTooltip(ScreenEvent.Render.Post event) {
+        if (!(event.getScreen() instanceof ChatScreen) || !GameSession.connectedToNetwork()) return;
+        var chat = Minecraft.getInstance().gui.getChat();
+        if (chat instanceof ChatVanillaBridge.NativeChatLayout layout) {
+            layout.mediachat$drawPlayerTooltip(event.getGuiGraphics(), event.getMouseX(), event.getMouseY());
         }
     }
 
@@ -154,6 +212,7 @@ public final class ClientEvents {
             active = true;
             nextConnectAtMs = 0L;
         }
+        ChatNameStyle.refreshOnConnect(mc, isConnected());
 
         long now = System.currentTimeMillis();
         if (connected && now - lastActivityAtMs > STALE_STREAM_MS) {
@@ -170,6 +229,7 @@ public final class ClientEvents {
 
     private static void resetSession(ClientPacketListener connection, String token) {
         ChatHud.clear();
+        ChatNameStyle.clear();
         active = false;
         connected = false;
         connecting = false;
@@ -322,16 +382,28 @@ public final class ClientEvents {
                             && payload.get("resync").getAsBoolean();
                     if (resync) {
                         LooksSync.onEventsResync();
+                        ChatNameStyle.onResync(mc);
                         ChatListener listener = chatListener;
                         if (listener != null) listener.onResync();
                     }
                 }
                 case "look" -> handleLook(payload);
                 case "chat" -> handleChat(payload);
+                case "profile" -> handleProfile(mc, payload);
                 default -> {
                 }
             }
         });
+    }
+
+    private static void handleProfile(Minecraft mc, JsonObject payload) {
+        String userId = optionalBoundedString(payload.get("userId"), MAX_ID_LENGTH);
+        ChatPlayerTooltip.invalidate(userId);
+        ChatNameStyle.onProfileInvalidated(mc, userId);
+        ChatListener listener = chatListener;
+        if (listener != null) {
+            listener.onProfileInvalidated(userId);
+        }
     }
 
     private static void handleLook(JsonObject payload) {
@@ -356,6 +428,7 @@ public final class ClientEvents {
                 && payload.get("self").isJsonPrimitive()
                 && payload.get("self").getAsBoolean();
         LooksSync.onLookInvalidated(profileId, revision, self);
+        ChatNameStyle.onLookInvalidated();
     }
 
     private static void handleChat(JsonObject payload) {
@@ -363,10 +436,14 @@ public final class ClientEvents {
         String action = optionalBoundedString(payload.get("action"), 32);
         String channelKind = optionalBoundedString(payload.get("channelKind"), 16);
         if (channelId == null) return;
+        String resolvedAction = action == null ? "message" : action;
+        if ("channel".equals(resolvedAction) || "resync".equals(resolvedAction)) {
+            ChatNameStyle.invalidateAndRefresh(Minecraft.getInstance());
+        }
         ChatListener listener = chatListener;
         if (listener != null) {
-            listener.onChatInvalidated(channelId, action == null ? "message" : action);
-        } else if (action == null || action.equals("message")) {
+            listener.onChatInvalidated(channelId, resolvedAction);
+        } else if (resolvedAction.equals("message")) {
             ChatHud.fetchRecent(Minecraft.getInstance(), channelId, channelKind == null ? "" : channelKind);
         }
     }

@@ -53,9 +53,36 @@ export function cooldownNextAt(changedAt:string|null|undefined,cooldownMs:number
 export function avatarUrl(id:string,present:boolean|number,revision:number):string|null{
   return present?'/api/looks/'+encodeURIComponent(id)+'/avatar?v='+Number(revision):null
 }
-export type Role={id:string,name:string,color:string,position:number,allow:string[],deny:string[],system:boolean}
+export type RoleColorStop={color:string,position:number}
+export type Role={id:string,name:string,color:string,gradientStops:RoleColorStop[]|null,position:number,allow:string[],deny:string[],system:boolean}
+export const roleColorPattern=/^#[0-9a-f]{6}$/i
+export function validRoleGradient(raw:unknown):raw is RoleColorStop[]{
+  if(!Array.isArray(raw)||raw.length<2||raw.length>7)return false
+  let previous=-1
+  for(const stop of raw){
+    if(!stop||typeof stop!=='object'||typeof stop.color!=='string'||!roleColorPattern.test(stop.color)
+      ||!Number.isInteger(stop.position)||stop.position<=previous||stop.position>100)return false
+    previous=stop.position
+  }
+  return raw[0].position===0&&previous===100
+}
+export function storedRoleGradient(color:unknown,stops:unknown,legacyEnd:unknown):RoleColorStop[]|null{
+  if(typeof stops==='string'&&stops){
+    try{
+      const parsed:unknown=JSON.parse(stops)
+      if(validRoleGradient(parsed))return parsed
+    }catch{}
+  }
+  return typeof color==='string'&&roleColorPattern.test(color)&&typeof legacyEnd==='string'&&roleColorPattern.test(legacyEnd)
+    ?[{color,position:0},{color:legacyEnd,position:100}]:null
+}
+export function chatRoleColors(color:unknown,gradientStops?:RoleColorStop[]|null):RoleColorStop[]{
+  return gradientStops??(typeof color==='string'&&roleColorPattern.test(color)?[{color,position:0}]:[])
+}
+export type ChatNameStyle='minecraft'|'display'
+export const normalizeChatNameStyle=(raw:unknown):ChatNameStyle=>raw==='display'?'display':'minecraft'
 export type LookState={skin:string|null,cape:string|null,wings:string|null,thin:boolean}
-export type User={id:string,name:string,handle:string,minecraftName:string,minecraftNameLocked:boolean,minecraftNameNextAt:string|null,displayNameNextAt:string|null,avatarUrl:string|null,email:string,linked:boolean,quota:number,used:number,isOwner:boolean,roleIds:string[],permissions:string[],look:LookState,officialLook?:LookState,effectiveLook?:LookState}
+export type User={id:string,name:string,handle:string,minecraftName:string,minecraftNameLocked:boolean,minecraftNameNextAt:string|null,displayNameNextAt:string|null,chatNameStyle:ChatNameStyle,nameColors:RoleColorStop[],avatarUrl:string|null,email:string,linked:boolean,quota:number,used:number,isOwner:boolean,roleIds:string[],permissions:string[],look:LookState,officialLook?:LookState,effectiveLook?:LookState}
 export type Session={hash:string,userId:string,kind:string}
 export type Config={
   dir:string,origin:string,serverKey:string,mods:string,exe:string,newWorld?:boolean
@@ -89,6 +116,7 @@ export class Store{
     this.db.exec(readFileSync(join(import.meta.dir,'schema.sql'),'utf8'))
     if(driver==='postgres')this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_name_nocase ON users(lower(name)); CREATE UNIQUE INDEX IF NOT EXISTS users_email_nocase ON users(lower(email)); CREATE UNIQUE INDEX IF NOT EXISTS roles_name_nocase ON roles(lower(name));')
     const columnsOf=(table:string)=>this.all<{name:string}>(driver==='postgres'?`SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='${table.toLowerCase()}'`:'PRAGMA table_info('+table+')').map(column=>column.name)
+    if(!columnsOf('role_gradients').includes('gradientStops'))this.db.exec('ALTER TABLE role_gradients ADD COLUMN gradientStops TEXT')
     const fileColumns=columnsOf('files')
     for(const [name,definition] of [['parentId','TEXT'],['starred','INTEGER NOT NULL DEFAULT 0'],['trashedAt','TEXT'],['shareName','TEXT']] as const)
       if(!fileColumns.includes(name))this.db.exec('ALTER TABLE files ADD COLUMN '+name+' '+definition)
@@ -105,7 +133,8 @@ export class Store{
       ['officialSkin','BLOB'],
       ['officialCape','BLOB'],
       ['officialWings','BLOB'],
-      ['officialThin','INTEGER NOT NULL DEFAULT 0']
+      ['officialThin','INTEGER NOT NULL DEFAULT 0'],
+      ['chatNameStyle',"TEXT NOT NULL DEFAULT 'minecraft' CHECK(chatNameStyle IN ('minecraft','display'))"]
     ] as const)
       if(!userColumns.includes(name))this.db.exec('ALTER TABLE users ADD COLUMN '+name+' '+definition)
     const regColumns=columnsOf('registrations')
@@ -157,9 +186,10 @@ export class Store{
     this.run('INSERT INTO audit(actor,operation,target,createdAt) VALUES(?,?,?,?)',actor,operation,target,now())
   }
   roles(){
-    type Row=Omit<Role,'allow'|'deny'|'system'>&{allow:string,deny:string,system:number}
-    return this.all<Row>("SELECT * FROM roles WHERE id<>'owner' ORDER BY position DESC,name").map((r):Role=>({
-      ...r,system:!!r.system,allow:JSON.parse(r.allow),deny:JSON.parse(r.deny)
+    type Row=Omit<Role,'allow'|'deny'|'system'|'gradientStops'>&{allow:string,deny:string,system:number,gradientStops:string|null,gradientEnd:string|null}
+    return this.all<Row>(`SELECT r.*,g.gradientStops,g.gradientEnd FROM roles r LEFT JOIN role_gradients g ON g.roleId=r.id
+      WHERE r.id<>'owner' ORDER BY r.position DESC,r.name`).map(({gradientStops,gradientEnd,...r}):Role=>({
+      ...r,system:!!r.system,allow:JSON.parse(r.allow),deny:JSON.parse(r.deny),gradientStops:storedRoleGradient(r.color,gradientStops,gradientEnd)
     }))
   }
   user(id:string,roles=this.roles(),scope:'backend'|'game'='backend'):User{
@@ -168,6 +198,7 @@ export class Store{
       revision:number,thin:boolean|number,skin:boolean|number,cape:boolean|number,wings:boolean|number,
       identityKind:string|null,officialSkin:boolean|number,officialCape:boolean|number,officialWings:boolean|number,officialThin:boolean|number,
       minecraftName:string|null,minecraftNameChangedAt:string|null,displayNameChangedAt:string|null,
+      chatNameStyle:string|null,
       hasAvatar:boolean|number,avatarRevision:number
     }>(
       `SELECT u.name,u.email,u.quota,u.minecraft IS NOT NULL linked,u.revision,u.thin,
@@ -175,7 +206,7 @@ export class Store{
         i.kind identityKind,
         u.officialSkin IS NOT NULL officialSkin,u.officialCape IS NOT NULL officialCape,
         u.officialWings IS NOT NULL officialWings,u.officialThin,
-        u.minecraftName,u.minecraftNameChangedAt,u.displayNameChangedAt,
+        u.minecraftName,u.minecraftNameChangedAt,u.displayNameChangedAt,u.chatNameStyle,
         u.avatar IS NOT NULL hasAvatar,u.avatarRevision,
         EXISTS(SELECT 1 FROM instance_owners WHERE userId=u.id) isOwner,
         (SELECT coalesce(sum(size),0) FROM files WHERE ownerId=u.id) used
@@ -186,7 +217,9 @@ export class Store{
     const licensed=linked&&row.identityKind!=='guest'
     const handle=this.accountHandle(id,row.name)
     const roleIds=this.all<{roleId:string}>("SELECT roleId FROM membership WHERE userId=? AND roleId<>'owner'",id).map(r=>r.roleId)
-    const assigned=effective(roles.filter(r=>roleIds.includes(r.id)))
+    const assignedRoles=roles.filter(r=>roleIds.includes(r.id))
+    const assigned=effective(assignedRoles)
+    const nameRole=assignedRoles.filter(r=>!r.system).sort((a,b)=>b.position-a.position||(a.id<b.id?-1:a.id>b.id?1:0))[0]
     const allowed=isOwner&&scope==='backend'?permissions.filter(p=>p!=='game.join'||assigned.includes(p)):assigned
     const hasCustomSkin=!!row.skin,hasCustomCape=!!row.cape,hasCustomWings=!!row.wings
     const hasOfficialSkin=licensed&&!!row.officialSkin,hasOfficialCape=licensed&&!!row.officialCape,hasOfficialWings=licensed&&!!row.officialWings
@@ -210,6 +243,8 @@ export class Store{
       minecraftNameLocked:linked,
       minecraftNameNextAt:linked?null:cooldownNextAt(row.minecraftNameChangedAt,MINECRAFT_NAME_COOLDOWN_MS,atMs),
       displayNameNextAt:cooldownNextAt(row.displayNameChangedAt,DISPLAY_NAME_COOLDOWN_MS,atMs),
+      chatNameStyle:normalizeChatNameStyle(row.chatNameStyle),
+      nameColors:chatRoleColors(nameRole?.color,nameRole?.gradientStops),
       avatarUrl:avatarUrl(id,row.hasAvatar,row.avatarRevision),
       email:row.email,quota:row.quota,used:row.used,linked,isOwner,roleIds,
       permissions:allowed.filter(p=>!(p==='game.join'&&banned||p==='chat.send'&&restrictions.length)),

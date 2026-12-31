@@ -98,6 +98,7 @@ final class AccountPreview extends Screen {
                     || parseLookPath(customLook.getAsJsonObject().get("skin"), "skin") == null);
             signedIn = true;
             System.arraycopy(nextPaths, 0, lookPaths, 0, lookPaths.length);
+            ChatNameStyle.recordFromUserJson(user);
         }
 
         void clear() {

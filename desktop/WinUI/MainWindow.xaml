@@ -45,7 +45,8 @@
             </Grid>
             <Button x:Name="TitleSettings" Grid.Column="2" Margin="4,0,6,0" VerticalAlignment="Center"
                     Width="34" Height="32" Padding="0" Style="{StaticResource SubtleButtonStyle}"
-                    AutomationProperties.Name="Настройки" ToolTipService.ToolTip="Настройки"
+                    AutomationProperties.Name="{x:Bind Controller.L('Настройки','Settings',Controller.Language), Mode=OneWay}"
+                    ToolTipService.ToolTip="{x:Bind Controller.L('Настройки','Settings',Controller.Language), Mode=OneWay}"
                     IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="OpenSettings">
                 <FontIcon Glyph="&#xE713;" FontSize="16" />
             </Button>
@@ -53,7 +54,8 @@
 
         <Button x:Name="FallbackSettings" Grid.Row="1" Width="36" Height="36" Padding="0" Margin="0,8,12,0"
                 HorizontalAlignment="Right" VerticalAlignment="Top" Canvas.ZIndex="1"
-                AutomationProperties.Name="Настройки" ToolTipService.ToolTip="Настройки"
+                AutomationProperties.Name="{x:Bind Controller.L('Настройки','Settings',Controller.Language), Mode=OneWay}"
+                ToolTipService.ToolTip="{x:Bind Controller.L('Настройки','Settings',Controller.Language), Mode=OneWay}"
                 Style="{StaticResource SubtleButtonStyle}"
                 IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="OpenSettings">
             <FontIcon Glyph="&#xE713;" FontSize="16" />
@@ -68,11 +70,11 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="Address" Header="Сервер MediaChat" MaxLength="2048"
-                                     PlaceholderText="Домен или IP[:порт]" TextWrapping="NoWrap"
-                                     AutomationProperties.Name="Адрес сервера MediaChat"
+                            <TextBox x:Name="Address" Header="{x:Bind Controller.L('Сервер MediaChat','MediaChat server',Controller.Language), Mode=OneWay}" MaxLength="2048"
+                                     PlaceholderText="{x:Bind Controller.L('Домен или IP[:порт]','Domain or IP[:port]',Controller.Language), Mode=OneWay}" TextWrapping="NoWrap"
+                                     AutomationProperties.Name="{x:Bind Controller.L('Адрес сервера MediaChat','MediaChat server address',Controller.Language), Mode=OneWay}"
                                      TextChanged="AddressChanged" KeyDown="AddressKeyDown" />
-                            <Button x:Name="ApplyServer" Grid.Column="1" Content="Применить"
+                            <Button x:Name="ApplyServer" Grid.Column="1" Content="{x:Bind Controller.L('Применить','Apply',Controller.Language), Mode=OneWay}"
                                     IsEnabled="False" VerticalAlignment="Bottom" Click="ApplyAddress" />
                         </Grid>
                         <Grid x:Name="ConnectionFeedback" ColumnSpacing="8" Visibility="Collapsed">
@@ -86,13 +88,13 @@
                             <TextBlock x:Name="ConnectionState" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                        VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             <local:LocationLink x:Name="ServerLink" Grid.Column="2" VerticalAlignment="Center"
-                                                Visibility="Collapsed" AutomationProperties.Name="Открыть сервер MediaChat в браузере" />
+                                                Visibility="Collapsed" AutomationProperties.Name="{x:Bind Controller.L('Открыть сервер MediaChat в браузере','Open MediaChat in browser',Controller.Language), Mode=OneWay}" />
                         </Grid>
                         <TextBlock x:Name="AddressError" Visibility="Collapsed" TextWrapping="Wrap"
                                    Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Assertive" />
                     </StackPanel>
                     <Button x:Name="SignIn" Visibility="Collapsed" Height="44" FontSize="15" HorizontalAlignment="Stretch"
-                            Content="Войти в аккаунт" Style="{StaticResource AccentButtonStyle}"
+                            Content="{x:Bind Controller.L('Войти в аккаунт','Sign in',Controller.Language), Mode=OneWay}" Style="{StaticResource AccentButtonStyle}"
                             Background="{ThemeResource BrandBrush}" Foreground="{ThemeResource BrandTextBrush}"
                             IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" Click="Authenticate" />
                     <Grid x:Name="SignInFeedback" ColumnSpacing="8" Visibility="Collapsed">
@@ -104,29 +106,68 @@
                         <ProgressRing x:Name="LoginActivity" Width="16" Height="16" VerticalAlignment="Center" />
                         <TextBlock x:Name="StatusText" Grid.Column="1" TextWrapping="Wrap" VerticalAlignment="Center"
                                    AutomationProperties.LiveSetting="Polite" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <Button x:Name="CancelOperation" Grid.Column="2" Content="Отменить" Click="Cancel" />
+                        <Button x:Name="CancelOperation" Grid.Column="2" Content="{x:Bind Controller.L('Отменить','Cancel',Controller.Language), Mode=OneWay}" Click="Cancel" />
                     </Grid>
                 </StackPanel>
-                <Grid x:Name="AccountCard" Visibility="Collapsed" ColumnSpacing="12" Margin="0,4,0,0">
+                <Grid x:Name="AccountCard" Visibility="Collapsed" ColumnSpacing="14" RowSpacing="10" Margin="0,4,0,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="1.15*" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <PersonPicture Width="44" Height="44" VerticalAlignment="Center"
-                                   ProfilePicture="{x:Bind Controller.Avatar, Mode=OneWay}"
-                                   Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}" AutomationProperties.Name="Аватар" />
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                        <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontSize="16" FontWeight="SemiBold"
-                                   TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Controller.AccountName, Mode=OneWay}" />
-                        <TextBlock Text="{x:Bind Controller.BuildStatus, Mode=OneWay}"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"
-                                   AutomationProperties.LiveSetting="Polite" ToolTipService.ToolTip="{x:Bind Controller.BuildStatus, Mode=OneWay}" />
-                    </StackPanel>
-                    <TextBlock x:Name="GameRunningIndicator" Grid.Column="2" Text="Игра запущена"
-                               FontSize="12" VerticalAlignment="Center" TextWrapping="NoWrap" MaxLines="1"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <PersonPicture Width="42" Height="42" VerticalAlignment="Center"
+                                       ProfilePicture="{x:Bind Controller.Avatar, Mode=OneWay}"
+                                       Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}"
+                                       AutomationProperties.Name="{x:Bind Controller.L('Аватар MediaChat','MediaChat avatar',Controller.Language), Mode=OneWay}" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontSize="16" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Controller.AccountName, Mode=OneWay}" />
+                            <TextBlock Text="{x:Bind Controller.AccountHandle, Mode=OneWay}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="{x:Bind Controller.AccountHandle, Mode=OneWay}" />
+                        </StackPanel>
+                    </Grid>
+                    <Grid Grid.Column="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Border Width="42" Height="42" CornerRadius="5" VerticalAlignment="Center"
+                                Background="{ThemeResource ControlFillColorDefaultBrush}">
+                            <Grid>
+                                <FontIcon Glyph="&#xE77B;" FontSize="18" Visibility="{x:Bind Controller.MinecraftHeadPlaceholder, Mode=OneWay}"
+                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Image Width="40" Height="40" Source="{x:Bind Controller.MinecraftHead, Mode=OneWay}"
+                                       AutomationProperties.Name="{x:Bind Controller.L('Голова со скина Minecraft','Minecraft skin head',Controller.Language), Mode=OneWay}" />
+                            </Grid>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock Text="Minecraft" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Text="{x:Bind Controller.AccountMinecraftName, Mode=OneWay}" FontSize="15" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Controller.AccountMinecraftName, Mode=OneWay}" />
+                        </StackPanel>
+                    </Grid>
+                    <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="{x:Bind Controller.BuildStatus, Mode=OneWay}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite"
+                                   ToolTipService.ToolTip="{x:Bind Controller.BuildStatus, Mode=OneWay}" />
+                        <TextBlock x:Name="GameRunningIndicator" Grid.Column="1"
+                                   Text="{x:Bind Controller.L('Игра запущена','Game running',Controller.Language), Mode=OneWay}"
+                                   FontSize="12" VerticalAlignment="Center" TextWrapping="NoWrap" MaxLines="1"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                    </Grid>
                 </Grid>
                 <Button x:Name="PrimaryPlayAction" Content="{x:Bind Controller.PrimaryAction, Mode=OneWay}"
                         HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}" MinHeight="34"
@@ -134,15 +175,15 @@
                 <TextBlock x:Name="PrimaryPlayDetail" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
                            FontSize="12" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                 <StackPanel x:Name="UpdateFeedback" Visibility="Collapsed" Spacing="2">
-                    <TextBlock Text="Доступно обновление" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                    <TextBlock Text="{x:Bind Controller.L('Доступно обновление','Update available',Controller.Language), Mode=OneWay}" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
                     <StackPanel Orientation="Horizontal" Spacing="16">
-                        <HyperlinkButton x:Name="PackUpdateLink" Content="Сборка" Tag="build" Padding="0,3"
+                        <HyperlinkButton x:Name="PackUpdateLink" Content="{x:Bind Controller.L('Сборка','Modpack',Controller.Language), Mode=OneWay}" Tag="build" Padding="0,3"
                                          Foreground="{ThemeResource BrandBrush}" Click="OpenUpdateSettings"
                                          IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" />
-                        <HyperlinkButton x:Name="MediaChatUpdateLink" Content="Мод MediaChat" Tag="mediachat" Padding="0,3"
+                        <HyperlinkButton x:Name="MediaChatUpdateLink" Content="{x:Bind Controller.L('Мод MediaChat','MediaChat mod',Controller.Language), Mode=OneWay}" Tag="mediachat" Padding="0,3"
                                          Foreground="{ThemeResource BrandBrush}" Click="OpenUpdateSettings"
                                          IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" />
-                        <HyperlinkButton x:Name="AppUpdateLink" Content="Приложение" Tag="updates" Padding="0,3"
+                        <HyperlinkButton x:Name="AppUpdateLink" Content="{x:Bind Controller.L('Приложение','App',Controller.Language), Mode=OneWay}" Tag="updates" Padding="0,3"
                                          Foreground="{ThemeResource BrandBrush}" Click="OpenUpdateSettings"
                                          IsEnabled="{x:Bind Controller.IsReady, Mode=OneWay}" />
                     </StackPanel>
@@ -157,7 +198,7 @@
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                    AutomationProperties.LiveSetting="Polite" />
-                        <Button x:Name="CancelBackgroundOperation" Grid.Column="1" Content="Отменить"
+                        <Button x:Name="CancelBackgroundOperation" Grid.Column="1" Content="{x:Bind Controller.L('Отменить','Cancel',Controller.Language), Mode=OneWay}"
                                 Padding="8,2" FontSize="12" Click="Cancel" />
                     </Grid>
                     <TextBlock x:Name="OperationProgressDetail" FontSize="12"

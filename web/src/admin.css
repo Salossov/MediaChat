@@ -500,12 +500,102 @@
   height: 8px;
   flex: none;
   border-radius: 50%;
+  background: var(--adm-role-color, var(--adm-accent));
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
 }
 
 .admin-role-dot-large {
   width: 12px;
   height: 12px;
+}
+
+.adm-role-gradient {
+  display: grid;
+  gap: 8px;
+}
+
+.adm-role-gradient-bar {
+  height: 8px;
+  border: 1px solid var(--adm-line-strong);
+  border-radius: 999px;
+  background: var(--adm-role-color, var(--adm-accent));
+}
+
+.adm-role-gradient-stops,
+.adm-role-gradient-stop,
+.adm-role-gradient-position {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.adm-role-gradient-stops {
+  flex-wrap: wrap;
+}
+
+.adm-role-gradient-stop {
+  min-height: 34px;
+  padding: 3px 6px;
+  border: 1px solid var(--adm-line);
+  border-radius: var(--adm-radius-xs);
+  background: var(--adm-bg-sunken);
+}
+
+.adm-role-gradient-stop input[type="color"] {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.adm-role-gradient-position {
+  gap: 2px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-role-gradient-position input {
+  width: 4ch;
+  border: 1px solid var(--adm-line-strong);
+  border-radius: var(--adm-radius-xs);
+  background: var(--adm-surface-raised);
+  color: var(--adm-text);
+  font: inherit;
+  text-align: center;
+  appearance: textfield;
+}
+
+.adm-role-gradient-position input::-webkit-inner-spin-button {
+  appearance: none;
+}
+
+.adm-role-gradient-stop .admin-icon-button {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+}
+
+.adm-role-preview {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  color: var(--adm-text-2);
+  font-size: 13px;
+}
+
+.adm-role-preview-sample {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 8px 11px;
+  border: 1px solid var(--adm-line-strong);
+  border-radius: var(--adm-radius-sm);
+  background: #181818;
+  font-size: 14px;
 }
 
 /* Pixelated Minecraft Face Thumbnail */

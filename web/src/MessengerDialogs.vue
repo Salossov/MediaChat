@@ -5,11 +5,12 @@ import EntityPicker from './EntityPicker.vue'
 import MessengerAvatar from './MessengerAvatar.vue'
 import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'
-import type {
-  ChatGroupAccess,
-  ChatGroupDetails,
-  ChatGroupSummary,
-  ChatPlayer,
+import {
+  preferredChatName,
+  type ChatGroupAccess,
+  type ChatGroupDetails,
+  type ChatGroupSummary,
+  type ChatPlayer,
 } from './messengerApi'
 
 const site = useSite()
@@ -81,7 +82,7 @@ const lightboxName = ref('')
 
 const playerOptions = computed(() =>
   props.players.map(player => {
-    const nick = player.minecraftName || player.name
+    const nick = preferredChatName(player.name, player.minecraftName, player.chatNameStyle)
     const handle = player.handle ? `@${player.handle}` : ''
     const status = player.online
       ? (player.serverName ? site.t(`В игре: ${player.serverName}`, `In game: ${player.serverName}`) : site.t('В игре', 'In game'))
@@ -125,7 +126,7 @@ const inviteOptions = computed(() =>
 const selectedNewMembers = computed(() =>
   groupMemberIds.value.map(id => {
     const found = props.players.find(p => p.id === id)
-    return { id, label: found ? (found.minecraftName || found.name) : id }
+    return { id, label: found ? preferredChatName(found.name, found.minecraftName, found.chatNameStyle) : id }
   })
 )
 
@@ -347,13 +348,13 @@ defineExpose({
         <div v-for="player in filteredPlayers" :key="player.id" class="messenger-dialog-row">
           <div class="messenger-dialog-row-copy">
             <MessengerAvatar
-              :name="player.minecraftName || player.name"
+              :name="preferredChatName(player.name, player.minecraftName, player.chatNameStyle)"
               :avatar-url="player.avatarUrl"
               :skin-url="player.skinUrl"
               :size="32"
             />
             <div>
-              <strong>{{ player.minecraftName || player.name }}</strong>
+              <strong>{{ preferredChatName(player.name, player.minecraftName, player.chatNameStyle) }}</strong>
               <small>
                 <span v-if="player.handle">@{{ player.handle }}</span>
                 <span v-if="player.online" class="is-online">

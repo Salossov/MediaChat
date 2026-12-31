@@ -1,7 +1,22 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Plus, RefreshCw, Settings2, Trash2, X } from 'lucide-vue-next'
 import { errorText, get, post } from './api'
+import { useSite } from './store'
+
+const site = useSite()
+
+type TabMetricsMode = 'inherit' | 'off' | 'custom'
+const DEFAULT_TAB_METRICS = 'TPS {tps}, MSPT {mspt}, {used} / {allocated}'
+const MAX_TAB_TEXT_LENGTH = 512
+const MAX_TAB_TEXT_LINES = 8
+const MAX_TAB_METRICS_LENGTH = 240
+const TAB_METRIC_TOKENS = [
+  { token: '{tps}', ru: 'Тактов в секунду', en: 'Ticks per second', sample: '19.8' },
+  { token: '{mspt}', ru: 'Время такта', en: 'Time per tick', sample: '12.4' },
+  { token: '{used}', ru: 'Занятая память', en: 'Used memory', sample: '1856 MiB' },
+  { token: '{allocated}', ru: 'Выделенная память', en: 'Allocated memory', sample: '4096 MiB' },
+] as const
 
 type ServerSettings = {
   motd: string
@@ -11,6 +26,9 @@ type ServerSettings = {
   trackAchievements: boolean
   publicVisible: boolean
   maintenance: boolean
+  tabHeader?: string
+  tabFooter?: string
+  tabMetricsFormat?: string | null
 }
 
 type AdminServer = {
@@ -51,6 +69,10 @@ type ServerDraft = {
   trackAchievements: boolean
   publicVisible: boolean
   maintenance: boolean
+  tabHeader: string
+  tabFooter: string
+  tabMetricsMode: TabMetricsMode
+  tabMetricsFormat: string
 }
 
 const list = ref<AdminServer[]>([])
@@ -60,11 +82,20 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const draft = ref<ServerDraft | null>(null)
+const tabMetricsInput = ref<HTMLInputElement | null>(null)
 const confirmDeleteId = ref('')
 let pollTimer = 0
 
 const onlineServers = computed(() => list.value.filter(item => item.online).length)
 const totalPlayers = computed(() => list.value.reduce((sum, item) => sum + (item.online ? item.onlineCount : 0), 0))
+const tabPreview = computed(() => {
+  const current = draft.value
+  if (!current) return null
+  const format = current.tabMetricsMode === 'custom' ? current.tabMetricsFormat : ''
+  const metrics = TAB_METRIC_TOKENS.reduce((line, { token, sample }) => line.replaceAll(token, sample), format)
+  if (!current.tabHeader && !current.tabFooter && !metrics) return null
+  return { header: current.tabHeader, footer: [current.tabFooter, metrics].filter(Boolean).join('\n') }
+})
 
 function blankDraft(): ServerDraft {
   return {
@@ -82,11 +113,16 @@ function blankDraft(): ServerDraft {
     trackAchievements: true,
     publicVisible: true,
     maintenance: false,
+    tabHeader: '',
+    tabFooter: '',
+    tabMetricsMode: 'inherit',
+    tabMetricsFormat: DEFAULT_TAB_METRICS,
   }
 }
 
 function editServer(item: AdminServer) {
   error.value = ''
+  const metrics = item.settings.tabMetricsFormat
   draft.value = {
     isNew: false,
     id: item.id,
@@ -102,12 +138,30 @@ function editServer(item: AdminServer) {
     trackAchievements: item.settings.trackAchievements,
     publicVisible: item.settings.publicVisible,
     maintenance: item.settings.maintenance,
+    tabHeader: item.settings.tabHeader ?? '',
+    tabFooter: item.settings.tabFooter ?? '',
+    tabMetricsMode: metrics == null ? 'inherit' : metrics === '' ? 'off' : 'custom',
+    tabMetricsFormat: metrics || DEFAULT_TAB_METRICS,
   }
 }
 
 function startCreate() {
   error.value = ''
   draft.value = blankDraft()
+}
+
+async function insertTabMetric(token: string) {
+  const current = draft.value
+  const input = tabMetricsInput.value
+  if (!current || !input || current.tabMetricsMode !== 'custom') return
+  const start = input.selectionStart ?? current.tabMetricsFormat.length
+  const end = input.selectionEnd ?? start
+  if (current.tabMetricsFormat.length - (end - start) + token.length > MAX_TAB_METRICS_LENGTH) return
+  current.tabMetricsFormat = current.tabMetricsFormat.slice(0, start) + token + current.tabMetricsFormat.slice(end)
+  const caret = start + token.length
+  await nextTick()
+  input.focus()
+  input.setSelectionRange(caret, caret)
 }
 
 async function load(quiet = false, fromPoll = false) {
@@ -128,6 +182,15 @@ async function load(quiet = false, fromPoll = false) {
 
 async function save() {
   if (!draft.value || busy.value) return
+  if ([draft.value.tabHeader, draft.value.tabFooter].some(value => value.split('\n').length > MAX_TAB_TEXT_LINES)) {
+    error.value = site.t(`В заголовке и подвале может быть до ${MAX_TAB_TEXT_LINES} строк`, `The header and footer can each have up to ${MAX_TAB_TEXT_LINES} lines`)
+    return
+  }
+  if (draft.value.tabMetricsMode === 'custom' && !draft.value.tabMetricsFormat.trim()) {
+    error.value = site.t('Введите шаблон метрик', 'Enter a metrics template')
+    tabMetricsInput.value?.focus()
+    return
+  }
   busy.value = true
   error.value = ''
   notice.value = ''
@@ -148,6 +211,9 @@ async function save() {
         trackAchievements: current.trackAchievements,
         publicVisible: current.publicVisible,
         maintenance: current.maintenance,
+        tabHeader: current.tabHeader,
+        tabFooter: current.tabFooter,
+        tabMetricsFormat: current.tabMetricsMode === 'inherit' ? null : current.tabMetricsMode === 'off' ? '' : current.tabMetricsFormat.trim(),
       },
     }
     const res = await post<{ ok: true; server: AdminServer }>('/api/admin/servers', payload)
@@ -325,6 +391,50 @@ onBeforeUnmount(() => {
         <label class="admin-check"><input v-model="draft.trackAchievements" type="checkbox">Собирать достижения</label>
       </div>
 
+      <fieldset class="srv-tab-settings" :disabled="busy">
+        <legend>{{ site.t('Список игроков (TAB)', 'Player list (TAB)') }}</legend>
+        <div class="srv-form-grid">
+          <label class="admin-field">
+            {{ site.t('Заголовок', 'Header') }}
+            <textarea v-model="draft.tabHeader" rows="2" :maxlength="MAX_TAB_TEXT_LENGTH"></textarea>
+          </label>
+          <label class="admin-field">
+            {{ site.t('Подвал', 'Footer') }}
+            <textarea v-model="draft.tabFooter" rows="2" :maxlength="MAX_TAB_TEXT_LENGTH"></textarea>
+          </label>
+          <label class="admin-field srv-span-2">
+            {{ site.t('Метрики в подвале', 'Metrics in footer') }}
+            <select v-model="draft.tabMetricsMode">
+              <option value="inherit">{{ site.t('По настройке сервера', 'Use server settings') }}</option>
+              <option value="off">{{ site.t('Скрыть', 'Hide') }}</option>
+              <option value="custom">{{ site.t('Свой шаблон', 'Custom template') }}</option>
+            </select>
+          </label>
+          <div v-if="draft.tabMetricsMode === 'custom'" class="srv-tab-format srv-span-2">
+            <label class="admin-field">
+              {{ site.t('Шаблон метрик', 'Metrics template') }}
+              <input ref="tabMetricsInput" v-model="draft.tabMetricsFormat" type="text" :maxlength="MAX_TAB_METRICS_LENGTH" required>
+            </label>
+            <div class="srv-tab-tokens" role="group" :aria-label="site.t('Вставить метрику', 'Insert metric')">
+              <button v-for="metric in TAB_METRIC_TOKENS" :key="metric.token" class="admin-button admin-button-quiet admin-button-small"
+                type="button" :aria-label="site.t(`Вставить ${metric.ru.toLowerCase()}`, `Insert ${metric.en.toLowerCase()}`)"
+                :title="site.t(metric.ru, metric.en)" @click="insertTabMetric(metric.token)">
+                <code>{{ metric.token }}</code>
+              </button>
+            </div>
+            <p class="admin-hint">{{ site.t('Метрики обновляются каждые 15 секунд.', 'Metrics refresh every 15 seconds.') }}</p>
+          </div>
+          <div v-if="tabPreview" class="srv-tab-preview srv-span-2">
+            <span class="admin-hint">{{ site.t('Предпросмотр', 'Preview') }}</span>
+            <div class="srv-tab-preview-list">
+              <div v-if="tabPreview.header">{{ tabPreview.header }}</div>
+              <div class="srv-tab-preview-player">PlayerOne<span aria-hidden="true">20 ms</span></div>
+              <div v-if="tabPreview.footer">{{ tabPreview.footer }}</div>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+
       <div class="admin-editor-actions">
         <button class="admin-button admin-button-quiet admin-button-small" type="button" @click="draft = null">Отмена</button>
         <button class="admin-button admin-button-small" type="submit" :disabled="busy">Сохранить</button>
@@ -492,6 +602,71 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.srv-tab-settings {
+  min-width: 0;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--adm-line-strong);
+  border-radius: var(--adm-radius-sm);
+}
+
+.srv-tab-settings legend {
+  padding-inline: 5px;
+  color: var(--adm-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.srv-tab-settings textarea {
+  min-height: 60px;
+  resize: vertical;
+}
+
+.srv-tab-format,
+.srv-tab-preview {
+  display: grid;
+  gap: 7px;
+}
+
+.srv-tab-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.srv-tab-tokens button {
+  min-height: 28px;
+}
+
+.srv-tab-preview-list {
+  display: grid;
+  gap: 3px;
+  width: min(100%, 30rem);
+  padding: 8px;
+  background: #181818;
+  color: #fff;
+  border: 1px solid var(--adm-line-strong);
+  border-radius: var(--adm-radius-xs);
+  font-size: 12px;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.srv-tab-preview-player {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px;
+  background: #ffffff20;
+  text-align: left;
+}
+
+.srv-tab-preview-player span {
+  color: #b7d9c4;
 }
 
 .srv-list {

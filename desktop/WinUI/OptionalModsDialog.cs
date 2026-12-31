@@ -32,9 +32,9 @@ internal static class OptionalModsDialog
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
-            Title = "Необязательные моды",
-            PrimaryButtonText = "Применить",
-            CloseButtonText = "Отмена",
+            Title = DesktopUiText.Translate("Необязательные моды", "Optional mods"),
+            PrimaryButtonText = DesktopUiText.Translate("Применить", "Apply"),
+            CloseButtonText = DesktopUiText.Translate("Отмена", "Cancel"),
             DefaultButton = ContentDialogButton.Primary,
             Content = new StackPanel
             {
@@ -43,7 +43,9 @@ internal static class OptionalModsDialog
                 {
                     new TextBlock
                     {
-                        Text = "Выберите группу или отдельные моды. Обязательные зависимости включатся автоматически.",
+                        Text = DesktopUiText.Translate(
+                            "Выберите группу или отдельные моды. Обязательные зависимости включатся автоматически.",
+                            "Select a group or individual mods. Required dependencies are enabled automatically."),
                         TextWrapping = TextWrapping.Wrap
                     },
                     new ScrollViewer
@@ -127,7 +129,8 @@ internal static class OptionalModsDialog
                         row.Check.IsChecked = selected.Contains(mod.id);
                         row.Check.IsEnabled = !isRequired;
                         row.Lock.Visibility = isRequired ? Visibility.Visible : Visibility.Collapsed;
-                        AutomationProperties.SetHelpText(row.Check, isRequired ? "Обязательная зависимость" : "");
+                        AutomationProperties.SetHelpText(row.Check,
+                            isRequired ? DesktopUiText.Translate("Обязательная зависимость", "Required dependency") : "");
                     }
                 }
             }
@@ -190,8 +193,9 @@ internal static class OptionalModsDialog
         layout.Children.Add(title);
 
         var locked = new FontIcon { Glyph = "\uE72E", FontSize = 12, Visibility = Visibility.Collapsed };
-        ToolTipService.SetToolTip(locked, "Обязательная зависимость");
-        AutomationProperties.SetName(locked, "Обязательная зависимость");
+        var requiredLabel = DesktopUiText.Translate("Обязательная зависимость", "Required dependency");
+        ToolTipService.SetToolTip(locked, requiredLabel);
+        AutomationProperties.SetName(locked, requiredLabel);
         Grid.SetColumn(locked, 3);
         layout.Children.Add(locked);
 
@@ -204,7 +208,7 @@ internal static class OptionalModsDialog
                 MaxWidth = 104, TextTrimming = TextTrimming.CharacterEllipsis
             };
             ToolTipService.SetToolTip(versionLabel, version);
-            AutomationProperties.SetName(versionLabel, "Версия " + version);
+            AutomationProperties.SetName(versionLabel, DesktopUiText.Translate("Версия ", "Version ") + version);
             Grid.SetColumn(versionLabel, 4);
             layout.Children.Add(versionLabel);
         }
@@ -219,8 +223,9 @@ internal static class OptionalModsDialog
                 NavigateUri = new Uri("https://modrinth.com/mod/" + projectId),
                 Content = new FontIcon { Glyph = "\uE8A7", FontSize = 13 }
             };
-            AutomationProperties.SetName(link, "Открыть на Modrinth");
-            ToolTipService.SetToolTip(link, "Открыть на Modrinth");
+            var openModrinthLabel = DesktopUiText.Translate("Открыть на Modrinth", "Open on Modrinth");
+            AutomationProperties.SetName(link, openModrinthLabel);
+            ToolTipService.SetToolTip(link, openModrinthLabel);
             Grid.SetColumn(link, 5);
             layout.Children.Add(link);
         }

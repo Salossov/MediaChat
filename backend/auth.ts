@@ -5,7 +5,7 @@ import {actor,check,cookie,cooldownNextAt,DISPLAY_NAME_COOLDOWN_MS,hash,json,MIN
 import {microsoftEnabled,microsoftProfile,microsoftUrl,type MinecraftProfile} from './microsoft'
 import {registerMicrosoftDeviceLink} from './microsoft-device'
 import {canonical,mixedProfile,onlineProfile} from './identity'
-import {publishLookEvent} from './events'
+import {publishLookEvent,publishProfileEvent} from './events'
 import {resolveOfficialLook} from './looks'
 import {security} from './security'
 import {validParent} from './core'
@@ -80,8 +80,8 @@ const mint=(s:Store,id:string,kind:string,seconds:number)=>{
   return raw
 }
 const days=86400
-function publicUser({id,name,handle,minecraftName,minecraftNameLocked,minecraftNameNextAt,displayNameNextAt,avatarUrl,permissions,roleIds,look}:User){
-  return {id,name,handle,minecraftName,minecraftNameLocked,minecraftNameNextAt,displayNameNextAt,avatarUrl,permissions,roleIds,look}
+function publicUser({id,name,handle,minecraftName,minecraftNameLocked,minecraftNameNextAt,displayNameNextAt,chatNameStyle,avatarUrl,permissions,roleIds,look,effectiveLook}:User){
+  return {id,name,handle,minecraftName,minecraftNameLocked,minecraftNameNextAt,displayNameNextAt,chatNameStyle,avatarUrl,permissions,roleIds,look,effectiveLook}
 }
 function gameSessionUser(s:Store,id:string){
   const {isOwner,...user}=s.gameUser(id)
@@ -187,7 +187,7 @@ export function auth(s:Store,route:Routes){
     if(change)check(await Bun.password.verify(password(b.currentPassword),previous),'Неверный текущий пароль.',403)
     if(change&&securityApi.isEnabled(user.id))securityApi.requireCode(user.id,str(b.code,32))
     const next=b.password===undefined?previous:await Bun.password.hash(password(b.password),'argon2id')
-    return s.atomic(()=>{
+    const {updated,profileChanged}=s.atomic(()=>{
       session(s,req,'web')
       if(requestedMc!==undefined)s.run('UPDATE instance_owner_bootstrap SET initialized=initialized WHERE id=1')
       s.run('UPDATE users SET minecraftName=minecraftName WHERE id=?',user.id)
@@ -201,13 +201,15 @@ export function auth(s:Store,route:Routes){
       const atMs=Date.now(),stamp=new Date(atMs).toISOString()
       let nextDisplayChangedAt=state.displayNameChangedAt
       let nextMcChangedAt=state.minecraftNameChangedAt
-      if(name!==state.name){
+      const nameChanged=name!==state.name
+      const mcChanged=nextMc!==currentMc
+      if(nameChanged){
         const nextAllowed=cooldownNextAt(state.displayNameChangedAt,DISPLAY_NAME_COOLDOWN_MS,atMs)
         check(!nextAllowed,'Отображаемый ник можно менять не чаще одного раза в 15 минут. Следующая смена: '+nextAllowed,429)
         check(!s.one('SELECT 1 FROM users WHERE id<>? AND lower(name)=lower(?)',user.id,name),'Этот отображаемый ник уже занят.',409)
         nextDisplayChangedAt=stamp
       }
-      if(nextMc!==currentMc){
+      if(mcChanged){
         check(state.minecraft===null,'Ник Minecraft привязан к лицензии Microsoft и меняется только в официальном профиле.',403)
         const nextAllowed=cooldownNextAt(state.minecraftNameChangedAt,MINECRAFT_NAME_COOLDOWN_MS,atMs)
         check(!nextAllowed,'Ник Minecraft можно менять не чаще одного раза в 7 дней. Следующая смена: '+nextAllowed,429)
@@ -222,19 +224,23 @@ export function auth(s:Store,route:Routes){
       )
       check(result.changes,'Данные уже изменены. Обновите страницу.',409)
       if(change){revoke(user.id,current.hash);securityApi.revokePasswordRecovery(user.id)}
-      return s.user(user.id)
+      return {updated:s.user(user.id),profileChanged:nameChanged||mcChanged}
     })
+    if(profileChanged)publishProfileEvent(s,user.id)
+    return updated
   })
   route('POST','/api/profile/avatar',async req=>{
     const current=session(s,req,'web')
     const b=await json(req,MAX_AVATAR_JSON_BYTES)
     check(b.data!==undefined&&(b.data===null||typeof b.data==='string'),'Укажите поле data (строка data URL или null).')
     const avatar=await normalizeAvatar(b.data)
-    return s.atomic(()=>{
+    const updated=s.atomic(()=>{
       session(s,req,'web')
       s.run('UPDATE users SET avatar=?,avatarRevision=avatarRevision+1 WHERE id=?',avatar,current.userId)
       return s.user(current.userId)
     })
+    publishProfileEvent(s,current.userId)
+    return updated
   })
   function revoke(id:string,except:string){
     s.run('DELETE FROM sessions WHERE userId=? AND hash<>?',id,except)
@@ -252,24 +258,30 @@ export function auth(s:Store,route:Routes){
     return s.user(current.userId)
   })
   async function linkMicrosoft(sessionHash:string,profile:MinecraftProfile){
-    const {userId,minecraftChanged}=s.atomic(()=>{
+    const {userId,minecraftChanged,minecraftNameChanged,prevRevision}=s.atomic(()=>{
       const owner=s.one<{userId:string}>("SELECT userId FROM sessions WHERE hash=? AND kind='web' AND expires>?",sessionHash,Date.now())
       check(owner,'Сеанс завершен. Повторите привязку.',401)
       const fixed=s.one<{profileId:string}>('SELECT profileId FROM identities WHERE userId=?',owner.userId)
       check(!fixed||fixed.profileId.replaceAll('-','')===profile.id,'За профилем уже закреплены игровые данные. Сначала согласуйте перенос с администратором.',409)
       const existing=s.one<{id:string}>('SELECT id FROM users WHERE minecraft=?',profile.id)
       check(!existing||existing.id===owner.userId,'Эта лицензия уже принадлежит другому профилю.',409)
-      const previous=s.one<{minecraft:string|null}>('SELECT minecraft FROM users WHERE id=?',owner.userId)
+      const previous=s.one<{minecraft:string|null,minecraftName:string|null,revision:number}>('SELECT minecraft,minecraftName,revision FROM users WHERE id=?',owner.userId)
       check(!previous?.minecraft||previous.minecraft===profile.id,'Сначала отвяжите текущую лицензию.',409)
       const minecraftChanged=previous?.minecraft!==profile.id
+      const minecraftNameChanged=previous?.minecraftName!==profile.name
       const updated=minecraftChanged
         ?s.run('UPDATE users SET minecraft=?,minecraftName=?,officialSkinValue=NULL,officialSkinSignature=NULL,officialSkinAt=NULL,officialSkin=NULL,officialCape=NULL,officialWings=NULL,officialThin=0,revision=revision+1 WHERE id=? AND minecraft IS NULL',profile.id,profile.name,owner.userId)
         :s.run('UPDATE users SET minecraftName=? WHERE id=? AND minecraft=?',profile.name,owner.userId,profile.id)
       check(updated.changes,'Состояние привязки изменилось. Повторите вход.',409)
-      return {userId:owner.userId,minecraftChanged}
+      const nextRevision=Number(s.one<{revision:number}>('SELECT revision FROM users WHERE id=?',owner.userId)?.revision??0)
+      return {userId:owner.userId,minecraftChanged,minecraftNameChanged,prevRevision:nextRevision}
     })
-    const official=await resolveOfficialLook(s,userId,true)
-    if(minecraftChanged&&!official)publishLookEvent(s,userId)
+    await resolveOfficialLook(s,userId,true)
+    const afterRevision=Number(s.one<{revision:number}>('SELECT revision FROM users WHERE id=?',userId)?.revision??0)
+    if(afterRevision===prevRevision){
+      if(minecraftChanged)publishLookEvent(s,userId)
+      else if(minecraftNameChanged)publishProfileEvent(s,userId)
+    }
     return s.user(userId)
   }
   registerMicrosoftDeviceLink(s,route,linkMicrosoft)
@@ -304,8 +316,11 @@ export function auth(s:Store,route:Routes){
       }
       const existing=s.one<{id:string}>('SELECT id FROM users WHERE minecraft=?',profile.id)
       if(existing){
-        s.run('UPDATE users SET minecraftName=? WHERE id=? AND minecraft=?',profile.name,existing.id,profile.id)
+        const nameChanged=s.run("UPDATE users SET minecraftName=? WHERE id=? AND minecraft=? AND coalesce(minecraftName,'')<>?",profile.name,existing.id,profile.id,profile.name).changes>0
+        const prevRev=Number(s.one<{revision:number}>('SELECT revision FROM users WHERE id=?',existing.id)?.revision??0)
         await resolveOfficialLook(s,existing.id,false)
+        const afterRev=Number(s.one<{revision:number}>('SELECT revision FROM users WHERE id=?',existing.id)?.revision??0)
+        if(nameChanged&&afterRev===prevRev)publishProfileEvent(s,existing.id)
         return login(existing.id,true,req.headers.get('user-agent'))
       }
       const proof=secret()
@@ -424,16 +439,5 @@ export function auth(s:Store,route:Routes){
     server(req)
     const b=await json(req)
     return {allowed:s.gameUser(str(b.id)).permissions.includes(str(b.permission))}
-  })
-  route('POST','/api/game/messages',async req=>{
-    server(req)
-    const b=await json(req)
-    const user=s.gameUser(str(b.id))
-    permit(user,'game.join')
-    permit(user,'chat.send')
-    const text=str(b.text,4096)
-    check(!text.startsWith('/'),'Команды не архивируются.')
-    s.run('INSERT OR IGNORE INTO messages VALUES(?,?,?,?)',str(b.messageId),user.id,text,now())
-    return ok
   })
 }

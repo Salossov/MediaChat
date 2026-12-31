@@ -81,7 +81,7 @@ internal static class Tests
             var path = url.AbsolutePath;
             bool anonymous = path.StartsWith("/api/device/", StringComparison.Ordinal);
             Assert(anonymous ? req.Headers.Authorization == null : req.Headers.Authorization?.ToString() == "Bearer " + Token, "authorization");
-            var post = anonymous || path == "/api/logout" || path == "/api/reports";
+            var post = anonymous || path == "/api/logout" || path == "/api/reports" || path == "/api/chat/name-preference";
             Assert(req.Method == (post ? HttpMethod.Post : HttpMethod.Get), "method");
             if (Failure != 0) return new HttpResponseMessage(Failure);
             var body = post ? await req.Content.ReadAsStringAsync() : null;
@@ -97,7 +97,19 @@ internal static class Tests
                     Assert(body == "{\"secret\":\"poll-only\"}", "poll secret");
                     reply = ++Polls == 1 ? "{\"pending\":true}" : "{\"user\":{\"id\":\"7\",\"name\":\"Игрок\",\"used\":123},\"token\":\"test-token-only\"}";
                     break;
-                case "/api/me": reply = "{\"id\":\"7\",\"name\":\"Игрок\"}"; break;
+                case "/api/me":
+                    reply = "{\"id\":\"7\",\"name\":\"Игрок\",\"handle\":\"player\",\"minecraftName\":\"PlayerMC\",\"chatNameStyle\":\"minecraft\"}";
+                    break;
+                case "/api/chat/name-preference":
+                    Assert(Json.Decode<ChatNamePreference>(Encoding.UTF8.GetBytes(body)).nameStyle == "display", "sender name preference request");
+                    reply = "{\"nameStyle\":\"display\"}";
+                    break;
+                case "/api/profile/events":
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("event: profile\ndata: {\"type\":\"profile\",\"userId\":\"7\"}\n\n",
+                            Encoding.UTF8, "text/event-stream")
+                    };
                 case "/api/pack": reply = Encoding.UTF8.GetString(Json.Encode(Manifest)); break;
                 case "/api/pack/mediachat":
                     MediaChatRequests++;
@@ -218,7 +230,15 @@ internal static class Tests
         var clock = Stopwatch.StartNew();
         var result = await api.SignIn((url, code) => Assert(url.AbsoluteUri == fake.Link && !url.AbsoluteUri.Contains(fake.Secret) && code == "ABCD", "open link"), CT);
         Assert(result.token == Token && result.user.name == "Игрок" && fake.Polls == 2 && clock.ElapsedMilliseconds >= 3900, "delayed pending poll");
-        Assert((await api.Me(Token, CT)).id == "7", "me");
+        var me = await api.Me(Token, CT);
+        Assert(me.id == "7" && me.name == "Игрок" && me.handle == "player" && me.minecraftName == "PlayerMC" &&
+            me.chatNameStyle == "minecraft", "account identity fields are independent");
+        Assert((await api.UpdateChatNamePreference(Token, "display", CT)).nameStyle == "display",
+            "desktop accepts the backend name preference");
+        using (var events = await api.ProfileEvents(Token, CT))
+            Assert(events.Content.Headers.ContentType.MediaType == "text/event-stream" &&
+                (await events.Content.ReadAsStringAsync()).StartsWith("event: profile\n", StringComparison.Ordinal),
+                "desktop opens the authenticated profile invalidation stream");
         fake.Link = "https://example.invalid/?device=ABCD";
         await Reject<InvalidDataException>(() => api.SignIn((_, _) => throw new Exception("browser opened"), CT));
         fake.Link = Origin + "/?device=ABCD&secret=poll-only";
@@ -401,6 +421,12 @@ internal static class Tests
         savedPreferences.RememberPreferences(new DesktopPreferences { AutomaticAppUpdates = false });
         Assert(!savedPreferences.LoadPreferences(automaticAppUpdatesForNew: true).AutomaticAppUpdates,
             "existing automatic update choice stays off");
+        Assert(Storage.PreferredLanguage(savedPreferences.Root) == "ru", "existing installations default to Russian");
+        savedPreferences.RememberLanguage("en");
+        var otherOrigin = new Storage(savedPreferences.Root, "https://example.invalid");
+        Assert(Storage.PreferredLanguage(otherOrigin.Root) == "en", "language persists across server changes");
+        otherOrigin.RememberLanguage("ru");
+        Assert(Storage.PreferredLanguage(savedPreferences.Root) == "ru", "language can switch back");
         store.Remember(new Session { Token = Token, Folder = folder, Automatic = true });
         Assert(store.Load().Token == Token && store.Load().Automatic && store.Load().Folder == folder, "DPAPI roundtrip");
         Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(Directory.GetFiles(state).Single())).Contains(Token), "encrypted on disk");

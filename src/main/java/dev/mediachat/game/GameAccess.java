@@ -1,11 +1,20 @@
 package dev.mediachat.game;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.CommandContextBuilder;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
+import dev.mediachat.client.SseParser;
 import io.netty.util.AttributeKey;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URLEncoder;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
@@ -13,11 +22,17 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -62,6 +77,20 @@ public final class GameAccess {
     private static final String CHAT_SEND = "chat.send";
     private static final String CHAT_MODERATE = "chat.moderate";
     private static final String DM_PATH = "/api/game/dm";
+    private static final String SERVER_EVENTS_PATH = "/api/game/server-events";
+    private static final Pattern CURSOR_PATTERN = Pattern.compile("^[0-9a-f]{16}:\\d{1,16}$");
+    private static final long EVENTS_MIN_RECONNECT_MS = 2_000L;
+    private static final long EVENTS_MAX_RECONNECT_MS = 30_000L;
+    private static final long EVENTS_AUTH_BACKOFF_MS = 30_000L;
+    private static final long EVENTS_LIMIT_BACKOFF_MS = 10_000L;
+    private static final long EVENTS_STALE_STREAM_MS = 60_000L;
+    private static final ExecutorService SERVER_EVENTS_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "mediachat-server-events");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final AtomicReference<CompletableFuture<Void>> EVENTS_REQUEST = new AtomicReference<>();
+    private static final AtomicReference<InputStream> EVENTS_STREAM = new AtomicReference<>();
     private static final int MAX_DM_TARGETS = 50;
     private static final Set<String> PRIVATE_MESSAGE_COMMANDS = Set.of(
             "msg", "tell", "w", "minecraft:msg", "minecraft:tell", "minecraft:w");
@@ -69,6 +98,16 @@ public final class GameAccess {
     private static final Component TIMED_OUT = Component.literal("MediaChat: время проверки истекло.");
     private static MinecraftServer catalogueServer;
     private static long nextCatalogueAttempt = System.nanoTime();
+    private static MinecraftServer eventsServer;
+    private static volatile long eventsEpoch;
+    private static volatile boolean eventsConnected;
+    private static volatile boolean eventsConnecting;
+    private static volatile boolean eventsHadConnection;
+    private static volatile String eventsCursor;
+    private static volatile long eventsLastActivityMs;
+    private static volatile long eventsRetryHintMs = EVENTS_MIN_RECONNECT_MS;
+    private static long eventsNextConnectMs;
+    private static long eventsBackoffMs;
 
     private GameAccess() {
     }
@@ -78,6 +117,9 @@ public final class GameAccess {
         drainPendingArchives(event.getServer(), false);
         if (catalogueServer == event.getServer()) catalogueServer = null;
         nextCatalogueAttempt = System.nanoTime();
+        if (eventsServer == event.getServer()) {
+            resetServerEvents(null);
+        }
     }
 
     static void configure(RegisterConfigurationTasksEvent event) {
@@ -198,9 +240,9 @@ public final class GameAccess {
 
     @SubscribeEvent
     public static void onTabListNameFormat(PlayerEvent.TabListNameFormat event) {
-        String displayName = backendDisplayName(event.getEntity());
-        if (!displayName.isEmpty()) {
-            event.setDisplayName(Component.literal(displayName));
+        String tabName = backendTabDisplayName(event.getEntity());
+        if (!tabName.isEmpty()) {
+            event.setDisplayName(Component.literal(tabName));
         }
     }
 
@@ -323,6 +365,7 @@ public final class GameAccess {
         if (!isEnabled(server)) return;
         drainPendingArchives(server, true);
         if (server.getTickCount() % 20 != 0) return;
+        maintainServerEvents(server);
         long now = System.nanoTime();
         if (MinecraftPermissions.active() && catalogueServer != server && now - nextCatalogueAttempt >= 0) {
             nextCatalogueAttempt = now + TimeUnit.SECONDS.toNanos(30);
@@ -332,37 +375,291 @@ public final class GameAccess {
                         else LOGGER.warn("MediaChat: каталог прав NeoForge пока не отправлен.", error);
                     }));
         }
+        // Periodic refresh preserves permissions/session liveness; profile/avatar updates arrive via SSE.
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             Session session = session(player);
             if (session == null || session.refreshing || now - session.nextRefresh < 0) continue;
-            session.refreshing = true;
-            session.nextRefresh = now + REFRESH_INTERVAL;
-            UUID id = session.account.id();
-            JsonObject refresh = new JsonObject();
-            refresh.addProperty("id", id.toString());
-            refresh.addProperty("connectionId", session.connectionId);
-            GameApi.post("/api/game/refresh", refresh, SERVER_KEY).thenApply(Account::parse)
-                    .whenComplete((account, error) -> server.execute(() -> {
-                        session.refreshing = false;
-                        if (server.getPlayerList().getPlayer(player.getUUID()) != player) return;
-                        if (error == null && id.equals(account.id())) {
-                            if (!account.permissions().contains("game.join")) {
-                                player.connection.disconnect(Component.literal("MediaChat: доступ закрыт или сеанс завершен."));
-                                return;
-                            }
-                            String previousName = session.account.displayName();
-                            boolean commandPermissionsChanged = !session.account.minecraftPermissions().equals(account.minecraftPermissions());
-                            session.update(account, System.nanoTime());
-                            if (commandPermissionsChanged && MinecraftPermissions.active()) server.getCommands().sendCommands(player);
-                            if (!previousName.equals(account.displayName())
-                                    && server.getPlayerList().getPlayer(player.getUUID()) == player) {
-                                player.refreshDisplayName();
-                                player.refreshTabListName();
-                            }
-                        } else {
-                            session.expires = System.nanoTime();
+            triggerPlayerRefresh(server, player, session, false);
+        }
+    }
+
+    private static void maintainServerEvents(MinecraftServer server) {
+        if (eventsServer != server) {
+            resetServerEvents(server);
+        }
+        long nowMs = System.currentTimeMillis();
+        if (eventsConnected && nowMs - eventsLastActivityMs > EVENTS_STALE_STREAM_MS) {
+            cancelServerEventsStream();
+            eventsConnected = false;
+            eventsConnecting = false;
+            scheduleServerEventsReconnect(eventsBackoffMs == 0L ? EVENTS_MIN_RECONNECT_MS : eventsBackoffMs);
+            return;
+        }
+        if (!eventsConnected && !eventsConnecting && nowMs >= eventsNextConnectMs) {
+            connectServerEvents(server, eventsEpoch, eventsCursor);
+        }
+    }
+
+    private static void resetServerEvents(MinecraftServer nextServer) {
+        eventsEpoch++;
+        eventsServer = nextServer;
+        eventsConnected = false;
+        eventsConnecting = false;
+        eventsHadConnection = false;
+        eventsCursor = null;
+        eventsLastActivityMs = 0L;
+        eventsNextConnectMs = 0L;
+        eventsBackoffMs = 0L;
+        eventsRetryHintMs = EVENTS_MIN_RECONNECT_MS;
+        cancelServerEventsStream();
+    }
+
+    private static void cancelServerEventsStream() {
+        InputStream stream = EVENTS_STREAM.getAndSet(null);
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+            }
+        }
+        CompletableFuture<Void> future = EVENTS_REQUEST.getAndSet(null);
+        if (future != null) {
+            future.cancel(true);
+        }
+    }
+
+    private static void connectServerEvents(MinecraftServer server, long runEpoch, String cursor) {
+        eventsConnecting = true;
+        boolean validCursor = cursor != null && CURSOR_PATTERN.matcher(cursor).matches();
+        String path = validCursor
+                ? SERVER_EVENTS_PATH + "?since=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8)
+                : SERVER_EVENTS_PATH;
+        CompletableFuture<Void> pipeline = GameApi.openEventStream(path, SERVER_KEY, validCursor ? cursor : null)
+                .thenAcceptAsync(response -> readServerEventStream(server, runEpoch, response), SERVER_EVENTS_EXECUTOR)
+                .whenComplete((ignored, failure) -> server.execute(() -> {
+                    if (runEpoch != eventsEpoch || eventsServer != server) return;
+                    EVENTS_REQUEST.set(null);
+                    EVENTS_STREAM.set(null);
+                    eventsConnected = false;
+                    eventsConnecting = false;
+                    if (failure != null) {
+                        scheduleServerEventsFailure(failure);
+                    } else {
+                        eventsBackoffMs = 0L;
+                        scheduleServerEventsReconnect(eventsRetryHintMs);
+                    }
+                }));
+        EVENTS_REQUEST.set(pipeline);
+    }
+
+    private static void readServerEventStream(
+            MinecraftServer server, long runEpoch, HttpResponse<InputStream> response) {
+        InputStream in = response.body();
+        if (runEpoch != eventsEpoch || eventsServer != server) {
+            closeQuietly(in);
+            return;
+        }
+        int status = response.statusCode();
+        if (status != 200) {
+            closeQuietly(in);
+            throw new ServerStreamStatusException(status);
+        }
+        EVENTS_STREAM.set(in);
+        eventsLastActivityMs = System.currentTimeMillis();
+        SseParser parser = new SseParser(
+                event -> dispatchServerEvent(server, runEpoch, event),
+                () -> eventsLastActivityMs = System.currentTimeMillis(),
+                retry -> eventsRetryHintMs = retry);
+        try {
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+            boolean overflowingLine = false;
+            int value;
+            while (runEpoch == eventsEpoch && eventsServer == server && (value = in.read()) != -1) {
+                eventsLastActivityMs = System.currentTimeMillis();
+                if (value == '\r') continue;
+                if (value == '\n') {
+                    if (!overflowingLine) {
+                        parser.feedLine(lineBuf.toString(StandardCharsets.UTF_8));
+                    }
+                    lineBuf.reset();
+                    overflowingLine = false;
+                    continue;
+                }
+                if (overflowingLine) continue;
+                if (lineBuf.size() >= SseParser.MAX_LINE_BYTES) {
+                    lineBuf.reset();
+                    overflowingLine = true;
+                    continue;
+                }
+                lineBuf.write(value);
+            }
+        } catch (IOException error) {
+            if (runEpoch == eventsEpoch && eventsServer == server) {
+                throw new IllegalStateException("Server event stream read failed", error);
+            }
+        } finally {
+            EVENTS_STREAM.compareAndSet(in, null);
+            closeQuietly(in);
+        }
+    }
+
+    private static void dispatchServerEvent(MinecraftServer server, long runEpoch, SseParser.SseEvent event) {
+        server.execute(() -> {
+            if (runEpoch != eventsEpoch || eventsServer != server) return;
+            if (event.id() != null && CURSOR_PATTERN.matcher(event.id()).matches()) {
+                eventsCursor = event.id();
+            }
+            JsonObject payload;
+            try {
+                payload = JsonParser.parseString(event.data()).getAsJsonObject();
+            } catch (RuntimeException ignored) {
+                return;
+            }
+            switch (event.event()) {
+                case "ready" -> {
+                    boolean reconnect = eventsHadConnection;
+                    eventsConnected = true;
+                    eventsConnecting = false;
+                    eventsHadConnection = true;
+                    eventsBackoffMs = 0L;
+                    eventsLastActivityMs = System.currentTimeMillis();
+                    boolean resync = payload.has("resync")
+                            && payload.get("resync").isJsonPrimitive()
+                            && payload.get("resync").getAsBoolean();
+                    if (resync || reconnect) {
+                        refreshAllActivePlayers(server);
+                    }
+                }
+                case "profile" -> {
+                    JsonElement rawUserId = payload.get("userId");
+                    if (rawUserId != null && rawUserId.isJsonPrimitive() && rawUserId.getAsJsonPrimitive().isString()) {
+                        try {
+                            UUID userId = GamePolicy.parseCanonicalUuid(rawUserId.getAsString());
+                            refreshPlayerByAccountId(server, userId);
+                        } catch (IllegalArgumentException ignored) {
                         }
-                    }));
+                    }
+                }
+                default -> {
+                }
+            }
+        });
+    }
+
+    private static void refreshAllActivePlayers(MinecraftServer server) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            Session session = session(player);
+            if (session != null) {
+                triggerPlayerRefresh(server, player, session, true);
+            }
+        }
+    }
+
+    private static void refreshPlayerByAccountId(MinecraftServer server, UUID accountId) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            Session session = session(player);
+            if (session != null && accountId.equals(session.account.id())) {
+                triggerPlayerRefresh(server, player, session, true);
+            }
+        }
+    }
+
+    private static void triggerPlayerRefresh(
+            MinecraftServer server, ServerPlayer player, Session session, boolean forced) {
+        if (session.refreshing) {
+            if (forced) session.refreshQueued = true;
+            return;
+        }
+        session.refreshing = true;
+        session.refreshQueued = false;
+        session.nextRefresh = System.nanoTime() + REFRESH_INTERVAL;
+        UUID id = session.account.id();
+        JsonObject refresh = new JsonObject();
+        refresh.addProperty("id", id.toString());
+        refresh.addProperty("connectionId", session.connectionId);
+        GameApi.post("/api/game/refresh", refresh, SERVER_KEY).thenApply(Account::parse)
+                .whenComplete((account, error) -> server.execute(() -> {
+                    session.refreshing = false;
+                    if (server.getPlayerList().getPlayer(player.getUUID()) != player) {
+                        session.refreshQueued = false;
+                        return;
+                    }
+                    if (error == null && id.equals(account.id())) {
+                        if (!account.permissions().contains("game.join")) {
+                            session.refreshQueued = false;
+                            player.connection.disconnect(Component.literal("MediaChat: доступ закрыт или сеанс завершен."));
+                            return;
+                        }
+                        String previousDisplayName = session.account.preferredName();
+                        String previousTabName = session.account.tabDisplayName();
+                        boolean commandPermissionsChanged = !session.account.minecraftPermissions().equals(account.minecraftPermissions());
+                        session.update(account, System.nanoTime());
+                        if (commandPermissionsChanged && MinecraftPermissions.active()) server.getCommands().sendCommands(player);
+                        if ((!previousDisplayName.equals(account.preferredName())
+                                || !previousTabName.equals(account.tabDisplayName()))
+                                && server.getPlayerList().getPlayer(player.getUUID()) == player) {
+                            player.refreshDisplayName();
+                            player.refreshTabListName();
+                        }
+                    } else {
+                        session.expires = System.nanoTime();
+                    }
+                    if (session.refreshQueued) {
+                        triggerPlayerRefresh(server, player, session, false);
+                    }
+                }));
+    }
+
+    private static void scheduleServerEventsFailure(Throwable failure) {
+        ServerStreamStatusException statusEx = findServerStreamStatus(failure);
+        if (statusEx != null) {
+            if (statusEx.statusCode == 401 || statusEx.statusCode == 403 || statusEx.statusCode == 404) {
+                eventsBackoffMs = EVENTS_AUTH_BACKOFF_MS;
+                scheduleServerEventsReconnect(eventsBackoffMs);
+                return;
+            }
+            if (statusEx.statusCode == 429 || statusEx.statusCode == 503) {
+                eventsBackoffMs = eventsBackoffMs == 0L
+                        ? EVENTS_LIMIT_BACKOFF_MS
+                        : Math.min(EVENTS_MAX_RECONNECT_MS, eventsBackoffMs * 2L);
+                scheduleServerEventsReconnect(eventsBackoffMs);
+                return;
+            }
+        }
+        eventsBackoffMs = eventsBackoffMs == 0L
+                ? EVENTS_MIN_RECONNECT_MS
+                : Math.min(EVENTS_MAX_RECONNECT_MS, eventsBackoffMs * 2L);
+        scheduleServerEventsReconnect(eventsBackoffMs);
+    }
+
+    private static void scheduleServerEventsReconnect(long baseDelayMs) {
+        long jitter = ThreadLocalRandom.current().nextLong(0L, 400L);
+        eventsNextConnectMs = System.currentTimeMillis() + Math.max(SseParser.MIN_RETRY_MS, baseDelayMs) + jitter;
+    }
+
+    private static ServerStreamStatusException findServerStreamStatus(Throwable failure) {
+        Throwable cursor = failure;
+        while (cursor != null) {
+            if (cursor instanceof ServerStreamStatusException status) return status;
+            cursor = cursor.getCause();
+        }
+        return null;
+    }
+
+    private static void closeQuietly(InputStream in) {
+        if (in == null) return;
+        try {
+            in.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static final class ServerStreamStatusException extends RuntimeException {
+        final int statusCode;
+
+        ServerStreamStatusException(int statusCode) {
+            super("Server event stream HTTP " + statusCode);
+            this.statusCode = statusCode;
         }
     }
 
@@ -396,6 +693,7 @@ public final class GameAccess {
         GamePolicy.createChatArchiveEntry(item.accountId(), text, item.messageId()).ifPresent(entry -> {
             JsonObject payload = new JsonObject();
             payload.addProperty("id", entry.id().toString());
+            payload.addProperty("serverId", ServerStats.serverId());
             payload.addProperty("text", entry.text());
             payload.addProperty("messageId", entry.messageId().toString());
             GameApi.post(GamePolicy.MESSAGES_PATH, payload, SERVER_KEY).whenComplete((ignored, error) -> {
@@ -411,7 +709,32 @@ public final class GameAccess {
             return "";
         }
         Session session = session(player);
-        return session == null ? "" : session.account.displayName();
+        return session == null ? "" : session.account.preferredName();
+    }
+
+    private static String backendTabDisplayName(net.minecraft.world.entity.player.Player entity) {
+        if (!(entity instanceof ServerPlayer player) || player.connection == null || !isEnabled(player.server)) {
+            return "";
+        }
+        Session session = session(player);
+        return session == null ? "" : session.account.tabDisplayName();
+    }
+
+    /**
+     * Read-only snapshot of the cached MediaChat identity for a connected player on the dedicated server.
+     * Stores names, style, and avatar/skin URLs + revisions only (never image bytes).
+     */
+    public record PlayerCacheEntry(UUID accountId, String displayName, String minecraftName, String handle,
+                                   String chatNameStyle, String avatarUrl, int avatarRevision,
+                                   String skinUrl, int skinRevision) {}
+
+    public static PlayerCacheEntry cachedPlayer(ServerPlayer player) {
+        if (player == null || player.connection == null || !isEnabled(player.server)) return null;
+        Session session = session(player);
+        if (session == null) return null;
+        Account a = session.account;
+        return new PlayerCacheEntry(a.id(), a.displayName(), a.minecraftName(), a.handle(),
+                a.chatNameStyle(), a.avatarUrl(), a.avatarRevision(), a.skinUrl(), a.skinRevision());
     }
 
     private static int checkModeration(ServerPlayer player) {
@@ -509,6 +832,7 @@ public final class GameAccess {
         long nextRefresh;
         long nextCheck;
         boolean refreshing;
+        boolean refreshQueued;
         boolean checking;
 
         Session(Account account, String connectionId) {
@@ -529,13 +853,84 @@ public final class GameAccess {
         }
     }
 
-    private record Account(UUID id, String displayName, Set<String> permissions, Set<String> roleIds,
+    private record Account(UUID id, String displayName, String minecraftName, String handle,
+                           String chatNameStyle, String avatarUrl, int avatarRevision,
+                           String skinUrl, int skinRevision,
+                           Set<String> permissions, Set<String> roleIds,
                            Map<String, Boolean> minecraftPermissions) {
+        String preferredName() {
+            if ("display".equals(chatNameStyle)) {
+                return !displayName.isEmpty() ? displayName : minecraftName;
+            }
+            return !minecraftName.isEmpty() ? minecraftName : displayName;
+        }
+
+        String tabDisplayName() {
+            String base = preferredName();
+            if (handle.isEmpty()) return base;
+            if (containsHandleToken(base, handle)) return base;
+            return base.isEmpty() ? "@" + handle : base + " @" + handle;
+        }
+
+        private static boolean containsHandleToken(String text, String handle) {
+            if (text == null || text.isEmpty() || handle.isEmpty()) return false;
+            String needle = "@" + handle.toLowerCase(java.util.Locale.ROOT);
+            String haystack = text.toLowerCase(java.util.Locale.ROOT);
+            int from = 0;
+            while (from < haystack.length()) {
+                int idx = haystack.indexOf(needle, from);
+                if (idx < 0) return false;
+                boolean leftOk = idx == 0 || !isHandleChar(haystack.charAt(idx - 1));
+                int end = idx + needle.length();
+                boolean rightOk = end >= haystack.length() || !isHandleChar(haystack.charAt(end));
+                if (leftOk && rightOk) return true;
+                from = idx + 1;
+            }
+            return false;
+        }
+
+        private static boolean isHandleChar(char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        }
+
         static Account parse(JsonObject result) {
             UUID uuid = GamePolicy.parseCanonicalUuid(GameApi.string(result.get("id")));
             String displayName = GamePolicy.sanitizeDisplayName(GameApi.string(result.get("name")));
-            return new Account(uuid, displayName,
+            String rawMc = optionalString(result, "minecraftName");
+            String minecraftName = rawMc.isEmpty() ? displayName : GamePolicy.sanitizeDisplayName(rawMc);
+            String handle = optionalString(result, "handle").strip();
+            while (handle.startsWith("@")) handle = handle.substring(1);
+            String rawStyle = optionalString(result, "chatNameStyle").strip();
+            String chatNameStyle = "display".equalsIgnoreCase(rawStyle) ? "display" : "minecraft";
+            String avatarUrl = optionalString(result, "avatarUrl").strip();
+            JsonObject look = result.get("effectiveLook") instanceof JsonObject effective ? effective
+                    : result.get("look") instanceof JsonObject custom ? custom : null;
+            String skinUrl = optionalString(look, "skin").strip();
+            return new Account(uuid, displayName, minecraftName, handle, chatNameStyle,
+                    avatarUrl, parseUrlRevision(avatarUrl), skinUrl, parseUrlRevision(skinUrl),
                     readStrings(result, "permissions"), readStrings(result, "roleIds"), readMinecraftPermissions(result));
+        }
+
+        private static String optionalString(JsonObject obj, String field) {
+            if (obj == null || !obj.has(field) || obj.get(field).isJsonNull()) return "";
+            var value = obj.get(field);
+            return value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : "";
+        }
+
+        private static int parseUrlRevision(String url) {
+            if (url == null || url.isEmpty()) return 0;
+            int idx = url.indexOf("?v=");
+            if (idx < 0) idx = url.indexOf("&v=");
+            if (idx < 0) return 0;
+            int start = idx + 3;
+            int end = start;
+            while (end < url.length() && Character.isDigit(url.charAt(end))) end++;
+            if (end == start) return 0;
+            try {
+                return Integer.parseInt(url.substring(start, end));
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
         }
 
         private static Map<String, Boolean> readMinecraftPermissions(JsonObject result) {

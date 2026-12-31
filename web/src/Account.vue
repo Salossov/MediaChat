@@ -2,7 +2,7 @@
 import {computed,onMounted,ref,watch} from 'vue'
 import {ArrowLeft,BarChart3,Copy,Download,Lock,LogOut,Pencil,UserRound,X} from 'lucide-vue-next'
 import { useSite } from './store'
-import { errorText, get, post, type User } from './api'
+import { errorText, get, post, type ChatNameStyle, type User } from './api'
 import AvatarControls from './AvatarControls.vue'
 import PlayerStats from './PlayerStats.vue'
 import Microsoft from './Microsoft.vue'
@@ -45,6 +45,13 @@ const handle=computed(()=>{
 const minecraftName=computed(()=>site.online?(profile.value?.minecraftName??null):demoMcName.value)
 const minecraftLocked=computed(()=>Boolean(profile.value?.minecraftNameLocked??(site.online?profile.value?.linked:user.linked)))
 const microsoftLinkDisabled=computed(()=>site.online&&!user.linked&&!site.config?.microsoft)
+const demoChatNameStyle=ref<ChatNameStyle>('minecraft')
+const chatNameStyle=computed<ChatNameStyle>(()=>site.online?(profile.value?.chatNameStyle==='display'?'display':'minecraft'):demoChatNameStyle.value)
+const chatNameStylePreview=computed(()=>chatNameStyle.value==='display'?displayName.value:(minecraftName.value||displayName.value))
+const canEditChatNameStyle=computed(()=>!site.online||site.can('game.join'))
+const chatNameStylePending=ref(false)
+const chatNameStyleError=ref('')
+let chatNameStyleReq=0
 const overviewView=ref<'overview'|'stats'>('overview')
 const activeViewKey=computed(()=>isSettings.value?'settings':overviewView.value)
 const summary=ref<StatsSummary|null>(null)
@@ -57,10 +64,15 @@ watch(()=>site.page,()=>{
 watch(()=>user.id,()=>{
   demoHandle.value=user.name.toLowerCase()
   demoMcName.value=user.name
+  demoChatNameStyle.value='minecraft'
+  chatNameStyleError.value=''
   overviewView.value='overview'
   summary.value=null
   summaryError.value=''
-  if(site.online)void loadSummary()
+  if(site.online){
+    void loadSummary()
+    void loadChatNameStyle()
+  }
 })
 
 function formatDuration(sec:number){
@@ -111,10 +123,47 @@ const action=ref<keyof typeof titles>('name')
 const entry=ref(''),error=ref(''),again=ref(''),current=ref('')
 const pending=ref(false)
 const mfaEnabled=ref(false),mfaCode=ref('')
+async function loadChatNameStyle(){
+  if(!site.online||!site.can('game.join'))return
+  const seq=++chatNameStyleReq
+  const currentUser=user
+  chatNameStyleError.value=''
+  try{
+    const res=await get<{nameStyle:ChatNameStyle}>('/api/chat/name-preference')
+    if(seq!==chatNameStyleReq||site.account!==currentUser||!site.user)return
+    if(res.nameStyle==='minecraft'||res.nameStyle==='display'){
+      site.updateUser({...site.user,chatNameStyle:res.nameStyle})
+    }
+  }catch{}
+}
+
+async function saveChatNameStyle(next:ChatNameStyle){
+  if(chatNameStylePending.value||next===chatNameStyle.value||!canEditChatNameStyle.value)return
+  chatNameStyleError.value=''
+  if(!site.online){
+    demoChatNameStyle.value=next
+    site.note(t('Настройка сохранена','Preference saved'))
+    return
+  }
+  const currentUser=user
+  chatNameStylePending.value=true
+  try{
+    const res=await post<{nameStyle:ChatNameStyle}>('/api/chat/name-preference',{nameStyle:next})
+    if(site.account!==currentUser||!site.user)return
+    site.updateUser({...site.user,chatNameStyle:res.nameStyle})
+    site.note(t('Настройка сохранена','Preference saved'))
+  }catch(cause){
+    if(site.account===currentUser)chatNameStyleError.value=errorText(cause)
+  }finally{
+    chatNameStylePending.value=false
+  }
+}
+
 onMounted(async()=>{
   if(!site.online)return
   if(site.user?.linked)void site.refreshLook()
   void loadSummary()
+  void loadChatNameStyle()
   try{mfaEnabled.value=(await get<{enabled:boolean}>('/api/security')).enabled}catch{}
 })
 
@@ -327,6 +376,31 @@ async function copy(){
               <p v-else-if="minecraftCooldown" class="profile-meta">Можно изменить после {{minecraftCooldown}}</p>
             </div>
             <button v-if="!minecraftLocked" type="button" class="secondary" :disabled="!!minecraftCooldown" @click="edit('minecraft')">{{t('Изменить','Edit')}}</button>
+          </div>
+          <div class="profile-detail profile-detail-choice">
+            <div>
+              <h3>{{t('Как вас видят в Minecraft','How others see your name in Minecraft')}}</h3>
+              <p class="profile-value">{{chatNameStylePreview}}</p>
+              <p class="profile-meta">{{t('Меняет только отображение вашего имени. @handle и команды используют ник Minecraft.','Only changes how others see your name. @handle and commands still use your Minecraft username.')}}</p>
+              <p v-if="site.online&&!canEditChatNameStyle" class="profile-meta">{{t('Недоступно без доступа к игровой сети.','Unavailable without game network access.')}}</p>
+              <p v-if="chatNameStyleError" class="error" role="alert">{{chatNameStyleError}}</p>
+            </div>
+            <div class="profile-choice-tabs" role="group" :aria-label="t('Как вас видят в Minecraft','How others see your name in Minecraft')">
+              <button
+                type="button"
+                :class="{active:chatNameStyle==='minecraft'}"
+                :aria-pressed="chatNameStyle==='minecraft'"
+                :disabled="chatNameStylePending||!canEditChatNameStyle"
+                @click="saveChatNameStyle('minecraft')"
+              >{{t('Ник Minecraft','Minecraft name')}}</button>
+              <button
+                type="button"
+                :class="{active:chatNameStyle==='display'}"
+                :aria-pressed="chatNameStyle==='display'"
+                :disabled="chatNameStylePending||!canEditChatNameStyle"
+                @click="saveChatNameStyle('display')"
+              >{{t('Имя MediaChat','Display name')}}</button>
+            </div>
           </div>
           <div class="profile-detail">
             <div><h3>UUID сети</h3><p class="profile-uuid">{{user.id}}</p></div>

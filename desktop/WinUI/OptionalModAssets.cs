@@ -34,7 +34,7 @@ internal static class OptionalModAssets
         if (Label(mod.title, 160) is { } title) return title;
         var fallback = (mod.name ?? "").Trim();
         if (fallback.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) fallback = fallback[..^4];
-        return Label(FileSeparators.Replace(fallback, " "), 200) ?? "Мод";
+        return Label(FileSeparators.Replace(fallback, " "), 200) ?? DesktopUiText.Translate("Мод", "Mod");
     }
 
     internal static string ProjectId(Mod mod)

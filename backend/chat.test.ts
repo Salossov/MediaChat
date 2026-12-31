@@ -1,11 +1,13 @@
 import {afterEach,beforeEach,describe,expect,it} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {Database} from 'bun:sqlite'
+import {mkdirSync,mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {hash,now,Problem,secret,Store,type Params,type Routes} from './core'
+import {hash,now,Problem,secret,Store,type Params,type RoleColorStop,type Routes} from './core'
 import {chat} from './chat'
 import {community} from './community'
 import {closeEvents,events} from './events'
+import {administration} from './roles'
 import {servers} from './servers'
 
 type Handler=(req:Request,params:Params)=>unknown
@@ -48,6 +50,80 @@ afterEach(()=>{
 })
 
 describe('chat routes',()=>{
+  it('preserves a stored two-color role when opening a legacy SQLite database',()=>{
+    const dir=join(directory,'legacy-gradients')
+    mkdirSync(dir)
+    const legacy=new Database(join(dir,'mediachat.sqlite'))
+    try{
+      legacy.exec(`CREATE TABLE roles(id TEXT PRIMARY KEY,name TEXT NOT NULL,color TEXT NOT NULL,position INTEGER NOT NULL,
+        allow TEXT NOT NULL,deny TEXT NOT NULL,system INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE role_gradients(roleId TEXT PRIMARY KEY REFERENCES roles(id) ON DELETE CASCADE,gradientEnd TEXT NOT NULL);
+        INSERT INTO roles VALUES('legacy','Legacy','#123456',1,'[]','[]',0);
+        INSERT INTO role_gradients VALUES('legacy','#abcdef');`)
+    }finally{legacy.close()}
+    const migrated=new Store({...store.config,dir})
+    try{
+      expect(migrated.roles().find(role=>role.id==='legacy')?.gradientStops).toEqual([
+        {color:'#123456',position:0},{color:'#abcdef',position:100},
+      ])
+      expect(migrated.one('SELECT gradientStops FROM role_gradients WHERE roleId=?','legacy')).toEqual({gradientStops:null})
+    }finally{migrated.db.close()}
+  })
+
+  it('uses the highest assigned role palette in chat history and player identities',async()=>{
+    administration(store,((method,path,handler)=>handlers.set(method+' '+path,handler)) as Routes)
+    const adminToken='owner-web-role-palette'
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner')
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(adminToken),'owner','web',Date.now()+60_000)
+    const admin=(method:string,path:string,body?:unknown,params:Params={})=>call(method,path,new Request('http://localhost'+path,{
+      method,headers:{cookie:'mc_session='+adminToken,'content-type':'application/json'},
+      body:body===undefined?undefined:JSON.stringify(body),
+    }),params)
+    const rolePath='/api/admin/roles'
+    const savedRole={name:'Ribbon',color:'#1a8b7c',position:20,allow:[],deny:[]}
+    function palette(positions:number[]):RoleColorStop[]{
+      const colors=['#1a8b7c','#208c96','#46a9bd','#82b0f3','#a097ed','#ae8fe3','#b98ae0']
+      return positions.map((position,index)=>({color:colors[index]!,position}))
+    }
+    const fiveStops=palette([0,5,45,90,100])
+    const sixStops=palette([0,5,22,45,90,100])
+    const sevenStops=palette([0,5,22,45,76,90,100])
+    const {id}=await admin('POST',rolePath,{...savedRole,gradientStops:fiveStops}) as {id:string}
+    const lower=await admin('POST',rolePath,{...savedRole,name:'Basic',position:10,color:'#87cab0'}) as {id:string}
+    await admin('POST','/api/admin/users/:id',{roleIds:[lower.id,id]},{id:'guest'})
+    const getRole=async()=>{
+      const {roles}=await admin('GET','/api/admin') as {roles:Array<{id:string,color:string,gradientStops:RoleColorStop[]|null}>}
+      return roles.find(role=>role.id===id)
+    }
+    expect(await getRole()).toMatchObject({gradientStops:fiveStops})
+    for(const stops of [sixStops,sevenStops]){
+      await admin('POST',rolePath,{...savedRole,id,gradientStops:stops})
+      expect(await getRole()).toMatchObject({gradientStops:stops})
+    }
+    for(const gradientStops of [
+      palette([0,22,22,45,100]),palette([0,45,22,100]),palette([1,100]),palette([0,99]),
+      palette([0,22.5,100]),palette([0,101]),palette([0]),[...sevenStops,{color:'#ffffff',position:100}],
+      [{color:'url(about:blank)',position:0},{color:'#b98ae0',position:100}],
+    ])await problem(()=>admin('POST',rolePath,{...savedRole,id,gradientStops}),400)
+    await admin('POST',rolePath,{...savedRole,id,color:'#ffffff'})
+    expect(await getRole()).toMatchObject({color:'#1a8b7c',gradientStops:sevenStops})
+
+    const send=(sender:'guest'|'outsider')=>call('POST','/api/chat/send',request(sender,{channelId:'global',clientId:'palette-test',text:'Hi'}))
+    expect(await send('guest')).toMatchObject({message:{senderNameColors:sevenStops}})
+    expect(await send('outsider')).toMatchObject({message:{senderNameColors:[]}})
+    const roster=await call('POST','/api/chat/players',request('owner',{roster:true})) as {players:unknown[]}
+    expect(roster.players).toContainEqual(expect.objectContaining({id:'guest',nameColors:sevenStops}))
+    const playerRequest=new Request('http://localhost/api/chat/player?userId=guest',{headers:{authorization:'Bearer '+tokens.owner}})
+    expect(await call('GET','/api/chat/player',playerRequest)).toMatchObject({nameColors:sevenStops})
+
+    await admin('POST',rolePath,{...savedRole,id,gradientStops:null})
+    const history=()=>call('POST','/api/chat/history',request('owner',{channelId:'global'})) as Promise<{messages:Array<{senderId:string,senderNameColors:RoleColorStop[]}>}>
+    expect((await history()).messages.find(message=>message.senderId==='guest')?.senderNameColors).toEqual([{color:'#1a8b7c',position:0}])
+    await admin('POST','/api/admin/roles/:id/delete',undefined,{id})
+    expect((await history()).messages.find(message=>message.senderId==='guest')?.senderNameColors).toEqual([{color:'#87cab0',position:0}])
+    expect(store.one('SELECT 1 FROM role_gradients WHERE roleId=?',id)).toBeNull()
+  })
+
   it('shares a monotonic read position between web and game and opens the unread anchor',async()=>{
     const webToken='guest-web-read-position'
     store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(webToken),'guest','web',Date.now()+60_000)
@@ -121,16 +197,22 @@ describe('chat routes',()=>{
       body:JSON.stringify({})
     })
     const desktopRequest=new Request('http://localhost/api/chat/players',{headers:{authorization:'Bearer '+desktopKey}})
-    const web=await call('GET','/api/chat/players',webRequest) as {players:Array<{id:string,name:string,avatarUrl:string|null}>}
-    expect(web.players).toContainEqual({id:'guest',name:'Guest',avatarUrl:'/api/looks/guest/skin?v=9'})
-    expect(web.players).toContainEqual({id:'outsider',name:'Outsider',avatarUrl:null})
+    const web=await call('GET','/api/chat/players',webRequest) as {players:Array<{id:string,name:string,chatNameStyle:string,nameColors:RoleColorStop[],avatarUrl:string|null}>}
+    expect(web.players).toContainEqual({id:'guest',name:'Guest',chatNameStyle:'minecraft',nameColors:[],avatarUrl:'/api/looks/guest/skin?v=9'})
+    expect(web.players).toContainEqual({id:'outsider',name:'Outsider',chatNameStyle:'minecraft',nameColors:[],avatarUrl:null})
     const gameGet=await call('GET','/api/chat/players',request()) as typeof web
     expect(gameGet.players).toEqual(web.players)
     const game=await call('POST','/api/chat/players',request('owner',{})) as {players:Array<Record<string,unknown>>}
-    expect(game.players).toContainEqual({id:'guest',name:'Guest'})
+    expect(game.players).toContainEqual({id:'guest',name:'Guest',chatNameStyle:'minecraft',nameColors:[]})
     expect(game.players.find(player=>player.id==='guest')).not.toHaveProperty('avatarUrl')
     const webPost=await call('POST','/api/chat/players',webPostRequest) as typeof game
     expect(webPost.players).toEqual(game.players)
+    store.run('UPDATE users SET minecraftName=?,avatar=?,avatarRevision=? WHERE id=?','GuestMC',Buffer.from('avatar'),3,'guest')
+    const roster=await call('POST','/api/chat/players',request('owner',{roster:true})) as typeof game
+    expect(roster.players).toContainEqual({
+      id:'guest',name:'Guest',minecraftName:'GuestMC',handle:'guest',chatNameStyle:'minecraft',nameColors:[],
+      avatarUrl:'/api/looks/guest/avatar?v=3',skinUrl:'/api/looks/guest/skin?v=9',profileId:null,
+    })
     await problem(()=>call('GET','/api/chat/players',desktopRequest),403)
     await problem(()=>call('POST','/api/chat/players',new Request('http://localhost/api/chat/players',{
       method:'POST',headers:{authorization:'Bearer '+desktopKey,'content-type':'application/json'},body:'{}'
@@ -274,26 +356,26 @@ describe('chat routes',()=>{
       body:body===undefined?undefined:JSON.stringify(body),
     })
 
-    // Default shapes remain unchanged (no minecraftName/handle added, no avatarUrl on POST)
+    // Default shapes include chatNameStyle (no minecraftName/handle added, no avatarUrl on POST)
     const defaultWeb=await call('GET','/api/chat/players',webGet()) as {players:Array<Record<string,unknown>>}
     const defaultWebGuest=defaultWeb.players.find(p=>p.id==='guest')!
-    expect(defaultWebGuest).toEqual({id:'guest',name:'DisplayGuest',avatarUrl:'/api/looks/guest/skin?v=7'})
+    expect(defaultWebGuest).toEqual({id:'guest',name:'DisplayGuest',chatNameStyle:'minecraft',nameColors:[],avatarUrl:'/api/looks/guest/skin?v=7'})
     const defaultGame=await call('POST','/api/chat/players',gamePost({})) as {players:Array<Record<string,unknown>>}
     const defaultGameGuest=defaultGame.players.find(p=>p.id==='guest')!
-    expect(defaultGameGuest).toEqual({id:'guest',name:'DisplayGuest'})
+    expect(defaultGameGuest).toEqual({id:'guest',name:'DisplayGuest',chatNameStyle:'minecraft',nameColors:[]})
     const emptyBodyGame=await call('POST','/api/chat/players',gamePost()) as {players:Array<Record<string,unknown>>}
-    expect(emptyBodyGame.players.find(p=>p.id==='guest')).toEqual({id:'guest',name:'DisplayGuest'})
+    expect(emptyBodyGame.players.find(p=>p.id==='guest')).toEqual({id:'guest',name:'DisplayGuest',chatNameStyle:'minecraft',nameColors:[]})
 
     // Exact permanent handle search (case-insensitive, optional leading @)
     const foundWeb=await call('GET','/api/chat/players',webGet('?handle=%40ORIG_GUEST')) as {players:Array<Record<string,unknown>>}
     expect(foundWeb.players).toEqual([{
-      id:'guest',name:'DisplayGuest',minecraftName:'McGuest',handle:'orig_guest',avatarUrl:'/api/looks/guest/skin?v=7'
+      id:'guest',name:'DisplayGuest',minecraftName:'McGuest',chatNameStyle:'minecraft',nameColors:[],handle:'orig_guest',avatarUrl:'/api/looks/guest/skin?v=7'
     }])
     const foundGame=await call('POST','/api/chat/players',gamePost({handle:'@orig_guest'})) as {players:Array<Record<string,unknown>>}
-    expect(foundGame.players).toEqual([{id:'guest',name:'DisplayGuest',minecraftName:'McGuest',handle:'orig_guest'}])
+    expect(foundGame.players).toEqual([{id:'guest',name:'DisplayGuest',minecraftName:'McGuest',chatNameStyle:'minecraft',nameColors:[],handle:'orig_guest'}])
     expect(foundGame.players[0]).not.toHaveProperty('avatarUrl')
     const foundQueryPost=await call('POST','/api/chat/players',gamePost({},'?handle=orig_guest')) as {players:Array<Record<string,unknown>>}
-    expect(foundQueryPost.players).toEqual([{id:'guest',name:'DisplayGuest',minecraftName:'McGuest',handle:'orig_guest'}])
+    expect(foundQueryPost.players).toEqual([{id:'guest',name:'DisplayGuest',minecraftName:'McGuest',chatNameStyle:'minecraft',nameColors:[],handle:'orig_guest'}])
 
     // Does not match display name, minecraftName, prefix, or self
     for(const miss of ['DisplayGuest','McGuest','orig_','owner_handle']){
@@ -331,6 +413,8 @@ describe('chat routes',()=>{
       name:'DisplayGuest',
       handle:'orig_guest',
       minecraftName:'McGuest',
+      chatNameStyle:'minecraft',
+      nameColors:[],
       avatarUrl:null,
       skinUrl:null,
       profileId:null,
@@ -451,26 +535,26 @@ describe('player autocomplete presence and offline DM delivery',()=>{
     const res=await invoke('POST','/api/chat/players',bearer(alice.game,'POST','/api/chat/players',{query:'  @ALEX  '})) as {players:Array<Record<string,unknown>>}
     expect(res.players.map(p=>p.id)).toEqual([grace.id,eve.id,dave.id,carol.id,frank.id])
     expect(res.players[0]).toEqual({
-      id:grace.id,name:'Grace',handle:'alex',minecraftName:'GraceMc',
+      id:grace.id,name:'Grace',handle:'alex',minecraftName:'GraceMc',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:null,skinUrl:null,profileId:grace.profile,online:false,
     })
     expect(res.players[1]).toEqual({
-      id:eve.id,name:'Eve',handle:'alex_ambig',minecraftName:'EveMc',
+      id:eve.id,name:'Eve',handle:'alex_ambig',minecraftName:'EveMc',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:null,skinUrl:null,profileId:eve.profile,online:true,
     })
     expect(res.players[1]).not.toHaveProperty('serverName')
     expect(res.players[2]).toEqual({
-      id:dave.id,name:'Dave',handle:'alex_priv',minecraftName:'DaveMc',
+      id:dave.id,name:'Dave',handle:'alex_priv',minecraftName:'DaveMc',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:null,skinUrl:null,profileId:dave.profile,online:true,
     })
     expect(res.players[2]).not.toHaveProperty('serverName')
     expect(res.players[3]).toEqual({
-      id:carol.id,name:'Carol',handle:'alex_pub',minecraftName:'CarolMc',
+      id:carol.id,name:'Carol',handle:'alex_pub',minecraftName:'CarolMc',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:'/api/looks/u-carol/avatar?v=4',skinUrl:'/api/looks/u-carol/skin?v=8',
       profileId:carol.profile,online:true,serverName:'Alpha Survival',
     })
     expect(res.players[4]).toEqual({
-      id:frank.id,name:'Frank',handle:'alex_stale',minecraftName:'FrankMc',
+      id:frank.id,name:'Frank',handle:'alex_stale',minecraftName:'FrankMc',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:null,skinUrl:null,profileId:frank.profile,online:false,
     })
     expect(res.players[4]).not.toHaveProperty('serverName')
@@ -503,7 +587,7 @@ describe('player autocomplete presence and offline DM delivery',()=>{
     // Web-only session does NOT make Bob look online in Minecraft
     const bobFound=await invoke('POST','/api/chat/players',bearer(alice.game,'POST','/api/chat/players',{query:'@bob_'})) as {players:Array<Record<string,unknown>>}
     expect(bobFound.players).toEqual([{
-      id:bob.id,name:'RenamedBob',handle:'bob_offline',minecraftName:'SuperAlex',
+      id:bob.id,name:'RenamedBob',handle:'bob_offline',minecraftName:'SuperAlex',chatNameStyle:'minecraft',nameColors:[],
       avatarUrl:null,skinUrl:null,profileId:bob.profile,online:false,
     }])
 
@@ -661,6 +745,41 @@ describe('player autocomplete presence and offline DM delivery',()=>{
     ])
   })
 
+  it('shares vanilla chat with server history and sends directly to the active server',async()=>{
+    const path='/api/game/messages'
+    const archive=(body:unknown,token=serverKey)=>invoke('POST',path,bearer(token,'POST',path,body))
+    for (const id of ['one','two']){
+      const path='/api/admin/servers'
+      await invoke('POST',path,adminPost(path,{id,name:id,address:id+'.example.test'}))
+    }
+    const native={id:alice.id,serverId:'one',messageId:'native-1',text:'From vanilla'}
+    await expect(archive(native,alice.game)).rejects.toMatchObject({status:403})
+    await expect(archive({...native,serverId:'unknown'})).rejects.toMatchObject({status:403})
+    await expect(archive({...native,text:'/list'})).rejects.toMatchObject({status:400})
+    await archive(native)
+    await archive(native)
+    const historyPath='/api/chat/history'
+    const history=(channelId:string)=>invoke('POST',historyPath,
+      bearer(alice.game,'POST',historyPath,{channelId})) as Promise<{messages:Array<{text:string,source:string}>}>
+    const sendPath='/api/chat/send'
+    const sendBody={channelId:'current-server',clientId:'direct-1',text:'Direct from Minecraft'}
+    const send=()=>invoke('POST',sendPath,bearer(alice.game,'POST',sendPath,sendBody))
+    await expect(send()).rejects.toMatchObject({status:409})
+    const heartbeat='/api/game/servers/heartbeat'
+    await invoke('POST',heartbeat,bearer(serverKey,'POST',heartbeat,{
+      serverId:'one',sentAt:Date.now(),profileIds:[alice.profile],onlineCount:1,
+    }))
+    await send()
+    await send()
+    expect((await history('server:one')).messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({text:native.text,source:'minecraft'}),
+      expect.objectContaining({text:sendBody.text,source:'mediachat'}),
+    ]))
+    expect((await history('server:one')).messages).toHaveLength(2)
+    await expect(history('server:two')).rejects.toMatchObject({status:404})
+    expect(s.all('SELECT * FROM messages')).toHaveLength(1)
+  })
+
   it('routes server-originated DMs into durable DM channels with permission checks and idempotency',async()=>{
     await expect(invoke('POST','/api/game/dm',bearer('wrong-key','POST','/api/game/dm',{
       senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-unauth',text:'hi'
@@ -723,5 +842,78 @@ describe('player autocomplete presence and offline DM delivery',()=>{
     await expect(invoke('POST','/api/game/dm',bearer(serverKey,'POST','/api/game/dm',{
       senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-nosend',text:'no perm'
     }))).rejects.toMatchObject({status:403})
+  })
+
+  it('persists chat nameStyle across web, game, and desktop bearer and propagates dynamically to messages and roster',async()=>{
+    const webToken='owner-pref-web'
+    const desktopToken='owner-pref-desktop'
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(webToken),'owner','web',Date.now()+60_000)
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(desktopToken),'owner','desktop',Date.now()+60_000)
+    store.run('UPDATE users SET name=?,minecraftName=? WHERE id=?','OwnerDisplay','OwnerMc','owner')
+
+    // Send an old message before preference changes
+    const oldMsg=await call('POST','/api/chat/send',request('owner',{channelId:'global',clientId:'old-pref',text:'before'})) as {message:Record<string,unknown>}
+    expect(oldMsg.message.senderChatNameStyle).toBe('minecraft')
+    const replyMsg=await call('POST','/api/chat/send',request('guest',{channelId:'global',clientId:'reply-pref',text:'reply',replyToId:oldMsg.message.id})) as {message:Record<string,unknown>}
+    expect(replyMsg.message.reply).toMatchObject({id:oldMsg.message.id,senderName:'OwnerDisplay',senderMinecraftName:'OwnerMc',senderChatNameStyle:'minecraft'})
+
+    const prefReq=(auth:{cookie?:string,bearer?:string},body?:unknown)=>new Request('http://localhost/api/chat/name-preference',{
+      method:body===undefined?'GET':'POST',
+      headers:{
+        ...(auth.cookie?{cookie:'mc_session='+auth.cookie}:{}),
+        ...(auth.bearer?{authorization:'Bearer '+auth.bearer}:{}),
+        ...(body===undefined?{}:{'content-type':'application/json'}),
+      },
+      body:body===undefined?undefined:JSON.stringify(body)
+    })
+
+    // Defaults to minecraft across web, game, and desktop
+    expect(await call('GET','/api/chat/name-preference',prefReq({cookie:webToken}))).toEqual({nameStyle:'minecraft'})
+    expect(await call('GET','/api/chat/name-preference',prefReq({bearer:tokens.owner}))).toEqual({nameStyle:'minecraft'})
+    expect(await call('GET','/api/chat/name-preference',prefReq({bearer:desktopToken}))).toEqual({nameStyle:'minecraft'})
+
+    // Auth rules: wrong transport, missing session, and missing game.join rejected
+    await problem(()=>call('GET','/api/chat/name-preference',prefReq({})),401)
+    await problem(()=>call('GET','/api/chat/name-preference',prefReq({bearer:webToken})),401)
+    await problem(()=>call('GET','/api/chat/name-preference',prefReq({cookie:desktopToken})),401)
+    store.run("DELETE FROM membership WHERE userId='outsider' AND roleId='everyone'")
+    await problem(()=>call('GET','/api/chat/name-preference',prefReq({bearer:tokens.outsider})),403)
+    await problem(()=>call('POST','/api/chat/name-preference',prefReq({bearer:tokens.outsider},{nameStyle:'display'})),403)
+
+    // Invalid payloads rejected with 400
+    for(const bad of [{},{nameStyle:''},{nameStyle:'Display'},{nameStyle:null},{nameStyle:123},{nameStyle:'handle'}]){
+      await problem(()=>call('POST','/api/chat/name-preference',prefReq({bearer:desktopToken},bad)),400)
+    }
+
+    // Desktop bearer updates preference, while other chat APIs still reject desktop bearer
+    expect(await call('POST','/api/chat/name-preference',prefReq({bearer:desktopToken},{nameStyle:'display'}))).toEqual({nameStyle:'display'})
+    expect(await call('GET','/api/chat/name-preference',prefReq({cookie:webToken}))).toEqual({nameStyle:'display'})
+    expect(await call('GET','/api/chat/name-preference',prefReq({bearer:tokens.owner}))).toEqual({nameStyle:'display'})
+    await problem(()=>call('GET','/api/chat',new Request('http://localhost/api/chat',{headers:{authorization:'Bearer '+desktopToken}})),403)
+
+    // Snapshot reflects updated preference on self and dynamically on old messages/replies
+    const snap=await call('GET','/api/chat',request('guest')) as {user:Record<string,unknown>,channels:Array<{channel:{id:string},messages:Array<Record<string,unknown>>}>}
+    expect(snap.user.chatNameStyle).toBe('minecraft')
+    const ownerSnap=await call('GET','/api/chat',request('owner')) as typeof snap
+    expect(ownerSnap.user.chatNameStyle).toBe('display')
+    const globalMessages=snap.channels.find(c=>c.channel.id==='global')!.messages
+    expect(globalMessages.find(m=>m.id===oldMsg.message.id)).toMatchObject({
+      senderName:'OwnerDisplay',senderMinecraftName:'OwnerMc',senderChatNameStyle:'display'
+    })
+    expect(globalMessages.find(m=>m.id===replyMsg.message.id)?.reply).toMatchObject({
+      id:oldMsg.message.id,senderName:'OwnerDisplay',senderMinecraftName:'OwnerMc',senderChatNameStyle:'display'
+    })
+
+    // Roster endpoints reflect preference dynamically
+    const playerInfo=await call('GET','/api/chat/player',new Request('http://localhost/api/chat/player?userId=owner',{headers:{authorization:'Bearer '+tokens.guest}})) as Record<string,unknown>
+    expect(playerInfo).toMatchObject({id:'owner',name:'OwnerDisplay',minecraftName:'OwnerMc',chatNameStyle:'display'})
+    const listPlayers=await call('GET','/api/chat/players',request('guest')) as {players:Array<Record<string,unknown>>}
+    expect(listPlayers.players.find(p=>p.id==='owner')?.chatNameStyle).toBe('display')
+    const queryPlayers=await call('POST','/api/chat/players',request('guest',{query:'owner'})) as {players:Array<Record<string,unknown>>}
+    expect(queryPlayers.players.find(p=>p.id==='owner')?.chatNameStyle).toBe('display')
+
+    // Game session switches it back to minecraft
+    expect(await call('POST','/api/chat/name-preference',prefReq({bearer:tokens.owner},{nameStyle:'minecraft'}))).toEqual({nameStyle:'minecraft'})
+    expect(store.user('owner').chatNameStyle).toBe('minecraft')
   })
 })

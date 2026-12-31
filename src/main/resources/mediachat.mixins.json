@@ -8,8 +8,12 @@
     "ServerLoginPacketListenerImplMixin"
   ],
   "client": [
+    "ChatComponentMixin",
+    "ChatScreenInputAccessor",
+    "ClientChatWarningMixin",
     "ClientHandshakePacketListenerImplMixin",
     "PlayerInfoMixin",
+    "PlayerTabOverlayMixin",
     "WaterMediaNetworkMixin"
   ],
   "injectors": {

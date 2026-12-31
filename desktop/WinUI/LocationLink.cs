@@ -41,16 +41,20 @@ public sealed class LocationLink : HyperlinkButton
         set => SetValue(CaptionProperty, value);
     }
 
-    private static void OnLocationChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+    private static void OnLocationChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args) =>
+        ((LocationLink)sender).RefreshLocalization();
+
+    internal void RefreshLocalization()
     {
-        var link = (LocationLink)sender;
-        var value = link.Location ?? "";
+        var value = Location ?? "";
         var web = WebAddress(value) != null;
-        link.label.Text = link.Caption ?? value;
-        link.IsEnabled = web || IsLocalPath(value);
-        ToolTipService.SetToolTip(link, value.Length == 0 ? null : value);
-        AutomationProperties.SetName(link, value);
-        AutomationProperties.SetHelpText(link, web ? "Открыть в браузере" : "Открыть в проводнике");
+        label.Text = Caption ?? value;
+        IsEnabled = web || IsLocalPath(value);
+        ToolTipService.SetToolTip(this, value.Length == 0 ? null : value);
+        AutomationProperties.SetName(this, value);
+        AutomationProperties.SetHelpText(this, web
+            ? DesktopUiText.Translate("Открыть в браузере", "Open in browser")
+            : DesktopUiText.Translate("Открыть в проводнике", "Open in Explorer"));
     }
 
     private static Uri WebAddress(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
@@ -67,7 +71,8 @@ public sealed class LocationLink : HyperlinkButton
         {
             if (WebAddress(location) is { } uri)
             {
-                if (!await SystemLauncher.LaunchUriAsync(uri)) throw new IOException("Адрес недоступен.");
+                if (!await SystemLauncher.LaunchUriAsync(uri))
+                    throw new IOException(DesktopUiText.Translate("Адрес недоступен.", "Address unavailable."));
                 return;
             }
             if (!IsLocalPath(location)) return;
@@ -78,13 +83,18 @@ public sealed class LocationLink : HyperlinkButton
                 return;
             }
             while (path != null && !Directory.Exists(path)) path = Path.GetDirectoryName(path);
-            if (path == null) throw new IOException("Папка недоступна.");
+            if (path == null) throw new IOException(DesktopUiText.Translate("Папка недоступна.", "Folder unavailable."));
             var folder = await StorageFolder.GetFolderFromPathAsync(path);
-            if (!await SystemLauncher.LaunchFolderAsync(folder)) throw new IOException("Папка недоступна.");
+            if (!await SystemLauncher.LaunchFolderAsync(folder))
+                throw new IOException(DesktopUiText.Translate("Папка недоступна.", "Folder unavailable."));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or COMException)
         {
-            var message = new ToolTip { Content = "Не удалось открыть: " + location, IsOpen = true };
+            var message = new ToolTip
+            {
+                Content = DesktopUiText.Translate("Не удалось открыть: ", "Could not open: ") + location,
+                IsOpen = true
+            };
             ToolTipService.SetToolTip(this, message);
         }
     }
@@ -92,7 +102,7 @@ public sealed class LocationLink : HyperlinkButton
     internal static void OpenExplorerFile(string path)
     {
         var item = ILCreateFromPath(path);
-        if (item == IntPtr.Zero) throw new IOException("Файл недоступен.");
+        if (item == IntPtr.Zero) throw new IOException(DesktopUiText.Translate("Файл недоступен.", "File unavailable."));
         try { Marshal.ThrowExceptionForHR(SHOpenFolderAndSelectItems(item, 0, IntPtr.Zero, 0)); }
         finally { ILFree(item); }
     }

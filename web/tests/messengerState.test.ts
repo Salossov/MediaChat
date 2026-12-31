@@ -6,6 +6,7 @@ import {
   normalizeMessage,
   normalizeReaction,
   parseChatMedia,
+  preferredChatName,
   type ChatChannel,
   type ChatMessage,
   type ChatSnapshot,
@@ -291,10 +292,16 @@ describe('useMessenger shared read cursor and replies', () => {
       media: null,
       createdAt: '2026-01-01T00:00:03.000Z',
       replyToId: 'm1',
-      reply: { id: 'm1', senderName: 'Alice', text: 'hello' },
+      senderMinecraftName: 'BobMC',
+      senderChatNameStyle: 'display',
+      reply: { id: 'm1', senderName: 'Alice', senderMinecraftName: 'AliceMC', senderChatNameStyle: 'minecraft', text: 'hello' },
     })
     expect(message.replyToId).toBe('m1')
-    expect(message.reply).toEqual({ id: 'm1', senderName: 'Alice', text: 'hello' })
+    expect(message.reply).toEqual({
+      id: 'm1', senderName: 'Alice', senderMinecraftName: 'AliceMC', senderChatNameStyle: 'minecraft', text: 'hello',
+    })
+    expect(preferredChatName(message.senderName, message.senderMinecraftName, message.senderChatNameStyle)).toBe('Bob')
+    expect(preferredChatName(message.reply!.senderName, message.reply!.senderMinecraftName, message.reply!.senderChatNameStyle)).toBe('AliceMC')
   })
 
   it('anchors history around a message and updates the read cursor', async () => {

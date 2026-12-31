@@ -3,11 +3,11 @@ package dev.mediachat.client;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
-final class SseParser {
-    static final int MAX_LINE_BYTES = 8 * 1024;
-    static final int MAX_EVENT_DATA_BYTES = 16 * 1024;
-    static final long MIN_RETRY_MS = 1_000L;
-    static final long MAX_RETRY_MS = 30_000L;
+public final class SseParser {
+    public static final int MAX_LINE_BYTES = 8 * 1024;
+    public static final int MAX_EVENT_DATA_BYTES = 16 * 1024;
+    public static final long MIN_RETRY_MS = 1_000L;
+    public static final long MAX_RETRY_MS = 30_000L;
 
     private final Consumer<SseEvent> onEvent;
     private final Runnable onActivity;
@@ -18,13 +18,13 @@ final class SseParser {
     private final StringBuilder data = new StringBuilder();
     private boolean dataOverflow;
 
-    SseParser(Consumer<SseEvent> onEvent, Runnable onActivity, LongConsumer onRetry) {
+    public SseParser(Consumer<SseEvent> onEvent, Runnable onActivity, LongConsumer onRetry) {
         this.onEvent = onEvent;
         this.onActivity = onActivity;
         this.onRetry = onRetry;
     }
 
-    void feedLine(String line) {
+    public void feedLine(String line) {
         onActivity.run();
         if (line.isEmpty()) {
             dispatch();
@@ -88,6 +88,6 @@ final class SseParser {
         }
     }
 
-    record SseEvent(String id, String event, String data) {
+    public record SseEvent(String id, String event, String data) {
     }
 }

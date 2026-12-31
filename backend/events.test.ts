@@ -8,7 +8,7 @@ import {community} from './community'
 import {chat} from './chat'
 import {media} from './files'
 import {looks} from './looks'
-import {closeEvents,events,MAX_CLIENTS_PER_USER,MAX_HISTORY,publishChatEvent} from './events'
+import {closeEvents,events,MAX_CLIENTS_PER_USER,MAX_HISTORY,MAX_SERVER_CLIENTS,publishChatEvent,publishProfileEvent} from './events'
 
 type SseEvent={id:string,event:string,data:Record<string,unknown>}
 
@@ -169,6 +169,32 @@ async function openChatEvents(token:string,opts?:{lastEventId?:string,since?:str
   readers.push(reader)
   return reader
 }
+async function openProfileEvents(auth:{cookie?:string,bearer?:string},opts?:{lastEventId?:string,since?:string,signal?:AbortSignal}){
+  const headers:Record<string,string>={}
+  if(auth.cookie)headers.Cookie='mc_session='+auth.cookie
+  if(auth.bearer)headers.Authorization='Bearer '+auth.bearer
+  if(opts?.lastEventId)headers['Last-Event-ID']=opts.lastEventId
+  const query=opts?.since?'?since='+encodeURIComponent(opts.since):''
+  const res=await call('GET','/api/profile/events',new Request(origin+'/api/profile/events'+query,{headers,signal:opts?.signal})) as Response
+  expect(res.status).toBe(200)
+  expect(res.headers.get('content-type')).toContain('text/event-stream')
+  expect(res.headers.get('cache-control')).toContain('no-store')
+  const reader=new SseReader(res)
+  readers.push(reader)
+  return reader
+}
+async function openServerEvents(serverKey:string,opts?:{lastEventId?:string,since?:string,signal?:AbortSignal}){
+  const headers:Record<string,string>={Authorization:'Bearer '+serverKey}
+  if(opts?.lastEventId)headers['Last-Event-ID']=opts.lastEventId
+  const query=opts?.since?'?since='+encodeURIComponent(opts.since):''
+  const res=await call('GET','/api/game/server-events',new Request(origin+'/api/game/server-events'+query,{headers,signal:opts?.signal})) as Response
+  expect(res.status).toBe(200)
+  expect(res.headers.get('content-type')).toContain('text/event-stream')
+  expect(res.headers.get('cache-control')).toContain('no-store')
+  const reader=new SseReader(res)
+  readers.push(reader)
+  return reader
+}
 function webPost(token:string,path:string,body:unknown){
   return call('POST',path,new Request(origin+path,{
     method:'POST',
@@ -268,9 +294,13 @@ describe('game event stream',()=>{
     }))
 
     const bobEvt=await bobStream.next()
+    const bobProfileEvt=await bobStream.next()
     const aliceEvt=await aliceStream.next()
+    const aliceProfileEvt=await aliceStream.next()
     expect(bobEvt.event).toBe('look')
     expect(bobEvt.data).toMatchObject({type:'look',profileId:ids.bobProfile,revision:1,self:true})
+    expect(bobProfileEvt.event).toBe('profile')
+    expect(bobProfileEvt.data).toMatchObject({type:'profile',userId:ids.bob})
     expect(aliceEvt.event).toBe('look')
     expect(aliceEvt.data).toMatchObject({type:'look',profileId:ids.bobProfile,revision:1})
     expect(aliceEvt.data.self).toBeUndefined()
@@ -279,6 +309,9 @@ describe('game event stream',()=>{
     expect(aliceEvt.data.name).toBeUndefined()
     expect(aliceEvt.data.skin).toBeUndefined()
     expect(aliceEvt.data.thin).toBeUndefined()
+    expect(aliceProfileEvt.event).toBe('profile')
+    expect(aliceProfileEvt.data).toMatchObject({type:'profile',userId:ids.bob})
+    expect(Object.keys(aliceProfileEvt.data).sort()).toEqual(['epoch','seq','type','userId'])
 
     const carolStream=await openEvents(tokens.carolGame)
     await carolStream.next()
@@ -289,6 +322,9 @@ describe('game event stream',()=>{
     }))
     const carolEvt=await carolStream.next()
     expect(carolEvt.data).toMatchObject({type:'look',profileId:null,revision:1,self:true})
+    expect((await carolStream.next()).data).toMatchObject({type:'profile',userId:ids.carol})
+    // Alice does not receive look without profileId, only identifier-only profile invalidation
+    expect((await aliceStream.next()).data).toMatchObject({type:'profile',userId:ids.carol})
     await aliceStream.expectNone()
   })
 
@@ -450,7 +486,7 @@ describe('web chat event stream',()=>{
     await bobChat.next()
     await aliceGame.next()
 
-    // Look updates go only to /api/game/events, not /api/chat/events
+    // Look updates emit look+profile to /api/game/events and only profile (not look) to /api/chat/events
     const skin=await makePngDataUrl(64,20,120,220)
     await call('POST','/api/look',new Request(origin+'/api/look',{
       method:'POST',
@@ -458,6 +494,9 @@ describe('web chat event stream',()=>{
       body:JSON.stringify({skin,cape:null,wings:null,thin:true})
     }))
     expect((await aliceGame.next()).event).toBe('look')
+    expect((await aliceGame.next()).data).toMatchObject({type:'profile',userId:ids.bob})
+    expect((await aliceChat.next()).data).toMatchObject({type:'profile',userId:ids.bob})
+    expect((await bobChat.next()).data).toMatchObject({type:'profile',userId:ids.bob})
     await aliceChat.expectNone()
     await bobChat.expectNone()
 
@@ -523,5 +562,134 @@ describe('web chat event stream',()=>{
       ids.bob,ids.alice,now())
     publishChatEvent(db,'global','global','message')
     await bobStream.waitClosed()
+  })
+
+  it('broadcasts identifier-only profile invalidations across chat/game/profile/server streams when nameStyle changes',async()=>{
+    const aliceWeb=await openChatEvents(tokens.aliceWeb)
+    const bobGame=await openEvents(tokens.bobGame)
+    const aliceProfile=await openProfileEvents({cookie:tokens.aliceWeb})
+    const serverStream=await openServerEvents(db.config.serverKey)
+    await aliceWeb.next()
+    await bobGame.next()
+    await aliceProfile.next()
+    await serverStream.next()
+
+    // Changing preference emits profile invalidation (identifier only) without leaking private data
+    await webPost(tokens.aliceWeb,'/api/chat/name-preference',{nameStyle:'display'})
+    for(const reader of [aliceWeb,bobGame,aliceProfile,serverStream]){
+      const evt=await reader.next()
+      expect(evt.event).toBe('profile')
+      expect(evt.data).toMatchObject({type:'profile',userId:ids.alice})
+      expect(Object.keys(evt.data).sort()).toEqual(['epoch','seq','type','userId'])
+    }
+
+    // Repeating the same preference does not broadcast a duplicate invalidation
+    await webPost(tokens.aliceWeb,'/api/chat/name-preference',{nameStyle:'display'})
+    await aliceWeb.expectNone()
+    await bobGame.expectNone()
+    await aliceProfile.expectNone()
+    await serverStream.expectNone()
+  })
+})
+
+describe('profile and dedicated server event streams',()=>{
+  it('enforces auth and sends only own profile events on /api/profile/events',async()=>{
+    const eveWeb='eve-profile-web'
+    const aliceDesktop='alice-profile-desktop'
+    const bobDesktop='bob-profile-desktop'
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(eveWeb),ids.eve,'web',Date.now()+60_000)
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(aliceDesktop),ids.alice,'desktop',Date.now()+60_000)
+    db.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(bobDesktop),ids.bob,'desktop',Date.now()+60_000)
+
+    await expectProblem(()=>call('GET','/api/profile/events',new Request(origin+'/api/profile/events')),401)
+    await expectProblem(()=>call('GET','/api/profile/events',new Request(origin+'/api/profile/events',{
+      headers:{Authorization:'Bearer '+tokens.aliceGame}
+    })),403)
+    await expectProblem(()=>call('GET','/api/profile/events',new Request(origin+'/api/profile/events',{
+      headers:{Authorization:'Bearer '+tokens.aliceWeb}
+    })),401)
+    await expectProblem(()=>call('GET','/api/profile/events',new Request(origin+'/api/profile/events',{
+      headers:{Cookie:'mc_session='+aliceDesktop}
+    })),401)
+
+    // User without game.join is still allowed on their own /api/profile/events
+    const eveProfile=await openProfileEvents({cookie:eveWeb})
+    const aliceProfile=await openProfileEvents({bearer:aliceDesktop})
+    const bobProfile=await openProfileEvents({bearer:bobDesktop})
+    const eveReady=await eveProfile.next()
+    expect(eveReady.event).toBe('ready')
+    await aliceProfile.next()
+    await bobProfile.next()
+
+    // Chat and look events never leak to /api/profile/events
+    publishChatEvent(db,'global','global','message')
+    publishProfileEvent(db,ids.eve)
+    expect((await eveProfile.next()).data).toMatchObject({type:'profile',userId:ids.eve})
+    await aliceProfile.expectNone()
+    await bobProfile.expectNone()
+
+    // Replay own missed profile event via Last-Event-ID without exposing others
+    await aliceProfile.close()
+    publishProfileEvent(db,ids.bob)
+    publishProfileEvent(db,ids.alice)
+    const reconnected=await openProfileEvents({bearer:aliceDesktop},{lastEventId:eveReady.id})
+    expect((await reconnected.next()).data.resync).toBe(false)
+    expect((await reconnected.next()).data).toMatchObject({type:'profile',userId:ids.alice})
+    await reconnected.expectNone()
+
+    // Revoking desktop session closes stream
+    db.run('DELETE FROM sessions WHERE hash=?',hash(aliceDesktop))
+    publishProfileEvent(db,ids.alice)
+    await reconnected.waitClosed()
+  })
+
+  it('filters blocked profile invalidations on game/chat streams while keeping self and server streams intact',async()=>{
+    const aliceGame=await openEvents(tokens.aliceGame)
+    const bobChat=await openChatEvents(tokens.bobWeb)
+    const serverStream=await openServerEvents(db.config.serverKey)
+    await aliceGame.next()
+    await bobChat.next()
+    await serverStream.next()
+
+    db.run('INSERT INTO community_blocks(fromId,toId,createdAt) VALUES(?,?,?)',ids.bob,ids.alice,now())
+    publishProfileEvent(db,ids.alice)
+    expect((await aliceGame.next()).data).toMatchObject({type:'profile',userId:ids.alice})
+    expect((await serverStream.next()).data).toMatchObject({type:'profile',userId:ids.alice})
+    await bobChat.expectNone()
+  })
+
+  it('enforces shared server key, connection cap, and profile-only payloads on /api/game/server-events',async()=>{
+    await expectProblem(()=>call('GET','/api/game/server-events',new Request(origin+'/api/game/server-events')),403)
+    await expectProblem(()=>call('GET','/api/game/server-events',new Request(origin+'/api/game/server-events',{
+      headers:{Authorization:'Bearer wrong-key'}
+    })),403)
+    await expectProblem(()=>call('GET','/api/game/server-events',new Request(origin+'/api/game/server-events',{
+      headers:{Authorization:'Bearer '+tokens.aliceGame}
+    })),403)
+
+    const streams:SseReader[]=[]
+    for(let i=0;i<MAX_SERVER_CLIENTS;i++){
+      const s=await openServerEvents(db.config.serverKey)
+      expect((await s.next()).event).toBe('ready')
+      streams.push(s)
+    }
+    await expectProblem(()=>openServerEvents(db.config.serverKey),429)
+
+    await streams.pop()!.close()
+    const serverStream=await openServerEvents(db.config.serverKey)
+    await serverStream.next()
+
+    publishChatEvent(db,'global','global','message')
+    const skin=await makePngDataUrl(64,10,90,200)
+    await call('POST','/api/look',new Request(origin+'/api/look',{
+      method:'POST',
+      headers:{Cookie:'mc_session='+tokens.bobWeb,'Content-Type':'application/json'},
+      body:JSON.stringify({skin,cape:null,wings:null,thin:false})
+    }))
+    const evt=await serverStream.next()
+    expect(evt.event).toBe('profile')
+    expect(evt.data).toMatchObject({type:'profile',userId:ids.bob})
+    expect(Object.keys(evt.data).sort()).toEqual(['epoch','seq','type','userId'])
+    await serverStream.expectNone()
   })
 })

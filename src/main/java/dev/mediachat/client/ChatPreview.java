@@ -62,12 +62,8 @@ public final class ChatPreview extends ModularUIScreen {
     private record Target(Box bounds, Runnable action) {}
     private record SenderTarget(Box bounds, Message message, boolean own) {}
     private record MenuAction(String label, boolean accent, Runnable action) {}
-    private record Reply(String id, String senderName, String text) {}
-    private record PlayerInfo(boolean available, boolean online, String serverName, boolean hasStats,
-                              long playtimeSec, int sessionsCount, int deaths) {
-        static final PlayerInfo UNAVAILABLE = new PlayerInfo(false, false, "", false, 0, 0, 0);
-    }
-    private record SystemLine(Box bounds, FormattedCharSequence text, boolean isPrivate) {}
+    private record Reply(String id, String senderName, String senderMinecraftName, String senderChatNameStyle, String text) {}
+    private record SystemLine(Box bounds, int textX, FormattedCharSequence text, Component sourceTooltip) {}
     private record PendingUpload(String mediaId, String channelId, String name, int width, int height) {}
     private record MessageMedia(String kind, String refId, String packId, String packName,
                                 String ownerName, String name, boolean official, int width, int height) {
@@ -89,12 +85,16 @@ public final class ChatPreview extends ModularUIScreen {
             return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
         }
     }
-    private record Sender(String id, String avatar, String skin, UUID profileId, String minecraftName, String handle) {
-        static final Sender UNKNOWN = new Sender("", "", "", null, "", "");
+    private record Sender(String id, String avatar, String skin, UUID profileId, String minecraftName, String handle,
+                          String chatNameStyle) {
+        static final Sender UNKNOWN = new Sender("", "", "", null, "", "", ChatNameStyle.MINECRAFT);
+
+        String preferredName(String fallback) {
+            return ChatNameStyle.resolve(chatNameStyle, minecraftName, fallback, fallback);
+        }
 
         String label(String fallback) {
-            String name = minecraftName.isEmpty() ? fallback : minecraftName;
-            return handle.isEmpty() ? name : name + " @" + handle;
+            return ChatNameStyle.withHandle(preferredName(fallback), handle);
         }
     }
     private record Message(int avatar, String text, String image, String id, String clientId,
@@ -111,17 +111,14 @@ public final class ChatPreview extends ModularUIScreen {
             new ReactionChoice(":surprised:", ":удивление:", "Удивление"),
             new ReactionChoice(":sad:", ":грусть:", "Грусть"),
             new ReactionChoice(":angry:", ":злость:", "Злость"));
-    private static final ResourceLocation INLINE_FONT = ResourceLocation.fromNamespaceAndPath("mediachat", "inline");
-    private static final int INLINE_BASE = 0xe200;
     private record MessageMetrics(List<net.minecraft.util.FormattedCharSequence> lines, int iconWidth,
                                   String waterUri, int mediaButtonHeight, boolean linkAttachment,
                                   ChatImageCache.Entry readyImage, int imageDrawW, int imageDrawH,
                                   boolean packVisible, int richHeight, int extra, int height, String replyText) {}
     private static final String[] NAMES = {"Runa", "Skye", "Timber", "Вы"};
-    private static final int[] COLORS = {0xffbc76, 0xb9c0ff, 0x83ead1, 0xffafd0};
     private static final int GOLD = 0xffcf76;
-    private static final int MUTED = 0xadc2cf;
-    private static final int WHITE = 0xf3f6fa;
+    private static final int MUTED = 0xa5a5a5;
+    private static final int WHITE = 0xffffff;
     private static final int LINE = 10;
     private static final int ROW = 30;
     private static final int DEFAULT_PANEL_WIDTH = 360;
@@ -136,8 +133,6 @@ public final class ChatPreview extends ModularUIScreen {
     private static final long LIVE_FALLBACK_REFRESH_MS = 30_000L;
     private static final long FALLBACK_REFRESH_MS = 2_000L;
     private static final long MESSAGE_APPEAR_NS = 180_000_000L;
-    private static final long PLAYER_INFO_TTL_MS = 30_000L;
-    private static final long PLAYER_INFO_RETRY_MS = 15_000L;
     private static final int UNREAD_DIVIDER_H = 12;
     private static final Pattern MENTION_PATTERN = Pattern.compile("@([A-Za-z0-9_]{3,16})");
 
@@ -243,7 +238,8 @@ public final class ChatPreview extends ModularUIScreen {
                 case "hidden", "fox" -> "Стикер";
                 default -> last.image.startsWith("sticker/") ? "Стикер" : "Эмодзи";
             };
-            return (last.author.isEmpty() ? NAMES[last.avatar] : last.author) + ": " + body;
+            String fallback = last.author.isEmpty() ? NAMES[last.avatar] : last.author;
+            return last.sender.preferredName(fallback) + ": " + body;
         }
     }
 
@@ -255,8 +251,6 @@ public final class ChatPreview extends ModularUIScreen {
     private final List<Target> messageTargets = new ArrayList<>();
     private final List<SenderTarget> senderTargets = new ArrayList<>();
     private final List<SystemLine> systemLines = new ArrayList<>();
-    private final Map<String, PlayerInfo> playerInfos = new HashMap<>();
-    private final Map<String, Long> playerInfoRequested = new HashMap<>();
     private ChatHud.Notice pendingNotice;
     private Message menuMessage;
     private int menuX, menuY;
@@ -504,8 +498,6 @@ public final class ChatPreview extends ModularUIScreen {
         menuMessage = null;
         replyTarget = null;
         pendingNotice = null;
-        playerInfos.clear();
-        playerInfoRequested.clear();
         messageTargets.clear();
         senderTargets.clear();
         packItemPending = false;
@@ -663,11 +655,14 @@ public final class ChatPreview extends ModularUIScreen {
             refreshPending = false;
             try {
                 JsonObject user = result.getAsJsonObject("user");
+                ChatNameStyle.recordFromUserJson(user);
                 playerName = user.get("name").getAsString();
                 playerSender = new Sender(jsonString(user, "id", ""), jsonString(user, "avatarUrl", ""),
                         user.has("look") ? jsonString(user.getAsJsonObject("look"), "skin", "") : "", null,
-                        jsonString(user, "minecraftName", ""), jsonString(user, "handle", ""));
-                ChatHud.setSelf(playerSender.id(), playerSender.handle(), playerSender.minecraftName(), playerName);
+                        jsonString(user, "minecraftName", ""), jsonString(user, "handle", ""),
+                        ChatNameStyle.normalize(jsonString(user, "chatNameStyle", ChatNameStyle.MINECRAFT)));
+                ChatHud.setSelf(playerSender.id(), playerSender.handle(), playerSender.minecraftName(),
+                        playerName, playerSender.chatNameStyle());
                 serverStatus = jsonString(result, "serverStatus", "legacy");
                 if (result.has("chatMediaMaxBytes") && result.get("chatMediaMaxBytes").isJsonPrimitive()) {
                     try {
@@ -1131,8 +1126,7 @@ public final class ChatPreview extends ModularUIScreen {
 
     private static String replySender(Message message) {
         if (message == null) return "";
-        if (!message.sender.minecraftName().isEmpty()) return message.sender.minecraftName();
-        return message.author.isEmpty() ? "?" : message.author;
+        return message.sender.preferredName(message.author.isEmpty() ? "?" : message.author);
     }
 
     private static String replyBarLabel(Message message) {
@@ -1143,120 +1137,12 @@ public final class ChatPreview extends ModularUIScreen {
     }
 
     private static String replyDisplay(Reply reply) {
-        String who = reply.senderName() == null || reply.senderName().isBlank() ? "?" : reply.senderName();
+        String who = ChatNameStyle.resolve(reply.senderChatNameStyle(), reply.senderMinecraftName(),
+                reply.senderName(), "?");
         String text = reply.text() == null ? "" : reply.text().strip().replaceAll("\\s+", " ");
         if (text.isEmpty()) text = tr("screen.mediachat.hud.attachment");
         if (text.length() > 140) text = text.substring(0, 137) + "…";
         return who + ": " + text;
-    }
-
-    private void requestPlayerInfo(Sender sender) {
-        if (sender == null || sender.id().isEmpty()) return;
-        long now = System.currentTimeMillis();
-        PlayerInfo cached = playerInfos.get(sender.id());
-        Long fetchedAt = playerInfoRequested.get(sender.id());
-        if (fetchedAt != null) {
-            long ttl = cached != null && !cached.available() ? PLAYER_INFO_RETRY_MS : PLAYER_INFO_TTL_MS;
-            if (now - fetchedAt < ttl) return;
-        }
-        if (!syncSession()) return;
-        long epoch = sessionEpoch;
-        ChatNetwork.SessionStamp stamp = activeSession;
-        playerInfoRequested.put(sender.id(), now);
-        ChatNetwork.player(sender.id()).thenAccept(result -> minecraft.execute(() -> {
-            if (!isRequestCurrent(epoch, stamp)) return;
-            try {
-                boolean online = jsonBool(result, "online");
-                String serverName = jsonString(result, "serverName", "");
-                boolean hasStats = result.has("stats") && result.get("stats").isJsonObject();
-                long playtime = 0;
-                int sessions = 0;
-                int deaths = 0;
-                if (hasStats) {
-                    JsonObject stats = result.getAsJsonObject("stats");
-                    playtime = stats.has("playtimeSec") && !stats.get("playtimeSec").isJsonNull()
-                            ? stats.get("playtimeSec").getAsLong() : 0L;
-                    sessions = jsonInt(stats, "sessionsCount", 0);
-                    deaths = jsonInt(stats, "deaths", 0);
-                }
-                playerInfos.put(sender.id(), new PlayerInfo(true, online, serverName, hasStats,
-                        Math.max(0L, playtime), Math.max(0, sessions), Math.max(0, deaths)));
-            } catch (RuntimeException ignored) {
-                playerInfos.put(sender.id(), PlayerInfo.UNAVAILABLE);
-            }
-        })).exceptionally(error -> {
-            minecraft.execute(() -> {
-                if (isRequestCurrent(epoch, stamp)) playerInfos.put(sender.id(), PlayerInfo.UNAVAILABLE);
-            });
-            return null;
-        });
-    }
-
-    private void drawSenderTooltip(GuiGraphics g, Message message, int viewportW, int viewportH) {
-        Sender sender = message.sender;
-        String minecraftName = sender.minecraftName().isEmpty() ? message.author : sender.minecraftName();
-        String handle = sender.handle().isEmpty() ? "" : "@" + sender.handle();
-        String display = message.author;
-        boolean showDisplay = !display.isEmpty() && !display.equals(minecraftName);
-        PlayerInfo info = playerInfos.get(sender.id());
-        int headerLines = 2 + (showDisplay ? 1 : 0);
-        int headerH = Math.max(20, headerLines * 10);
-        int restH = 10;
-        if (info != null) {
-            restH = !info.available() ? 10 : info.hasStats() ? 30 : 0;
-        }
-        int w = 218;
-        int h = 8 + headerH + 2 + 5 + 10 + 3 + restH + 6;
-        int x = Mth.clamp(mouseX + 12, 4, Math.max(4, viewportW - w - 4));
-        int y = Mth.clamp(mouseY + 12, 4, Math.max(4, viewportH - h - 4));
-        glassFrame(g, x, y, w, h);
-        ChatPlayerPicker.drawAvatar(g, minecraft, sender.avatar(), sender.skin(), sender.profileId(),
-                "avatar" + message.avatar, message.pending, x + 8, y + 8, 20);
-        int textX = x + 32;
-        int ty = y + 7;
-        g.drawString(font, font.plainSubstrByWidth(minecraftName, w - 40), textX, ty, WHITE, true);
-        ty += 10;
-        if (!handle.isEmpty()) {
-            g.drawString(font, font.plainSubstrByWidth(handle, w - 40), textX, ty, MUTED, false);
-        }
-        ty += 10;
-        if (showDisplay) {
-            g.drawString(font, font.plainSubstrByWidth(display, w - 40), textX, ty, 0xffe5edf5, false);
-        }
-        int sepY = y + 8 + headerH + 2;
-        g.hLine(x + 7, x + w - 8, sepY, 0x559da7b7);
-        int ly = sepY + 5;
-        if (info == null) {
-            g.drawString(font, tr("screen.mediachat.player.loading"), x + 8, ly, MUTED, false);
-            return;
-        }
-        String presence = info.online() ? tr("screen.mediachat.player.online") : tr("screen.mediachat.player.offline");
-        int presenceColor = info.online() ? 0xff7be088 : 0xff8f9aa8;
-        g.fill(x + 8, ly + 2, x + 12, ly + 6, presenceColor);
-        String presenceLine = presence + (info.online() && !info.serverName().isBlank() ? " · " + info.serverName() : "");
-        g.drawString(font, font.plainSubstrByWidth(presenceLine, w - 30), x + 16, ly, presenceColor, false);
-        ly += 13;
-        if (!info.available()) {
-            g.drawString(font, tr("screen.mediachat.player.unavailable"), x + 8, ly, MUTED, false);
-        } else if (info.hasStats()) {
-            g.drawString(font, tr("screen.mediachat.player.playtime", formatPlaytime(info.playtimeSec())),
-                    x + 8, ly, 0xffe5edf5, false);
-            ly += 10;
-            g.drawString(font, tr("screen.mediachat.player.sessions", info.sessionsCount()),
-                    x + 8, ly, 0xffe5edf5, false);
-            ly += 10;
-            g.drawString(font, tr("screen.mediachat.player.deaths", info.deaths()),
-                    x + 8, ly, 0xffe5edf5, false);
-        }
-    }
-
-    private static String formatPlaytime(long seconds) {
-        long total = Math.max(0L, seconds);
-        long hours = total / 3600L;
-        long minutes = (total % 3600L) / 60L;
-        if (hours > 0) return hours + " ч " + minutes + " мин";
-        if (minutes > 0) return minutes + " мин";
-        return total + " с";
     }
 
     private static String tr(String key, Object... args) {
@@ -1310,9 +1196,11 @@ public final class ChatPreview extends ModularUIScreen {
             String profile = jsonString(row, "senderProfileId", "");
             if (!profile.isEmpty()) profileId = UUID.fromString(profile);
         } catch (IllegalArgumentException ignored) {}
+        ChatNameStyle.recordFromMessageJson(row);
         Sender sender = new Sender(senderId, jsonString(row, "senderAvatarUrl", ""),
                 jsonString(row, "senderSkinUrl", ""), profileId, jsonString(row, "senderMinecraftName", ""),
-                jsonString(row, "senderHandle", ""));
+                jsonString(row, "senderHandle", ""),
+                ChatNameStyle.normalize(jsonString(row, "senderChatNameStyle", ChatNameStyle.MINECRAFT)));
         boolean self = !senderId.isEmpty() ? senderId.equals(playerSender.id()) : author.equals(playerName);
         long createdAt = 0;
         try {
@@ -1324,9 +1212,11 @@ public final class ChatPreview extends ModularUIScreen {
             JsonObject replyObj = row.getAsJsonObject("reply");
             String replyId = jsonString(replyObj, "id", replyToId);
             String replyName = jsonString(replyObj, "senderName", "");
+            String replyMcName = jsonString(replyObj, "senderMinecraftName", "");
+            String replyStyle = ChatNameStyle.normalize(jsonString(replyObj, "senderChatNameStyle", ChatNameStyle.MINECRAFT));
             String replyText = jsonString(replyObj, "text", "");
-            if (!replyId.isEmpty() || !replyName.isEmpty() || !replyText.isEmpty()) {
-                reply = new Reply(replyId, replyName, replyText);
+            if (!replyId.isEmpty() || !replyName.isEmpty() || !replyMcName.isEmpty() || !replyText.isEmpty()) {
+                reply = new Reply(replyId, replyName, replyMcName, replyStyle, replyText);
             }
             if (replyToId.isEmpty()) replyToId = replyId;
         }
@@ -1835,7 +1725,8 @@ public final class ChatPreview extends ModularUIScreen {
         ChatNetwork.SessionStamp stamp = activeSession;
         String replyToId = replySource != null && !replySource.id.isEmpty() ? replySource.id : "";
         Reply pendingReply = replySource != null
-                ? new Reply(replySource.id, replySender(replySource), replySource.text)
+                ? new Reply(replySource.id, replySource.author, replySource.sender.minecraftName(),
+                        replySource.sender.chatNameStyle(), replySource.text)
                 : null;
         List<Span<MessageMedia>> inline = target.emoji.spans(text);
         if (!inline.isEmpty()) {
@@ -1899,7 +1790,7 @@ public final class ChatPreview extends ModularUIScreen {
                 JsonObject row = response.getAsJsonObject("message");
                 Message saved = parseMessage(row, target.reactions);
                 reconcileSentMessage(target, saved);
-                ChatHud.observe(minecraft, row);
+                ChatHud.observe(minecraft, channelId, target.channelKind(), row);
             } catch (RuntimeException error) {
                 setStatus("Ошибка ответа сервера", 4500);
             }
@@ -1946,7 +1837,7 @@ public final class ChatPreview extends ModularUIScreen {
         }
         Box panel = box("panel");
         vanilla.setActive(popup == Popup.NONE && !listing && current == local && !attachLink && pendingUpload == null);
-        glassFrame(g, panel.x, panel.y, panel.w, panel.h);
+        chatSurface(g, panel.x, panel.y, panel.w, panel.h, 0x9c1d1d1d);
         if (splitView()) drawSidebar(g);
         if (listing) {
             drawList(g, listArea());
@@ -1975,8 +1866,12 @@ public final class ChatPreview extends ModularUIScreen {
                 }
             }
             if (hover != null && !hover.message.sender.id().isEmpty()) {
-                requestPlayerInfo(hover.message.sender);
-                drawSenderTooltip(g, hover.message, virtualWidth(), virtualHeight());
+                Message message = hover.message();
+                Sender sender = message.sender();
+                var player = new ChatPlayerTooltip.Player(sender.id(), sender.profileId(),
+                        sender.preferredName(message.author()), sender.minecraftName(), message.author(),
+                        ChatNameStyle.normalizeHandle(sender.handle()), sender.avatar(), sender.skin(), "avatar" + message.avatar());
+                ChatPlayerTooltip.draw(g, minecraft, player, x, y, virtualWidth(), virtualHeight());
             }
         }
         if (!listing && current == local && popup == Popup.NONE) {
@@ -2522,11 +2417,16 @@ public final class ChatPreview extends ModularUIScreen {
 
     private void drawSidebar(GuiGraphics g) {
         Box area = listArea();
-        glassFrame(g, area.x, area.y - 28, area.w, area.h + 28);
+        chatSurface(g, area.x, area.y - 28, area.w, area.h + 28, 0x9c1d1d1d);
         g.drawString(font, "Чаты", area.x + 9, area.y - 18, WHITE, true);
         menuButton(g, new Box(area.right() - 37, area.y - 22, 31, 17), "ЛС +", this::openDirect);
         if (area.w >= 132) menuButton(g, new Box(area.right() - 83, area.y - 22, 43, 17), "Группы", this::openGroups);
         drawList(g, area);
+    }
+
+    private static void chatSurface(GuiGraphics g, int x, int y, int width, int height, int color) {
+        g.fill(x + 1, y + 1, x + width - 1, y + height - 1, color);
+        g.renderOutline(x, y, width, height, 0xbf333333);
     }
 
     private void drawList(GuiGraphics g, Box area) {
@@ -2543,7 +2443,7 @@ public final class ChatPreview extends ModularUIScreen {
             slot(g, x + w + 1, area.y, 8, track + 2, 0xff444444);
             button(g, x + w + 2, area.y + 1 + pos, 6, thumb, false);
         }
-        glassSlot(g, x, area.y, w, track + 2, 0x7a161c25);
+        chatSurface(g, x, area.y, w, track + 2, 0x7a171717);
         Box inner = new Box(x + 1, area.y + 1, w - 2, track);
         scissor(g, inner.x, inner.y, inner.right(), inner.bottom());
         for (int i = listScroll; i < Math.min(listScroll + rows, chats.size()); i++) {
@@ -2551,8 +2451,8 @@ public final class ChatPreview extends ModularUIScreen {
             int y = inner.y + ROW * (i - listScroll);
             Box row = new Box(inner.x, y, inner.w, ROW);
             boolean hovered = row.contains(mouseX, mouseY);
-            int fill = chat == current ? 0xb73d5265 : hovered ? 0xa7394759 : 0x6026303d;
-            glassSlot(g, row.x, row.y, row.w, row.h, fill);
+            int fill = chat == current ? 0xc422382d : hovered ? 0xa7303030 : 0x60222222;
+            chatSurface(g, row.x, row.y, row.w, row.h, fill);
             targets.add(new Target(row, () -> select(chat)));
             int left = row.x + 5;
             slot(g, left, y + 4, 22, 22, 0xff575757);
@@ -2752,16 +2652,16 @@ public final class ChatPreview extends ModularUIScreen {
 
     private MessageMetrics measureMessage(Message m, int lineWidth, boolean load, boolean reactions, boolean fetchImages,
                                           boolean splitMessages) {
-        String name = m.header();
-        int nameColor = m.pending ? MUTED : (menus.enabled(Setting.COLORS) ? COLORS[m.avatar] : WHITE);
-        var heading = Component.literal(name + " ").withColor(nameColor);
+        String name = m.sender.preferredName(m.author.isEmpty() ? NAMES[m.avatar] : m.author);
+        String handle = ChatNameStyle.containsHandle(name, m.sender.handle()) ? "" : m.sender.handle();
+        var heading = (m.pending ? ChatNameColor.solid(MUTED) : ChatNameStyle.colorsFor(m.sender.id()))
+                .label(name, ChatNameStyle.normalizeHandle(handle), Style.EMPTY).append(": ");
         int cursor = 0;
         int textColor = m.pending ? MUTED : WHITE;
         for (int i = 0; i < m.inline.size(); i++) {
             var span = m.inline.get(i);
             heading.append(MediaPicker.format(m.text.substring(cursor, span.start()), textColor));
-            int glyph = INLINE_BASE + i;
-            heading.append(Component.literal(Character.toString(glyph)).withStyle(style -> style.withFont(INLINE_FONT)));
+            heading.append(MediaPicker.inlineGlyph(i));
             cursor = span.end();
         }
         heading.append(MediaPicker.format(m.text.substring(cursor), textColor));
@@ -2890,7 +2790,7 @@ public final class ChatPreview extends ModularUIScreen {
         int frameH = Math.max(10, bounds.h - barReserve);
         boolean showScrollbar = maxScroll > 0;
         int contentRightPad = showScrollbar ? HISTORY_SCROLLBAR_W + 2 : 0;
-        glassSlot(g, bounds.x + 6, bounds.y, bounds.w - 12, frameH, 0x9c131921);
+        chatSurface(g, bounds.x + 6, bounds.y, bounds.w - 12, frameH, 0x9c171717);
         Box area = new Box(bounds.x + 7, bounds.y + 1, Math.max(20, bounds.w - 14 - contentRightPad), Math.max(8, frameH - 2));
         lastHistoryAreaH = area.h;
         historyTrackBox = null;
@@ -2948,7 +2848,7 @@ public final class ChatPreview extends ModularUIScreen {
                         for (var line : lines) {
                             g.drawString(font, line, left + 2, top, WHITE);
                             Box lineBounds = new Box(left + 2, top, Math.min(systemLineWidth - 4, font.width(line)), LINE).clippedTo(area);
-                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, line, false));
+                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, left + 2, line, ChatVanillaBridge.SERVER_TOOLTIP));
                             top += LINE;
                         }
                     }
@@ -2962,7 +2862,8 @@ public final class ChatPreview extends ModularUIScreen {
                         for (var line : lines) {
                             g.drawString(font, line, left, top, PRIVATE_SYSTEM_COLOR);
                             Box lineBounds = new Box(left, top, Math.min(systemLineWidth, font.width(line)), LINE).clippedTo(area);
-                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, line, true));
+                            Component tooltip = entry.isPrivate() ? ChatVanillaBridge.PRIVATE_TOOLTIP : ChatVanillaBridge.SERVER_TOOLTIP;
+                            if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, left, line, tooltip));
                             top += LINE;
                         }
                     }
@@ -2995,7 +2896,7 @@ public final class ChatPreview extends ModularUIScreen {
                     bubbleWidth = contentWidth + inset + 5;
                     bubbleLeft = own ? area.right() - bubbleWidth - 3 + slide : area.x + 3 - slide;
                     contentLeft = bubbleLeft + inset;
-                    glassSlot(g, bubbleLeft, y + 1, bubbleWidth, h - 2, own ? 0xb7355059 : 0xb32c3543);
+                    chatSurface(g, bubbleLeft, y + 1, bubbleWidth, h - 2, own ? 0xb722382d : 0xb3252525);
                 }
                 if (mentioned) {
                     int backdropLeft = splitMessages ? bubbleLeft : area.x + 1;
@@ -3038,7 +2939,8 @@ public final class ChatPreview extends ModularUIScreen {
                 }
                 if (metrics.linkAttachment()) {
                     menuButton(g, new Box(left, top, 98, 13), "Открыть медиа",
-                            () -> net.minecraft.Util.getPlatform().openUri(java.net.URI.create(m.image.substring("link:".length()))));
+                            () -> handleComponentClicked(Style.EMPTY.withClickEvent(new ClickEvent(
+                                    ClickEvent.Action.OPEN_URL, m.image.substring("link:".length())))));
                     top += 15;
                 }
                 if (m.media != null) {
@@ -3251,8 +3153,8 @@ public final class ChatPreview extends ModularUIScreen {
     private void drawInline(GuiGraphics g, Message m, FormattedCharSequence line, int left, int top) {
         int[] x = {left};
         line.accept((index, style, codepoint) -> {
-            int slot = codepoint - INLINE_BASE;
-            if (slot >= 0 && slot < m.inline.size() && INLINE_FONT.equals(style.getFont())) {
+            int slot = MediaPicker.inlineIndex(codepoint, style);
+            if (slot >= 0 && slot < m.inline.size()) {
                 MessageMedia item = m.inline.get(slot).item();
                 Box box = new Box(x[0], top - 1, 10, 10);
                 if (!canViewPacks) {
@@ -3369,8 +3271,7 @@ public final class ChatPreview extends ModularUIScreen {
         if (!own && !message.sender.id().isEmpty()) {
             items.add(new MenuAction(tr("screen.mediachat.msg.message"), false, () -> {
                 popup = Popup.NONE;
-                startDirect(message.sender.id(), message.sender.minecraftName().isEmpty()
-                        ? message.author : message.sender.minecraftName());
+                startDirect(message.sender.id(), message.sender.preferredName(message.author));
             }));
         }
         if (items.isEmpty()) {
@@ -3407,7 +3308,7 @@ public final class ChatPreview extends ModularUIScreen {
         g.drawString(font, font.plainSubstrByWidth(message.sender.label(message.author), w - 16), x + 8, y + 9, WHITE, true);
         menuButton(g, new Box(x + 7, y + 23, w - 14, 18), "Написать", () -> {
             popup = Popup.NONE;
-            startDirect(message.sender.id(), message.sender.minecraftName().isEmpty() ? message.author : message.sender.minecraftName());
+            startDirect(message.sender.id(), message.sender.preferredName(message.author));
         });
         if (!message.sender.handle().isEmpty()) {
             menuButton(g, new Box(x + 7, y + 43, w - 14, 18), "Скопировать @ник", () -> {
@@ -3776,29 +3677,27 @@ public final class ChatPreview extends ModularUIScreen {
 
     private Style systemStyleAt(double x, double y) {
         SystemLine line = systemLineAt(x, y);
-        return line == null ? null : font.getSplitter().componentStyleAtWidth(line.text, (int) (x - line.bounds.x));
+        return line == null ? null : font.getSplitter().componentStyleAtWidth(line.text, (int) (x - line.textX));
     }
 
     private void renderSystemHover(GuiGraphics g, int x, int y) {
         SystemLine line = systemLineAt(x, y);
         if (line == null) return;
-        Style style = font.getSplitter().componentStyleAtWidth(line.text, x - line.bounds.x);
+        Style style = font.getSplitter().componentStyleAtWidth(line.text, x - line.textX);
         HoverEvent hover = style != null ? style.getHoverEvent() : null;
         if (hover != null) {
-            if (hover.getAction() == HoverEvent.Action.SHOW_TEXT && line.isPrivate) {
+            if (hover.getAction() == HoverEvent.Action.SHOW_TEXT) {
                 Component inner = hover.getValue(HoverEvent.Action.SHOW_TEXT);
                 List<Component> tooltip = new ArrayList<>();
                 if (inner != null) tooltip.add(inner);
-                tooltip.add(Component.literal(ChatVanillaBridge.PRIVATE_TOOLTIP).withColor(PRIVATE_SYSTEM_COLOR));
+                tooltip.add(line.sourceTooltip.copy().withColor(PRIVATE_SYSTEM_COLOR));
                 g.renderTooltip(font, tooltip, java.util.Optional.empty(), x, y);
             } else {
                 g.renderComponentHoverEffect(font, style, x, y);
             }
             return;
         }
-        if (line.isPrivate) {
-            g.renderTooltip(font, Component.literal(ChatVanillaBridge.PRIVATE_TOOLTIP), x, y);
-        }
+        g.renderTooltip(font, line.sourceTooltip, x, y);
     }
 
     @Override
@@ -3876,7 +3775,7 @@ public final class ChatPreview extends ModularUIScreen {
     @Override
     public boolean keyPressed(int key, int scan, int mods) {
         if (vanilla.keyPressed(key, scan, mods)) return true;
-        if (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_F8) {
+        if (key == GLFW.GLFW_KEY_ESCAPE || PreviewKeys.matchesMediaChat(key, scan)) {
             if (popup == Popup.MENU) menus.cancel();
             else if (popup == Popup.DIRECT) closeDirect();
             else if (popup != Popup.NONE) popup = Popup.NONE;
@@ -3910,6 +3809,13 @@ public final class ChatPreview extends ModularUIScreen {
             }
         }
         return true;
+    }
+
+    void pauseForVanilla() {
+        if (popup == Popup.MENU) menus.cancel();
+        else if (popup == Popup.DIRECT) closeDirect();
+        popup = Popup.NONE;
+        if (input != null) current.draft = input.getValue();
     }
 
     @Override

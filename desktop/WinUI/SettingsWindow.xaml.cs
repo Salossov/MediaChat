@@ -6,6 +6,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.System;
 
@@ -15,6 +16,8 @@ public sealed partial class SettingsWindow : Window
 {
     private bool closingWithMain;
     private bool updatingJavaChoice;
+    private bool updatingLanguageChoice;
+    private bool updatingChatNameChoice;
     private bool javaRefreshPending;
     private bool closed;
     private FrameworkElement selectedPane;
@@ -35,6 +38,7 @@ public sealed partial class SettingsWindow : Window
         UpdateInstalledJavaMessage();
         RefreshJavaCatalog();
         RefreshControls();
+        RefreshLocalizedRuntimeText();
         Navigation.SelectedItem = Controller.IsAuthenticated ? BuildNav : ConnectionNav;
         MainWindow.ConfigureTitleBar(this, Shell, TitleArea, DragArea, LeftCaptionInset, RightCaptionInset);
 
@@ -161,6 +165,14 @@ public sealed partial class SettingsWindow : Window
             case nameof(DesktopController.InstalledJavaStatus):
                 UpdateInstalledJavaMessage();
                 break;
+            case nameof(DesktopController.Language):
+                RefreshLocalizedRuntimeText();
+                break;
+            case nameof(DesktopController.ChatNameStyle):
+            case nameof(DesktopController.AccountName):
+            case nameof(DesktopController.AccountMinecraftName):
+                RefreshChatNameControls();
+                break;
             case nameof(DesktopController.IsBusy):
             case nameof(DesktopController.HasProgress):
             case nameof(DesktopController.IsProgressIndeterminate):
@@ -205,6 +217,8 @@ public sealed partial class SettingsWindow : Window
         ArchiveExport.Visibility = Controller.IsAuthenticated && export ? Visibility.Visible : Visibility.Collapsed;
         DirectFolderHint.Visibility = Controller.ShowsDirectFolderFallbackHint ? Visibility.Visible : Visibility.Collapsed;
         RefreshJavaControls();
+        RefreshLanguageControls();
+        RefreshChatNameControls();
         BuildSignInHint.Visibility = Controller.IsAuthenticated ? Visibility.Collapsed : Visibility.Visible;
         BuildLauncherHint.Visibility = Controller.IsAuthenticated && !launcherSelected ? Visibility.Visible : Visibility.Collapsed;
         MediaChatSignInHint.Visibility = Controller.IsAuthenticated ? Visibility.Collapsed : Visibility.Visible;
@@ -363,13 +377,93 @@ public sealed partial class SettingsWindow : Window
         UpdateAddressFeedback();
     }
 
+    private string T(string russian, string english) => Controller.L(russian, english, Controller.Language);
+
+    private void RefreshLocalizedRuntimeText()
+    {
+        Title = T("Настройки MediaChat", "MediaChat Settings");
+        RefreshLanguageControls();
+        RefreshChatNameControls();
+        UpdateAddressFeedback();
+        RefreshLocationLinks();
+    }
+
+    private void RefreshLanguageControls()
+    {
+        var language = string.Equals(Controller.Language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "ru";
+        updatingLanguageChoice = true;
+        try
+        {
+            LanguageChoice.SelectedItem = language == "en" ? LanguageEnglishOption : LanguageRussianOption;
+        }
+        finally { updatingLanguageChoice = false; }
+    }
+
+    private void RefreshChatNameControls()
+    {
+        var authenticated = Controller.IsAuthenticated;
+        var canEdit = authenticated && Controller.IsReady;
+        ChatNameDisplayOption.IsEnabled = canEdit;
+        ChatNameMinecraftOption.IsEnabled = canEdit;
+        ChatNameAuthHint.Visibility = authenticated ? Visibility.Collapsed : Visibility.Visible;
+
+        var useMinecraft = string.Equals(Controller.ChatNameStyle, "minecraft", StringComparison.OrdinalIgnoreCase);
+        updatingChatNameChoice = true;
+        try
+        {
+            ChatNameDisplayOption.IsChecked = !useMinecraft;
+            ChatNameMinecraftOption.IsChecked = useMinecraft;
+        }
+        finally { updatingChatNameChoice = false; }
+
+        if (!authenticated)
+        {
+            ChatNameDisplayPreview.Visibility = Visibility.Collapsed;
+            ChatNameMinecraftPreview.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ChatNameDisplayPreview.Text = string.IsNullOrWhiteSpace(Controller.AccountName)
+            ? string.Empty
+            : T("Текущее: ", "Current: ") + Controller.AccountName;
+        ChatNameDisplayPreview.Visibility = string.IsNullOrWhiteSpace(ChatNameDisplayPreview.Text)
+            ? Visibility.Collapsed : Visibility.Visible;
+
+        ChatNameMinecraftPreview.Text = string.IsNullOrWhiteSpace(Controller.AccountMinecraftName)
+            ? T("Ник Minecraft не указан", "Minecraft name not available")
+            : T("Текущий: ", "Current: ") + Controller.AccountMinecraftName;
+        ChatNameMinecraftPreview.Visibility = Visibility.Visible;
+    }
+
+    private void RefreshLocationLinks()
+    {
+        ServerLink.RefreshLocalization();
+        BuildSelectedPathLink.RefreshLocalization();
+        MediaChatSelectedPathLink.RefreshLocalization();
+        LauncherPathLink.RefreshLocalization();
+        ApplicationPathLink.RefreshLocalization();
+        RefreshLocationLinksInTree(InstalledJavaList?.ItemsPanelRoot);
+    }
+
+    private static void RefreshLocationLinksInTree(DependencyObject root)
+    {
+        if (root == null) return;
+        if (root is LocationLink link)
+        {
+            link.RefreshLocalization();
+            return;
+        }
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++) RefreshLocationLinksInTree(VisualTreeHelper.GetChild(root, i));
+    }
+
     private void UpdateAddressFeedback()
     {
         ApplyServer.IsEnabled = Controller.CanApplyOrigin && !string.IsNullOrWhiteSpace(Address.Text);
         var edited = Controller.ServerReady && Controller.CanApplyOrigin &&
             !string.Equals(Address.Text, Controller.Origin, StringComparison.Ordinal);
-        ConnectionText.Text = edited ? "Изменения не применены" :
-            string.IsNullOrEmpty(Controller.ConnectionStatus) ? "Сервер не подключен" : Controller.ConnectionStatus;
+        ConnectionText.Text = edited ? T("Изменения не применены", "Changes not applied") :
+            string.IsNullOrEmpty(Controller.ConnectionStatus) ? T("Сервер не подключен", "Server not connected") : Controller.ConnectionStatus;
         ConnectionText.Visibility = AddressError.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         var showServerLink = AddressError.Visibility != Visibility.Visible &&
             Controller.CanApplyOrigin && MatchesVerifiedAddress;
@@ -449,6 +543,35 @@ public sealed partial class SettingsWindow : Window
     {
         await Controller.SetAutomaticAppUpdatesAsync(AutomaticApp.IsChecked == true);
         AutomaticApp.IsChecked = Controller.AutomaticAppUpdates;
+    }
+
+    private async void SelectLanguage(object sender, SelectionChangedEventArgs args)
+    {
+        if (updatingLanguageChoice || LanguageChoice.SelectedItem is not ComboBoxItem { Tag: string language }) return;
+        if (string.Equals(language, Controller.Language, StringComparison.OrdinalIgnoreCase)) return;
+        LanguageChoice.IsEnabled = false;
+        try { await Controller.SetLanguageAsync(language); }
+        finally
+        {
+            if (!closed)
+            {
+                RefreshLocalizedRuntimeText();
+                LanguageChoice.IsEnabled = true;
+            }
+        }
+    }
+
+    private async void SelectChatNameStyle(object sender, RoutedEventArgs args)
+    {
+        if (updatingChatNameChoice || sender is not RadioButton { Tag: string style }) return;
+        if (!Controller.IsAuthenticated || !Controller.IsReady)
+        {
+            RefreshChatNameControls();
+            return;
+        }
+        if (string.Equals(style, Controller.ChatNameStyle, StringComparison.OrdinalIgnoreCase)) return;
+        await Controller.SetChatNameStyleAsync(style);
+        RefreshChatNameControls();
     }
 
     private async void SetBackgroundService(object sender, RoutedEventArgs args)

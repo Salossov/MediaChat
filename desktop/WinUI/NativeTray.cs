@@ -136,10 +136,10 @@ internal sealed class NativeTray : IDisposable
         uint command;
         try
         {
-            AppendMenu(menu, 0, RestoreCommand, "Открыть MediaChat");
-            AppendMenu(menu, 0, SettingsCommand, "Настройки");
+            AppendMenu(menu, 0, RestoreCommand, DesktopUiText.Translate("Открыть MediaChat", "Open MediaChat"));
+            AppendMenu(menu, 0, SettingsCommand, DesktopUiText.Translate("Настройки", "Settings"));
             AppendMenu(menu, Separator, 0, null);
-            AppendMenu(menu, 0, ExitCommand, "Завершить работу");
+            AppendMenu(menu, 0, ExitCommand, DesktopUiText.Translate("Завершить работу", "Exit"));
             SetForegroundWindow(window);
             command = TrackPopupMenu(menu, RightButton | ReturnCommand, location.X, location.Y, 0, window, 0);
             PostMessage(window, 0, 0, 0);

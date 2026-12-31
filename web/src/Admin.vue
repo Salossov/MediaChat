@@ -10,6 +10,7 @@ import {
   Lock,
   Menu,
   Package,
+  Plus,
   Search,
   Server,
   Shield,
@@ -25,6 +26,7 @@ import './workspace-surfaces.css'
 import './admin.css'
 import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'
+import { MAX_ROLE_GRADIENT_STOPS, ROLE_COLOR_PATTERN, sampleRoleColor, validRoleGradient, type RoleGradientStop } from './roleGradient'
 import AdminSkinFace from './AdminSkinFace.vue'
 import ModpackAdmin from './ModpackAdmin.vue'
 import Servers from './Servers.vue'
@@ -60,6 +62,7 @@ type Role = {
   id: string
   name: string
   color: string
+  gradientStops?: RoleGradientStop[] | null
   position: number
   allow: string[]
   deny: string[]
@@ -67,6 +70,8 @@ type Role = {
 }
 type RoleEvent = { id: number; actorName: string | null; createdAt: string }
 type RoleTab = 'basic' | 'permissions' | 'minecraft' | 'members' | 'history'
+const DEFAULT_ROLE_COLOR = '#82dfbf'
+const DEFAULT_GRADIENT_END = '#a1b5ff'
 
 type Report = {
   id: string
@@ -213,7 +218,56 @@ const visibleRoles = computed(() =>
 const roleById = computed(() => new Map(visibleRoles.value.map(role => [role.id, role])))
 
 function cloneRole(role: Role): Role {
-  return { ...role, allow: [...role.allow], deny: [...role.deny] }
+  return {
+    ...role,
+    gradientStops: validRoleGradient(role.gradientStops) ? role.gradientStops.map(stop => ({ ...stop })) : null,
+    allow: [...role.allow],
+    deny: [...role.deny],
+  }
+}
+
+function roleColorStyle(role: Pick<Role, 'color' | 'gradientStops'>) {
+  const stops = role.gradientStops
+  const background = validRoleGradient(stops)
+    ? `linear-gradient(90deg, ${stops.map(stop => `${stop.color} ${stop.position}%`).join(', ')})`
+    : ROLE_COLOR_PATTERN.test(role.color) ? role.color : '#ffffff'
+  return { '--adm-role-color': background }
+}
+
+function setRoleGradient(enabled: boolean) {
+  const draft = roleDraft.value
+  if (!draft) return
+  draft.color = draft.gradientStops?.[0]?.color ?? draft.color
+  draft.gradientStops = enabled
+    ? [{ color: draft.color, position: 0 }, { color: DEFAULT_GRADIENT_END, position: 100 }]
+    : null
+}
+
+function addGradientStop() {
+  const stops = roleDraft.value?.gradientStops
+  if (!stops || stops.length >= MAX_ROLE_GRADIENT_STOPS) return
+  let gap = 1
+  for (let index = 2; index < stops.length; index++) {
+    if (stops[index]!.position - stops[index - 1]!.position > stops[gap]!.position - stops[gap - 1]!.position) gap = index
+  }
+  const position = Math.floor((stops[gap - 1]!.position + stops[gap]!.position) / 2)
+  stops.splice(gap, 0, { color: sampleRoleColor(stops, position), position })
+}
+
+function setGradientPosition(index: number, event: Event) {
+  const stops = roleDraft.value?.gradientStops
+  if (!stops || index === 0 || index >= stops.length - 1) return
+  const input = event.target as HTMLInputElement
+  const stop = stops[index]!
+  if (Number.isFinite(input.valueAsNumber)) {
+    stop.position = Math.max(stops[index - 1]!.position + 1, Math.min(stops[index + 1]!.position - 1, Math.round(input.valueAsNumber)))
+  }
+  input.value = String(stop.position)
+}
+
+function removeGradientStop(index: number) {
+  const stops = roleDraft.value?.gradientStops
+  if (stops && index > 0 && index < stops.length - 1) stops.splice(index, 1)
 }
 
 function rolePositionOf(user: User): number {
@@ -304,6 +358,20 @@ const selectedRole = computed(() =>
   isCreatingRole.value ? null : visibleRoles.value.find(role => role.id === selectedRoleId.value) ?? null
 )
 const displayRole = computed(() => roleDraft.value ?? selectedRole.value)
+const rolePreview = computed(() => {
+  const role = displayRole.value
+  const stops = role && role.id !== 'everyone'
+    ? validRoleGradient(role.gradientStops) ? role.gradientStops : [{ color: role.color, position: 0 }]
+    : []
+  function samples(name: string, brightness: number) {
+    const characters = Array.from(name)
+    return characters.map((character, index) => ({
+      character,
+      color: sampleRoleColor(stops, 100 * index / Math.max(1, characters.length - 1), brightness),
+    }))
+  }
+  return { name: samples('PlayerOne', 1), handle: samples('@playerone', 0.8) }
+})
 const filteredRoles = computed(() => {
   const term = roleSearch.value.trim().toLocaleLowerCase('ru')
   return visibleRoles.value.filter(role => role.name.toLocaleLowerCase('ru').includes(term))
@@ -329,15 +397,25 @@ function sameSet(a: string[], b: string[]): boolean {
   return true
 }
 
+function sameGradient(a: RoleGradientStop[] | null | undefined, b: RoleGradientStop[] | null | undefined): boolean {
+  const left = a ?? []
+  const right = b ?? []
+  return left.length === right.length && left.every((stop, index) =>
+    stop.color.toLowerCase() === right[index]!.color.toLowerCase() && stop.position === right[index]!.position,
+  )
+}
+
 const roleDraftDirty = computed(() => {
   const draft = roleDraft.value
   if (!draft) return false
-  if (!draft.id) return draft.name.trim().length > 0 || draft.allow.length > 0 || draft.deny.length > 0
+  if (!draft.id) return draft.name.trim().length > 0 || draft.color !== DEFAULT_ROLE_COLOR || !!draft.gradientStops
+    || Number(draft.position) !== 1 || draft.allow.length > 0 || draft.deny.length > 0
   const saved = roleById.value.get(draft.id)
   if (!saved) return true
   return (
     draft.name.trim() !== saved.name ||
     draft.color.toLowerCase() !== saved.color.toLowerCase() ||
+    !sameGradient(draft.gradientStops, saved.gradientStops) ||
     Number(draft.position) !== saved.position ||
     !sameSet(draft.allow, saved.allow) ||
     !sameSet(draft.deny, saved.deny)
@@ -597,7 +675,7 @@ function newRole() {
   isCreatingRole.value = true
   selectedRoleId.value = ''
   roleTab.value = 'basic'
-  roleDraft.value = { id: '', name: '', color: '#82dfbf', position: 1, allow: [], deny: [], system: false }
+  roleDraft.value = { id: '', name: '', color: DEFAULT_ROLE_COLOR, gradientStops: null, position: 1, allow: [], deny: [], system: false }
 }
 
 function selectRole(role: Role) {
@@ -620,7 +698,7 @@ function resetRoleDraft() {
   confirmDeleteRoleId.value = ''
   error.value = ''
   if (!roleDraft.value.id) {
-    roleDraft.value = { id: '', name: '', color: '#82dfbf', position: 1, allow: [], deny: [], system: false }
+    roleDraft.value = { id: '', name: '', color: DEFAULT_ROLE_COLOR, gradientStops: null, position: 1, allow: [], deny: [], system: false }
     return
   }
   const saved = roleById.value.get(roleDraft.value.id)
@@ -661,15 +739,20 @@ function permissionTitle(permission: string): string {
 
 async function saveRole() {
   if (!roleDraft.value || busy.value) return
-  const { id, name, color, position, allow, deny } = roleDraft.value
+  const { id, name, gradientStops, position, allow, deny } = roleDraft.value
+  const color = gradientStops?.[0]?.color ?? roleDraft.value.color
   const cleanName = name.trim()
   const numericPosition = Number(position)
   if (!cleanName) {
     error.value = 'Укажите название роли'
     return
   }
-  if (!/^#[0-9a-f]{6}$/i.test(color)) {
-    error.value = 'Укажите цвет в формате #RRGGBB'
+  if (!ROLE_COLOR_PATTERN.test(color)) {
+    error.value = site.t('Укажите цвет в формате #RRGGBB', 'Enter a color in #RRGGBB format')
+    return
+  }
+  if (gradientStops != null && !validRoleGradient(gradientStops)) {
+    error.value = site.t('Проверьте цвета и позиции градиента', 'Check the gradient colors and positions')
     return
   }
   if (!Number.isSafeInteger(numericPosition) || numericPosition < 1) {
@@ -688,6 +771,7 @@ async function saveRole() {
       ...(id ? { id } : {}),
       name: cleanName,
       color,
+      gradientStops: gradientStops ?? null,
       position: numericPosition,
       allow,
       deny,
@@ -1083,7 +1167,7 @@ onBeforeUnmount(() => {
                         :key="role.id"
                         class="admin-role-dot"
                         :title="role.name"
-                        :style="{ backgroundColor: role.color }"
+                        :style="roleColorStyle(role)"
                       ></span>
                     </span>
                   </button>
@@ -1189,7 +1273,7 @@ onBeforeUnmount(() => {
                         :disabled="roleOptionState(selectedUser, role).disabled || busy"
                         @change="toggleUserRole(selectedUser, role, ($event.target as HTMLInputElement).checked)"
                       >
-                      <span class="admin-role-dot" :style="{ backgroundColor: role.color }"></span>
+                      <span class="admin-role-dot" :style="roleColorStyle(role)"></span>
                       <span>{{ role.name }}</span>
                       <span v-if="roleOptionState(selectedUser, role).reason" class="adm-role-lock-tag">
                         {{ roleOptionState(selectedUser, role).reason }}
@@ -1287,7 +1371,7 @@ onBeforeUnmount(() => {
                     :aria-selected="!isCreatingRole && selectedRoleId === role.id"
                     @click="selectRole(role)"
                   >
-                    <span class="admin-role-dot admin-role-dot-large" :style="{ backgroundColor: role.color }"></span>
+                    <span class="admin-role-dot admin-role-dot-large" :style="roleColorStyle(role)"></span>
                     <div class="adm-entity-copy">
                       <strong>
                         {{ role.name }}
@@ -1303,7 +1387,7 @@ onBeforeUnmount(() => {
               <form v-if="displayRole" class="admin-role-editor" novalidate @submit.prevent="saveRole">
                 <div class="admin-editor-head">
                   <div class="adm-role-head-title">
-                    <span class="admin-role-dot admin-role-dot-large" :style="{ backgroundColor: displayRole.color }"></span>
+                    <span class="admin-role-dot admin-role-dot-large" :style="roleColorStyle(displayRole)"></span>
                     <h3>{{ displayRole.id ? displayRole.name || 'Изменить роль' : 'Новая роль' }}</h3>
                   </div>
                   <button
@@ -1336,8 +1420,12 @@ onBeforeUnmount(() => {
 
                 <div class="admin-field-grid">
                   <label class="admin-field">
-                    Цвет
-                    <input v-model="roleDraft.color" type="color">
+                    {{ site.t('Оформление ника', 'Name style') }}
+                    <select :value="roleDraft.gradientStops ? 'gradient' : 'solid'" :disabled="busy"
+                      @change="setRoleGradient(($event.target as HTMLSelectElement).value === 'gradient')">
+                      <option value="solid">{{ site.t('Сплошной цвет', 'Solid color') }}</option>
+                      <option value="gradient">{{ site.t('Градиент', 'Gradient') }}</option>
+                    </select>
                   </label>
                   <label class="admin-field">
                     Приоритет
@@ -1351,6 +1439,39 @@ onBeforeUnmount(() => {
                     >
                   </label>
                 </div>
+                <div v-if="roleDraft.gradientStops" class="adm-role-gradient">
+                  <div class="adm-role-gradient-bar" :style="roleColorStyle(roleDraft)" aria-hidden="true"></div>
+                  <div class="adm-role-gradient-stops">
+                    <div v-for="(stop, index) in roleDraft.gradientStops" :key="index" class="adm-role-gradient-stop">
+                      <input v-model="stop.color" type="color" :disabled="busy"
+                        :aria-label="site.t(`Цвет ${index + 1}`, `Color ${index + 1}`)">
+                      <label class="adm-role-gradient-position">
+                        <input v-if="index > 0 && index < roleDraft.gradientStops.length - 1"
+                          :value="stop.position" type="number" step="1" inputmode="numeric" :disabled="busy"
+                          :min="roleDraft.gradientStops[index - 1]!.position + 1"
+                          :max="roleDraft.gradientStops[index + 1]!.position - 1"
+                          :aria-label="site.t(`Позиция цвета ${index + 1}, %`, `Color ${index + 1} position, %`)"
+                          @change="setGradientPosition(index, $event)">
+                        <span v-else>{{ stop.position }}</span>
+                        <span aria-hidden="true">%</span>
+                      </label>
+                      <button v-if="index > 0 && index < roleDraft.gradientStops.length - 1" type="button"
+                        class="admin-icon-button" :disabled="busy"
+                        :aria-label="site.t(`Удалить цвет ${index + 1}`, `Remove color ${index + 1}`)"
+                        @click="removeGradientStop(index)">
+                        <X :size="14" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <button v-if="roleDraft.gradientStops.length < MAX_ROLE_GRADIENT_STOPS" type="button"
+                      class="admin-button admin-button-small admin-button-quiet" :disabled="busy" @click="addGradientStop">
+                      <Plus :size="14" aria-hidden="true" /> {{ site.t('Добавить цвет', 'Add color') }}
+                    </button>
+                  </div>
+                </div>
+                <label v-else class="admin-field">
+                  {{ site.t('Цвет', 'Color') }}
+                  <input v-model="roleDraft.color" type="color" :disabled="busy">
+                </label>
                 </template>
                 <dl v-else-if="roleTab === 'basic'" class="adm-role-overview">
                   <div><dt>Тип роли</dt><dd>{{ displayRole.system ? 'Системная' : 'Пользовательская' }}</dd></div>
@@ -1426,6 +1547,14 @@ onBeforeUnmount(() => {
                   <div v-for="event in roleHistory" :key="event.id" class="adm-role-log-row">
                     <strong>{{ event.actorName ?? 'Удаленный аккаунт' }}</strong>
                     <time :datetime="event.createdAt">{{ formatDate(event.createdAt) }}</time>
+                  </div>
+                </div>
+
+                <div v-if="roleTab === 'basic'" class="adm-role-preview">
+                  <span>{{ site.t('В чате', 'In chat') }}</span>
+                  <div class="adm-role-preview-sample" role="img" aria-label="PlayerOne @playerone">
+                    <strong aria-hidden="true"><span v-for="(glyph, index) in rolePreview.name" :key="index" :style="{ color: glyph.color }">{{ glyph.character }}</span></strong>
+                    <span aria-hidden="true"><span v-for="(glyph, index) in rolePreview.handle" :key="index" :style="{ color: glyph.color }">{{ glyph.character }}</span></span>
                   </div>
                 </div>
 

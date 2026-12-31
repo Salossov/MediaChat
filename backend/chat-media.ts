@@ -4,7 +4,7 @@ import {join,resolve} from 'node:path'
 import sharp from 'sharp'
 import {packFrames} from './pack-frames'
 import {avifFrames} from './avif-frames'
-import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
+import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,inspectAvifContainer,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
 import {check,json,now,ok,permit,Problem,Store,str,uuid,type Routes,type User} from './core'
 import {PACK_BUDGET_LIMIT,canEditPack,canExceedPackBudget,packUsedPoints,performPackItemAction,validatePackFile} from './pack-items'
 import {
@@ -76,7 +76,9 @@ export const MAX_CHAT_INPUT_FRAMES=120
 export const MAX_PENDING_PER_USER=20
 export const PENDING_MEDIA_TTL_MS=30*60*1000
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const ALLOWED_FORMATS=new Set(['png','jpeg','webp','gif'])
+const HEIF_BRANDS=new Set(['heic','heix','hevc','hevx','heim','heis','hevm','hevs','mif1','msf1'])
+const UNSUPPORTED_CHAT_IMAGE='Неподдерживаемый формат изображения.'
+let activeAvifPosters=0
 
 export function chatMediaDir(s:Store){return join(s.config.dir,'chat-media')}
 function packCacheDir(s:Store){return join(chatMediaDir(s),'pack-cache')}
@@ -239,23 +241,45 @@ async function readBodyLimited(req:Request,maxBytes:number):Promise<Uint8Array>{
   return merged
 }
 async function sanitizeChatImage(raw:Uint8Array):Promise<{bytes:Buffer,mime:'image/png'|'image/jpeg',width:number,height:number}>{
-  const magic=detectImageMagic(raw)
-  check(magic!==null,'Поддерживаются только изображения PNG, JPEG, WebP и GIF.',415)
+  const nativeFormat=detectImageMagic(raw)
+  const avif=inspectAvifContainer(raw)
+  let expectedFormat:string|null=nativeFormat
+  if(!expectedFormat&&raw.length>=12){
+    const tiff=(raw[0]===0x49&&raw[1]===0x49&&(raw[2]===42||raw[2]===43)&&raw[3]===0)
+      ||(raw[0]===0x4d&&raw[1]===0x4d&&raw[2]===0&&(raw[3]===42||raw[3]===43))
+    const ftyp=raw[4]===0x66&&raw[5]===0x74&&raw[6]===0x79&&raw[7]===0x70
+    if(tiff)expectedFormat='tiff'
+    else if(avif.isAvif||(ftyp&&HEIF_BRANDS.has(String.fromCharCode(...raw.subarray(8,12)))))expectedFormat='heif'
+  }
+  check(expectedFormat,UNSUPPORTED_CHAT_IMAGE,415)
   try{
-    const probe=sharp(raw,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:true})
-    const meta=await probe.metadata()
+    let input=raw
+    let probe=sharp(input,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:true})
+    const meta=await probe.metadata().catch(async error=>{
+      if(!avif.isAvis)throw error
+      check(activeAvifPosters<2,'Очередь обработки занята.',503)
+      activeAvifPosters++
+      try{
+        const poster=await avifFrames(raw,'poster')
+        check(poster,UNSUPPORTED_CHAT_IMAGE,415)
+        input=poster
+        expectedFormat='png'
+        probe=sharp(input,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:false})
+        return await probe.metadata()
+      }finally{activeAvifPosters--}
+    })
     const format=meta.format??''
     const width=meta.width??0
     const height=meta.pageHeight??meta.height??0
     const frames=meta.pages??1
-    check(ALLOWED_FORMATS.has(format),'Неподдерживаемый формат изображения.',415)
+    check(format===expectedFormat,UNSUPPORTED_CHAT_IMAGE,415)
     check(width>0&&height>0&&width<=MAX_CHAT_INPUT_DIM&&height<=MAX_CHAT_INPUT_DIM,'Размер изображения не должен превышать 4096×4096.',400)
     check(frames>=1&&frames<=MAX_CHAT_INPUT_FRAMES&&width*height*frames<=MAX_CHAT_INPUT_PIXELS,'Слишком тяжелое изображение.',400)
     await probe.stats()
-    const transformer=sharp(raw,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:false})
+    const transformer=sharp(input,{limitInputPixels:MAX_CHAT_INPUT_PIXELS,animated:false})
       .rotate()
       .resize({width:MAX_CHAT_IMAGE_DIM,height:MAX_CHAT_IMAGE_DIM,fit:'inside',withoutEnlargement:true})
-    if(magic==='jpeg'&&format==='jpeg'){
+    if(format==='jpeg'){
       const out=await transformer.jpeg({quality:90}).toBuffer({resolveWithObject:true})
       check(out.data.byteLength>0&&out.data.byteLength<=MAX_CHAT_IMAGE_OUTPUT_BYTES,`Сжатое изображение превышает лимит ${formatBytesLimit(MAX_CHAT_IMAGE_OUTPUT_BYTES)}.`,413)
       return {bytes:out.data,mime:'image/jpeg',width:out.info.width,height:out.info.height}
@@ -265,6 +289,7 @@ async function sanitizeChatImage(raw:Uint8Array):Promise<{bytes:Buffer,mime:'ima
     return {bytes:out.data,mime:'image/png',width:out.info.width,height:out.info.height}
   }catch(error){
     if(error instanceof Problem)throw error
+    if(!nativeFormat)throw new Problem(415,UNSUPPORTED_CHAT_IMAGE)
     throw new Problem(400,'Не удалось прочитать изображение. Проверьте файл и повторите попытку.')
   }
 }

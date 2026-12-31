@@ -2,6 +2,7 @@ package dev.mediachat.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import dev.mediachat.client.ChatConnectionStatus.ChatOpenDecision;
+import dev.mediachat.mixin.ChatScreenInputAccessor;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import net.minecraft.client.KeyMapping;
@@ -35,7 +36,14 @@ public final class PreviewKeys {
     private static final Field CHAT_INITIAL = findChatInitialField();
     private static final KeyMapping CHAT = new KeyMapping("key.mediachat.chat", KeyConflictContext.IN_GAME,
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F8, "key.categories.mediachat");
+    private static final KeyMapping VANILLA_CHAT = new KeyMapping("key.mediachat.vanilla_chat", KeyConflictContext.IN_GAME,
+            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F9, "key.categories.mediachat");
 
+    private static boolean openingVanillaExplicitly;
+    private static ChatNetwork.SessionStamp switchSession;
+    private static ChatPreview pausedMediaChat;
+    private static String pausedVanillaDraft = "";
+    private static boolean mediaChatSwitchKeyDown;
     private static long lastChatKeyNanos;
     private static long lastCommandKeyNanos;
     private static WeakReference<PauseScreen> pauseScreenRef = new WeakReference<>(null);
@@ -45,6 +53,7 @@ public final class PreviewKeys {
     @SubscribeEvent
     public static void register(RegisterKeyMappingsEvent event) {
         event.register(CHAT);
+        event.register(VANILLA_CHAT);
     }
 
     @SubscribeEvent
@@ -58,6 +67,40 @@ public final class PreviewKeys {
         } else if (client.options.keyCommand.matches(event.getKey(), event.getScanCode())) {
             lastCommandKeyNanos = now;
         }
+    }
+
+    @SubscribeEvent
+    public static void onChatSwitchKey(ScreenEvent.KeyPressed.Pre event) {
+        var client = Minecraft.getInstance();
+        if (client.level == null || client.player == null) return;
+        boolean mediaChatKey = matchesMediaChat(event.getKeyCode(), event.getScanCode());
+        if (client.screen instanceof ChatPreview chat) {
+            if (mediaChatKey && mediaChatSwitchKeyDown) {
+                event.setCanceled(true);
+            } else if (VANILLA_CHAT.matches(event.getKeyCode(), event.getScanCode())) {
+                syncChatSwitch();
+                chat.pauseForVanilla();
+                pausedMediaChat = chat;
+                openVanillaChat(client);
+                event.setCanceled(true);
+            }
+        } else if (client.screen != null && client.screen.getClass() == ChatScreen.class && mediaChatKey) {
+            if (ChatNetwork.available()) {
+                syncChatSwitch();
+                var input = ((ChatScreenInputAccessor) client.screen).mediachat$input();
+                pausedVanillaDraft = input == null ? "" : input.getValue();
+                mediaChatSwitchKeyDown = true;
+                openMediaChat(client);
+            } else {
+                showUnavailableHint(client, "switch");
+            }
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onChatSwitchRelease(ScreenEvent.KeyReleased.Pre event) {
+        if (matchesMediaChat(event.getKeyCode(), event.getScanCode())) mediaChatSwitchKeyDown = false;
     }
 
     @SubscribeEvent
@@ -80,10 +123,52 @@ public final class PreviewKeys {
         while (CHAT.consumeClick()) {
             if (client.screen != null || client.player == null || client.level == null) continue;
             if (ChatNetwork.available()) {
-                client.setScreen(new ChatPreview(null));
+                openMediaChat(client);
             } else {
                 showUnavailableHint(client, "hotkey");
             }
+        }
+        while (VANILLA_CHAT.consumeClick()) {
+            if (client.screen != null || client.player == null || client.level == null) continue;
+            openVanillaChat(client);
+        }
+    }
+
+    static boolean matchesMediaChat(int key, int scanCode) {
+        return CHAT.matches(key, scanCode);
+    }
+
+    static void clearChatSwitch() {
+        switchSession = null;
+        pausedMediaChat = null;
+        pausedVanillaDraft = "";
+        mediaChatSwitchKeyDown = false;
+    }
+
+    private static void syncChatSwitch() {
+        var current = ChatNetwork.sessionStamp();
+        if (!current.equals(switchSession)) {
+            clearChatSwitch();
+            switchSession = current;
+        }
+    }
+
+    private static void openMediaChat(Minecraft client) {
+        syncChatSwitch();
+        var chat = pausedMediaChat;
+        pausedMediaChat = null;
+        client.setScreen(chat == null ? new ChatPreview(null) : chat);
+    }
+
+    private static void openVanillaChat(Minecraft client) {
+        syncChatSwitch();
+        String text = pausedVanillaDraft;
+        pausedVanillaDraft = "";
+        openingVanillaExplicitly = true;
+        try {
+            client.setScreen(new ChatScreen(text));
+        } finally {
+            openingVanillaExplicitly = false;
         }
     }
 
@@ -229,6 +314,15 @@ public final class PreviewKeys {
         boolean hasWorld = client.level != null && client.player != null;
         boolean isChatScreen = event.getNewScreen() instanceof ChatScreen;
         if (!hasWorld || !isChatScreen) return;
+        if (openingVanillaExplicitly) {
+            openingVanillaExplicitly = false;
+            return;
+        }
+        if (!ChatMenus.useChatShell()) {
+            lastChatKeyNanos = 0L;
+            lastCommandKeyNanos = 0L;
+            return;
+        }
 
         ChatScreen chat = (ChatScreen) event.getNewScreen();
         boolean isExactChat = chat.getClass() == ChatScreen.class;

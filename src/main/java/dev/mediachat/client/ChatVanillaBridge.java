@@ -6,7 +6,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import javax.annotation.Nullable;
 import net.minecraft.client.Minecraft;
@@ -23,7 +25,7 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.util.Mth;
-import net.neoforged.neoforge.client.event.ClientChatReceivedEvent;
+import net.minecraft.util.FormattedCharSequence;
 import org.lwjgl.glfw.GLFW;
 
 /**
@@ -33,15 +35,61 @@ import org.lwjgl.glfw.GLFW;
  */
 public final class ChatVanillaBridge {
     /** Tooltip shown on hover for private (client-only) system/command outputs. */
-    public static final String PRIVATE_TOOLTIP = "Видно только вам";
+    public static final Component PRIVATE_TOOLTIP = Component.translatable("screen.mediachat.chat.private_output");
+    public static final Component SERVER_TOOLTIP = Component.translatable("screen.mediachat.chat.server_output");
     /** Separate label shown on public vanilla service announcements (death, advancement, join/leave). */
-    public static final String SERVICE_LABEL = "Служебное сообщение";
+    public static final Component SERVICE_LABEL = Component.translatable("screen.mediachat.chat.service_output");
     public static final int MAX_SYSTEM_MESSAGES = 128;
     public static final int MAX_SYSTEM_MESSAGE_LENGTH = 2048;
 
     public enum SystemMessageKind {
         PRIVATE,
         PUBLIC_SERVICE
+    }
+
+    enum NativeSource { CLIENT, SERVER, PLAYER }
+
+    public interface NativeChatLayout {
+        void mediachat$addMessage(Component content);
+        void mediachat$clearMessages();
+        void mediachat$drawPlayerTooltip(GuiGraphics graphics, int x, int y);
+    }
+
+    public static boolean isMediaChatMessage(Component content) {
+        return ChatHud.isNativeMessage(content);
+    }
+
+    public static boolean isMediaChatMarker(String marker) {
+        return ChatHud.isNativeMarker(marker);
+    }
+
+    public static boolean hideChatIndicator(net.minecraft.client.GuiMessageTag tag) {
+        return tag != null && GameSession.connectedToNetwork()
+                && (tag == net.minecraft.client.GuiMessageTag.chatNotSecure()
+                || tag.icon() == net.minecraft.client.GuiMessageTag.Icon.CHAT_MODIFIED);
+    }
+
+    public static boolean hideServerChatWarning(Connection connection) {
+        return GameSession.isTrustedConnection(connection);
+    }
+
+    public static boolean isCurrentServerTrusted() {
+        return GameSession.connectedToNetwork();
+    }
+
+    public static void drawMediaChatPlayer(GuiGraphics graphics, FormattedCharSequence line, int textX, int mouseX, int mouseY) {
+        var client = Minecraft.getInstance();
+        var player = ChatHud.nativePlayerAt(client.font, line, textX);
+        if (player != null) ChatPlayerTooltip.draw(graphics, client, player, mouseX, mouseY, graphics.guiWidth(), graphics.guiHeight());
+    }
+
+    public static Component layoutMediaChatMessage(Component content, Font font, int width, int lineHeight) {
+        return ChatHud.layoutNativeMessage(content, font, width, lineHeight);
+    }
+
+    public static boolean drawMediaChatRow(GuiGraphics graphics, Font font, FormattedCharSequence text,
+                                           int x, int lineTop, int width, int lineHeight, int textOffset, double scale, int alpha) {
+        return ChatHud.drawNativeRow(graphics, font, text, x, lineTop, width, lineHeight, textOffset, scale, alpha);
     }
 
     private static final int SUGGESTION_LINE_LIMIT = 10;
@@ -52,6 +100,8 @@ public final class ChatVanillaBridge {
 
     private static final Object SYSTEM_LOCK = new Object();
     private static final Deque<SystemMessage> SYSTEM_BUFFER = new ArrayDeque<>();
+    private static final Map<Component, NativeSource> NATIVE_SOURCES = new IdentityHashMap<>();
+    private static int nativeSourceTick = -1;
     private static Connection systemConnection;
     private static long systemConnectionEpoch;
     private static long nextSystemSequence = 1L;
@@ -61,9 +111,9 @@ public final class ChatVanillaBridge {
      * One captured non-overlay vanilla system/command message.
      */
     public record SystemMessage(long sequence, Component message, String plainText, long receivedAtMs,
-                                SystemMessageKind kind) {
+                                SystemMessageKind kind, NativeSource source) {
         public boolean isPrivate() {
-            return kind == SystemMessageKind.PRIVATE;
+            return source == NativeSource.CLIENT;
         }
 
         public boolean isPublicService() {
@@ -434,37 +484,44 @@ public final class ChatVanillaBridge {
     // Local private system/command message buffer (scoped to active connection)
     // -------------------------------------------------------------------------
 
-    /**
-     * Captures a non-overlay system/command chat message into the bounded local buffer without
-     * canceling the event, so vanilla {@code ChatComponent} behavior is preserved.
-     */
-    public static void onSystemChat(ClientChatReceivedEvent.System event) {
-        if (event == null || event.isOverlay()) {
-            return;
-        }
-        Component message = event.getMessage();
-        if (message == null) {
-            return;
-        }
-        ClientPacketListener listener = Minecraft.getInstance().getConnection();
-        if (listener == null) {
-            return;
-        }
-        Connection connection = listener.getConnection();
-        if (connection == null) {
-            return;
-        }
-        Component copy = message.copy();
-        String plain = copy.getString(MAX_SYSTEM_MESSAGE_LENGTH);
-        SystemMessageKind kind = classifySystemMessage(copy);
-        long now = System.currentTimeMillis();
+    static void markNativeSource(Component message, NativeSource source) {
+        if (message == null) return;
+        var client = Minecraft.getInstance();
+        if (client.gui == null) return;
         synchronized (SYSTEM_LOCK) {
+            updateNativeSourceTick(client.gui.getGuiTicks());
+            if (NATIVE_SOURCES.size() < MAX_SYSTEM_MESSAGES) NATIVE_SOURCES.put(message, source);
+        }
+    }
+
+    private static void updateNativeSourceTick(int tick) {
+        if (tick != nativeSourceTick) {
+            NATIVE_SOURCES.clear();
+            nativeSourceTick = tick;
+        }
+    }
+
+    /** Mirrors only lines actually accepted into the real vanilla chat log. */
+    public static void onNativeChatAdded(Component message, boolean signed) {
+        Minecraft client = Minecraft.getInstance();
+        ClientPacketListener listener = client.getConnection();
+        if (message == null || listener == null) return;
+        Connection connection = listener.getConnection();
+        synchronized (SYSTEM_LOCK) {
+            updateNativeSourceTick(client.gui.getGuiTicks());
+            NativeSource source = NATIVE_SOURCES.remove(message);
+            if (signed || source == NativeSource.PLAYER) return;
             if (systemConnection != connection) {
                 resetBufferLocked(connection);
             }
+            if (source == null) source = NativeSource.CLIENT;
+            Component copy = message.copy();
+            String plain = copy.getString(MAX_SYSTEM_MESSAGE_LENGTH);
+            if (plain.isBlank()) return;
+            SystemMessageKind kind = source == NativeSource.SERVER ? classifySystemMessage(copy) : SystemMessageKind.PRIVATE;
             long seq = nextSystemSequence++;
             latestSystemSequence = seq;
-            SYSTEM_BUFFER.addLast(new SystemMessage(seq, copy, plain, now, kind));
+            SYSTEM_BUFFER.addLast(new SystemMessage(seq, copy, plain, System.currentTimeMillis(), kind, source));
             while (SYSTEM_BUFFER.size() > MAX_SYSTEM_MESSAGES) {
                 SYSTEM_BUFFER.removeFirst();
             }
@@ -544,6 +601,7 @@ public final class ChatVanillaBridge {
 
     private static void resetBufferLocked(@Nullable Connection nextConnection) {
         SYSTEM_BUFFER.clear();
+        NATIVE_SOURCES.clear();
         systemConnection = nextConnection;
         systemConnectionEpoch++;
         latestSystemSequence = 0L;

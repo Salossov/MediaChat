@@ -39,6 +39,7 @@ import { formatLocaleDate, formatLocaleTime, intlLocale } from './preferences'
 import {
   chatImageUrl,
   chatPackItemUrl,
+  preferredChatName,
   type ChatChannel,
   type ChatGroupAccess,
   type ChatInlineEmojiSpan,
@@ -51,6 +52,7 @@ import {
   type MessengerMessage,
 } from './messengerApi'
 import { useMessenger } from './messengerState'
+import { sampleRoleColor } from './roleGradient'
 import { fetchImageFile, isStickerImageSource, prepareStickerSource } from './stickerSource'
 import MessengerAvatar from './MessengerAvatar.vue'
 import MessengerAttachment from './MessengerAttachment.vue'
@@ -80,8 +82,6 @@ interface TextSegment {
   label?: string
 }
 
-const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const ALLOWED_IMAGE_LIST = Array.from(ALLOWED_IMAGE_TYPES)
 const MAX_INLINE_EMOJIS = 24
 const MENTION_TOKEN_RE = /@([A-Za-z0-9_]{3,16})/g
 
@@ -159,11 +159,12 @@ const drivePickerBusy = ref(false)
 const drivePickerError = ref('')
 const driveTargetChannelId = ref<string | null>(null)
 const chatDriveAccept = computed<DrivePickerAccept>(() => ({
-  mimes: ALLOWED_IMAGE_LIST,
+  mimePrefixes: ['image/'],
+  extensions: ['png', 'apng', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'heif', 'heic', 'tif', 'tiff'],
   maxBytes: chatMediaMaxBytes.value,
   hint: site.t(
-    `PNG, JPEG, WebP или GIF до ${formatLimit(chatMediaMaxBytes.value)}.`,
-    `PNG, JPEG, WebP, or GIF up to ${formatLimit(chatMediaMaxBytes.value)}.`
+    `Изображение до ${formatLimit(chatMediaMaxBytes.value)}.`,
+    `Image up to ${formatLimit(chatMediaMaxBytes.value)}.`
   ),
 }))
 const fileInput = ref<HTMLInputElement>()
@@ -325,6 +326,7 @@ function dmPeerInfo(channel: ChatChannel): ChatPlayer | null {
       id: peerMsg.senderId,
       name: peerMsg.senderName,
       minecraftName: peerMsg.senderMinecraftName,
+      chatNameStyle: peerMsg.senderChatNameStyle,
       handle: peerMsg.senderHandle,
       avatarUrl: peerMsg.senderAvatarUrl,
       skinUrl: peerMsg.senderSkinUrl,
@@ -676,6 +678,30 @@ async function jumpToFirstUnread() {
   }
 }
 
+function dmDisplayName(channel: ChatChannel): string {
+  const peer = dmPeerInfo(channel)
+  if (!peer) return channel.title
+  return preferredChatName(peer.name, peer.minecraftName, peer.chatNameStyle) || channel.title
+}
+
+function messageAuthorName(msg: MessengerMessage): string {
+  return preferredChatName(msg.senderName, msg.senderMinecraftName, msg.senderChatNameStyle)
+}
+
+function nameGlyphs(label: string, colors: NonNullable<MessengerMessage['senderNameColors']>, brightness = 1) {
+  const glyphs = Array.from(label)
+  if (colors.length < 2) return [{ glyph: label, color: sampleRoleColor(colors, 0, brightness) }]
+  return glyphs.map((glyph, index) => ({
+    glyph,
+    color: sampleRoleColor(colors, index * 100 / Math.max(1, glyphs.length - 1), brightness),
+  }))
+}
+
+function replyAuthorName(reply: ChatReplyPreview | null | undefined): string {
+  if (!reply) return site.t('Ответ', 'Reply')
+  return preferredChatName(reply.senderName, reply.senderMinecraftName, reply.senderChatNameStyle)
+}
+
 function startReply(msg: MessengerMessage) {
   const chId = messenger.activeChannelId.value
   if (!chId || msg.status !== 'sent' || !msg.id) return
@@ -683,7 +709,9 @@ function startReply(msg: MessengerMessage) {
     ...replyToByChannel.value,
     [chId]: {
       id: msg.id,
-      senderName: msg.senderMinecraftName || msg.senderName,
+      senderName: msg.senderName,
+      senderMinecraftName: msg.senderMinecraftName,
+      senderChatNameStyle: msg.senderChatNameStyle,
       text: msg.text.slice(0, 200),
     },
   }
@@ -1170,10 +1198,6 @@ function triggerFilePick() {
 async function stageImageFile(file: File, chId: string): Promise<boolean> {
   composerError.value = ''
 
-  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-    composerError.value = 'Поддерживаются только изображения PNG, JPEG, WebP и GIF.'
-    return false
-  }
   if (file.size > chatMediaMaxBytes.value) {
     composerError.value = `Размер изображения не должен превышать ${formatLimit(chatMediaMaxBytes.value)}.`
     return false
@@ -1199,8 +1223,11 @@ async function stageImageFile(file: File, chId: string): Promise<boolean> {
     return true
   } catch (err) {
     composerError.value = errorText(err)
-    if (err instanceof ApiError && err.status === 413) {
-      void messenger.refresh()
+    if (err instanceof ApiError) {
+      if (err.status === 413) void messenger.refresh()
+      if (err.status === 415) {
+        composerError.value = site.t('Неподдерживаемый формат изображения.', 'Unsupported image format.')
+      }
     }
     return false
   } finally {
@@ -1235,7 +1262,6 @@ async function onDriveFileSelected(item: DrivePickerFile) {
   try {
     const file = await editorFile(item, {
       maxBytes: chatMediaMaxBytes.value,
-      allowedMimes: ALLOWED_IMAGE_LIST,
     })
     const ok = await stageImageFile(file, chId)
     if (ok) {
@@ -1773,7 +1799,7 @@ onBeforeUnmount(() => {
               >
                 <span class="messenger-channel-icon" aria-hidden="true">
                   <MessengerAvatar
-                    :name="dmPeerInfo(ch)?.minecraftName || ch.title"
+                    :name="dmDisplayName(ch)"
                     :avatar-url="dmPeerInfo(ch)?.avatarUrl"
                     :skin-url="dmPeerInfo(ch)?.skinUrl"
                     :size="32"
@@ -1785,7 +1811,7 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="messenger-channel-copy">
                   <span class="messenger-channel-top">
-                    <span class="messenger-channel-name">{{ dmPeerInfo(ch)?.minecraftName || ch.title }}</span>
+                    <span class="messenger-channel-name">{{ dmDisplayName(ch) }}</span>
                     <span
                       v-if="(ch.unreadCount ?? 0) > 0"
                       class="messenger-badge"
@@ -1852,7 +1878,7 @@ onBeforeUnmount(() => {
                 <Users v-else-if="messenger.activeChannel.value.kind === 'group'" :size="17" />
                 <MessengerAvatar
                   v-else
-                  :name="dmPeerInfo(messenger.activeChannel.value)?.minecraftName || messenger.activeChannel.value.title"
+                  :name="dmDisplayName(messenger.activeChannel.value)"
                   :avatar-url="dmPeerInfo(messenger.activeChannel.value)?.avatarUrl"
                   :skin-url="dmPeerInfo(messenger.activeChannel.value)?.skinUrl"
                   :size="32"
@@ -1862,7 +1888,7 @@ onBeforeUnmount(() => {
                 <h2>
                   {{
                     messenger.activeChannel.value.kind === 'dm'
-                      ? (dmPeerInfo(messenger.activeChannel.value)?.minecraftName || messenger.activeChannel.value.title)
+                      ? dmDisplayName(messenger.activeChannel.value)
                       : messenger.activeChannel.value.title
                   }}
                 </h2>
@@ -1960,7 +1986,7 @@ onBeforeUnmount(() => {
                   >
                     <div v-if="!isGrouped(index)" class="messenger-msg-avatar">
                       <MessengerAvatar
-                        :name="msg.senderMinecraftName || msg.senderName"
+                        :name="messageAuthorName(msg)"
                         :avatar-url="msg.senderAvatarUrl"
                         :skin-url="msg.senderSkinUrl"
                         :size="34"
@@ -1972,10 +1998,8 @@ onBeforeUnmount(() => {
 
                     <div class="messenger-msg-body">
                       <div v-if="!isGrouped(index)" class="messenger-msg-head">
-                        <span class="messenger-msg-author" :class="{ 'is-self': isOwnMessage(msg) }">
-                          {{ msg.senderMinecraftName || msg.senderName }}
-                        </span>
-                        <span v-if="msg.senderHandle" class="messenger-msg-handle">@{{ msg.senderHandle }}</span>
+                        <span class="messenger-msg-author"><span v-for="(part, index) in nameGlyphs(messageAuthorName(msg), msg.senderNameColors ?? [])" :key="index" :style="msg.senderNameColors?.length ? { color: part.color } : undefined">{{ part.glyph }}</span></span>
+                        <span v-if="msg.senderHandle" class="messenger-msg-handle"><span v-for="(part, index) in nameGlyphs('@' + msg.senderHandle, msg.senderNameColors ?? [], 0.8)" :key="index" :style="msg.senderNameColors?.length ? { color: part.color } : undefined">{{ part.glyph }}</span></span>
                         <time class="messenger-msg-time" :datetime="msg.createdAt">
                           {{ formatShortTime(msg.createdAt) }}
                         </time>
@@ -1986,12 +2010,12 @@ onBeforeUnmount(() => {
                         type="button"
                         class="messenger-msg-reply"
                         :disabled="!msg.reply"
-                        :aria-label="msg.reply ? site.t(`Перейти к сообщению от ${msg.reply.senderName}`, `Go to message from ${msg.reply.senderName}`) : undefined"
+                        :aria-label="msg.reply ? site.t(`Перейти к сообщению от ${replyAuthorName(msg.reply)}`, `Go to message from ${replyAuthorName(msg.reply)}`) : undefined"
                         @click="msg.reply && scrollToMessage(msg.channelId, msg.reply.id)"
                       >
                         <Reply :size="13" aria-hidden="true" />
                         <span class="messenger-msg-reply-copy">
-                          <strong>{{ msg.reply?.senderName || site.t('Ответ', 'Reply') }}</strong>
+                          <strong>{{ replyAuthorName(msg.reply) }}</strong>
                           <span>{{ msg.reply?.text || site.t('Сообщение недоступно', 'Message unavailable') }}</span>
                         </span>
                       </button>
@@ -2147,13 +2171,13 @@ onBeforeUnmount(() => {
                   @mousedown.prevent="insertMention(player)"
                 >
                   <MessengerAvatar
-                    :name="player.minecraftName || player.name"
+                    :name="preferredChatName(player.name, player.minecraftName, player.chatNameStyle)"
                     :avatar-url="player.avatarUrl"
                     :skin-url="player.skinUrl"
                     :size="28"
                   />
                   <span class="messenger-mention-copy">
-                    <strong>{{ player.minecraftName || player.name }}</strong>
+                    <strong>{{ preferredChatName(player.name, player.minecraftName, player.chatNameStyle) }}</strong>
                     <small v-if="player.handle">@{{ player.handle }}</small>
                   </span>
                   <span v-if="player.online" class="messenger-online-tag">
@@ -2258,7 +2282,7 @@ onBeforeUnmount(() => {
             <div v-if="currentReply" class="messenger-reply-bar">
               <Reply :size="15" aria-hidden="true" />
               <div class="messenger-reply-copy">
-                <strong>{{ site.t('Ответ', 'Reply') }} · {{ currentReply.senderName }}</strong>
+                <strong>{{ site.t('Ответ', 'Reply') }} · {{ replyAuthorName(currentReply) }}</strong>
                 <span>{{ currentReply.text || site.t('Вложение', 'Attachment') }}</span>
               </div>
               <button
@@ -2314,7 +2338,7 @@ onBeforeUnmount(() => {
                   ref="fileInput"
                   type="file"
                   class="messenger-file-hidden"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  accept="image/*"
                   @change="onFileSelected"
                 >
                 <button

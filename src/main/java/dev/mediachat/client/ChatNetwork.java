@@ -90,6 +90,12 @@ final class ChatNetwork {
         return post("/api/chat/players", new JsonObject());
     }
 
+    static CompletableFuture<JsonObject> playerRoster() {
+        JsonObject query = new JsonObject();
+        query.addProperty("roster", true);
+        return post("/api/chat/players", query);
+    }
+
     static CompletableFuture<JsonObject> players(String handle) {
         JsonObject query = new JsonObject();
         query.addProperty("handle", handle);
@@ -153,6 +159,16 @@ final class ChatNetwork {
 
     static CompletableFuture<JsonObject> me() {
         return get("/api/me");
+    }
+
+    static CompletableFuture<JsonObject> getNamePreference() {
+        return get("/api/chat/name-preference");
+    }
+
+    static CompletableFuture<JsonObject> setNamePreference(String nameStyle) {
+        JsonObject body = new JsonObject();
+        body.addProperty("nameStyle", ChatNameStyle.normalize(nameStyle));
+        return post("/api/chat/name-preference", body);
     }
 
     static CompletableFuture<JsonObject> send(String channelId, String text, JsonObject media) {

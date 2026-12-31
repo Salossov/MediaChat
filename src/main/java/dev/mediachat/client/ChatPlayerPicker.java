@@ -51,11 +51,11 @@ final class ChatPlayerPicker {
     static final int BUTTON_ACCENT_FILL = 0xe8305158;
     static final int BUTTON_ACCENT_HOVER_FILL = 0xf23f6770;
 
-    record PlayerOption(String id, String name, String handle, String minecraftName,
+    record PlayerOption(String id, String name, String handle, String minecraftName, String chatNameStyle,
                         String avatarUrl, String skinUrl, UUID profileId,
                         boolean online, String serverName) {
         String displayName() {
-            return !minecraftName.isEmpty() ? minecraftName : name;
+            return ChatNameStyle.resolve(chatNameStyle, minecraftName, name, name);
         }
 
         String handleLabel() {
@@ -76,17 +76,19 @@ final class ChatPlayerPicker {
         }
 
         static PlayerOption fromJson(JsonObject obj) {
+            ChatNameStyle.recordFromPlayerJson(obj);
             String id = jsonString(obj, "id", "");
             String name = jsonString(obj, "name", "");
-            String rawHandle = jsonString(obj, "handle", "").strip();
-            while (rawHandle.startsWith("@")) rawHandle = rawHandle.substring(1);
+            String rawHandle = ChatNameStyle.normalizeHandle(jsonString(obj, "handle", ""));
             String minecraftName = jsonString(obj, "minecraftName", name);
+            String chatNameStyle = ChatNameStyle.normalize(jsonString(obj, "chatNameStyle", ChatNameStyle.MINECRAFT));
             String avatarUrl = jsonString(obj, "avatarUrl", "");
             String skinUrl = jsonString(obj, "skinUrl", "");
             UUID profileId = parseUuid(jsonString(obj, "profileId", ""));
             boolean online = obj.has("online") && !obj.get("online").isJsonNull() && obj.get("online").getAsBoolean();
             String serverName = jsonString(obj, "serverName", "").strip();
-            return new PlayerOption(id, name, rawHandle, minecraftName, avatarUrl, skinUrl, profileId, online, serverName);
+            return new PlayerOption(id, name, rawHandle, minecraftName, chatNameStyle,
+                    avatarUrl, skinUrl, profileId, online, serverName);
         }
 
         private static UUID parseUuid(String value) {

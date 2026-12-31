@@ -772,10 +772,6 @@
   color: var(--text);
 }
 
-.messenger-msg-author.is-self {
-  color: var(--workspace-accent-text);
-}
-
 .messenger-msg-handle {
   font-size: 12px;
   color: var(--dim);

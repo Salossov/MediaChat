@@ -379,4 +379,26 @@ test('web chat SSE and cookie mutations enforce same-origin checks',async()=>{
   expect(okEvents.headers.get('content-type')).toContain('text/event-stream')
   expect(okEvents.headers.get('cache-control')).toContain('no-store')
   abort.abort()
+
+  const foreignProfileEvents=await fetch(origin+'/api/profile/events',{
+    headers:{Cookie:a,Origin:'https://evil.example.org'}
+  })
+  expect(foreignProfileEvents.status).toBe(403)
+  await foreignProfileEvents.text()
+
+  const crossSiteProfileEvents=await fetch(origin+'/api/profile/events',{
+    headers:{Cookie:a,'Sec-Fetch-Site':'cross-site'}
+  })
+  expect(crossSiteProfileEvents.status).toBe(403)
+  await crossSiteProfileEvents.text()
+
+  const profileAbort=new AbortController()
+  const okProfileEvents=await fetch(origin+'/api/profile/events',{
+    headers:{Cookie:a,Origin:origin},
+    signal:profileAbort.signal
+  })
+  expect(okProfileEvents.status).toBe(200)
+  expect(okProfileEvents.headers.get('content-type')).toContain('text/event-stream')
+  expect(okProfileEvents.headers.get('cache-control')).toContain('no-store')
+  profileAbort.abort()
 })

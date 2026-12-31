@@ -6,6 +6,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.Style;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.ItemStack;
@@ -29,6 +30,8 @@ final class MediaPicker {
     private static final ResourceLocation FACES = ResourceLocation.fromNamespaceAndPath("mediachat", "textures/gui/faces.png");
     private static final ResourceLocation STICKERS = ResourceLocation.fromNamespaceAndPath("mediachat", "textures/gui/stickers.png");
     private static final ResourceLocation FONT = ResourceLocation.fromNamespaceAndPath("mediachat", "emojis");
+    private static final ResourceLocation INLINE_FONT = ResourceLocation.fromNamespaceAndPath("mediachat", "inline");
+    private static final int INLINE_BASE = 0xe200;
     private static final Pattern CODE = Pattern.compile(":([а-я_]+):");
     private static final List<String> EMOJI_NAMES = List.of(
             "улыбка", "смех", "любовь", "пот", "злость", "радость", "сон", "слезы", "звезды",
@@ -236,6 +239,14 @@ final class MediaPicker {
         });
         actionMenu = null;
         lastFrameNanos = 0L;
+    }
+
+    static Component inlineGlyph(int index) {
+        return Component.literal(Character.toString(INLINE_BASE + index)).withStyle(style -> style.withFont(INLINE_FONT));
+    }
+
+    static int inlineIndex(int codepoint, Style style) {
+        return INLINE_FONT.equals(style.getFont()) ? codepoint - INLINE_BASE : -1;
     }
 
     static MutableComponent format(String text, int color) {

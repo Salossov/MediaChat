@@ -92,27 +92,41 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private LoaderCompatibilityResult loaderCompatibility;
     private int accountGeneration;
     private int avatarGeneration;
+    private bool avatarLoading;
     private (string custom, string skin) avatarSource;
+    private int nameStyleRevision;
     private bool refreshingProfile;
+    private bool profileRefreshQueued;
     private long nextProfileRefresh;
     private string status = "";
     private string serverError = "";
     private string connectionStatus = "";
     private string updateNotice;
-    private string accountName = "Вход не выполнен";
+    private string accountName = DesktopUiText.Translate("Вход не выполнен", "Not signed in");
     private string accountHandle = "";
+    private string accountMinecraftName = "";
+    private string chatNameStyle = "minecraft";
     private string accountId = "";
-    private string buildStatus = "Сборка не выбрана";
+    private string buildStatus = DesktopUiText.Translate("Сборка не выбрана", "No modpack selected");
     private string packName = "";
-    private string mediaChatStatus = "Инстанс не выбран";
+    private string mediaChatStatus = DesktopUiText.Translate("Инстанс не выбран", "No instance selected");
     private string javaStatus = "";
     private string javaCatalogStatus = "";
     private string installedJavaStatus = "";
+    private (string ru, string en)? accountFallbackName = ("Вход не выполнен", "Not signed in");
+    private (string ru, string en)? connectionStatusText;
+    private (string ru, string en)? serverErrorText;
+    private (string ru, string en)? updateNoticeText;
+    private (string ru, string en)? buildStatusText = ("Сборка не выбрана", "No modpack selected");
+    private (string ru, string en)? mediaChatStatusText = ("Инстанс не выбран", "No instance selected");
+    private (string ru, string en)? javaCatalogStatusText;
+    private (string ru, string en)? installedJavaStatusText;
     private bool loadingJavaCatalog;
     private CancellationTokenSource javaScan;
     private JavaRelease selectedJavaRelease;
     private string avatarInitials = "?";
     private ImageSource avatar;
+    private ImageSource minecraftHead;
     private bool progressVisible;
     private bool progressIndeterminate = true;
     private double progressPercent;
@@ -126,6 +140,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
         this.window = window;
         this.storageRoot = storageRoot ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MediaChat", "Desktop");
+        DesktopUiText.Language = Storage.PreferredLanguage(this.storageRoot);
+        accountName = T("Вход не выполнен", "Not signed in");
+        buildStatus = T("Сборка не выбрана", "No modpack selected");
+        mediaChatStatus = T("Инстанс не выбран", "No instance selected");
         timer = window.DispatcherQueue.CreateTimer();
         timer.Interval = RegularInterval;
         timer.Tick += async (_, _) => await CheckScheduledUpdatesAsync();
@@ -140,13 +158,66 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (configured != null)
         {
             try { normalized = NormalizeServerAddress(configured); }
-            catch (InvalidDataException ex) { ServerError = ex.Message; }
+            catch (InvalidDataException ex)
+            {
+                serverErrorText = null;
+                ServerError = ex.Message;
+            }
         }
         HasConfiguredOrigin = normalized != null;
         Connect(normalized);
     }
 
     public event PropertyChangedEventHandler PropertyChanged;
+    public string Language => DesktopUiText.Language;
+    public string L(string russian, string english, string language) => language == "en" ? english : russian;
+    private static string T(string russian, string english) => DesktopUiText.Translate(russian, english);
+
+    public async Task SetLanguageAsync(string language)
+    {
+        if (language is not ("ru" or "en") || language == Language || !IsReady) return;
+        try { await Task.Run(() => storage.RememberLanguage(language)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Status = T("Не удалось сохранить язык приложения.", "Could not save the application language.");
+            return;
+        }
+        DesktopUiText.Language = language;
+        Status = "";
+        RefreshLocalizedText();
+        Changed(nameof(Language));
+        RefreshState();
+    }
+
+    private void RefreshLocalizedText()
+    {
+        if (accountFallbackName is { } accountFallback) AccountName = T(accountFallback.ru, accountFallback.en);
+        if (connectionStatusText is { } conn) ConnectionStatus = T(conn.ru, conn.en);
+        if (serverErrorText is { } err) ServerError = T(err.ru, err.en);
+        if (updateNoticeText is { } notice) updateNotice = T(notice.ru, notice.en);
+        if (buildStatusText is { } build) BuildStatus = T(build.ru, build.en);
+        if (mediaChatStatusText is { } mod) MediaChatStatus = T(mod.ru, mod.en);
+        if (javaCatalogStatusText is { } catalog) JavaCatalogStatus = T(catalog.ru, catalog.en);
+        if (installedJavaStatusText is { } installed) InstalledJavaStatus = T(installed.ru, installed.en);
+        if (IsAuthenticated && !IsBusy)
+            tray?.SetStatus(Automatic || AutomaticMediaChat ? T("автообновление включено", "auto-update enabled") : null);
+    }
+
+    private static string CanonicalNameStyle(string style) => style == "display" ? "display" : "minecraft";
+
+    public Task SetChatNameStyleAsync(string style) => !IsAuthenticated || !IsReady ||
+        style is not ("minecraft" or "display") || style == ChatNameStyle ? Task.CompletedTask :
+        RunAsync(T("Сохраняем показ имени в Minecraft...", "Saving your Minecraft name preference..."), async ct =>
+        {
+            nameStyleRevision++;
+            try
+            {
+                var preference = await api.UpdateChatNamePreference(session.Token, style, ct);
+                ChatNameStyle = CanonicalNameStyle(preference.nameStyle);
+                return T("Настройка имени сохранена.", "Name preference saved.");
+            }
+            finally { nameStyleRevision++; }
+        });
     internal bool HasConfiguredOrigin { get; private set; }
     public string Origin => api.Origin;
     public string ServerError { get => serverError; private set => Set(ref serverError, value); }
@@ -156,6 +227,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string Status { get => status; private set => Set(ref status, value); }
     public string AccountName { get => accountName; private set => Set(ref accountName, value); }
     public string AccountHandle { get => accountHandle; private set => Set(ref accountHandle, value); }
+    public string AccountMinecraftName { get => accountMinecraftName; private set => Set(ref accountMinecraftName, value); }
+    public string ChatNameStyle { get => chatNameStyle; private set => Set(ref chatNameStyle, value); }
     public string AccountId { get => accountId; private set => Set(ref accountId, value); }
     public string BuildStatus { get => buildStatus; private set => Set(ref buildStatus, value); }
     public string PackName { get => packName; private set => Set(ref packName, value); }
@@ -165,7 +238,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string InstalledJavaStatus { get => installedJavaStatus; private set => Set(ref installedJavaStatus, value); }
     public string AvatarInitials { get => avatarInitials; private set => Set(ref avatarInitials, value); }
     public ImageSource Avatar { get => avatar; private set => Set(ref avatar, value); }
-    public string LoginLabel => IsAuthenticated ? "Выйти из аккаунта" : "Войти в аккаунт";
+    public ImageSource MinecraftHead
+    {
+        get => minecraftHead;
+        private set
+        {
+            Set(ref minecraftHead, value);
+            Changed(nameof(MinecraftHeadPlaceholder));
+        }
+    }
+    public Visibility MinecraftHeadPlaceholder => MinecraftHead == null ? Visibility.Visible : Visibility.Collapsed;
+    public string LoginLabel => IsAuthenticated ? T("Выйти из аккаунта", "Sign out") : T("Войти в аккаунт", "Sign in");
     public ObservableCollection<Profile> Profiles { get; } = new();
     public ObservableCollection<LauncherOption> Launchers { get; } = new();
     public ObservableCollection<JavaRelease> JavaReleases { get; } = new();
@@ -212,20 +295,22 @@ internal sealed class DesktopController : INotifyPropertyChanged
         LauncherArchiveFormat == LauncherArchiveFormat.None;
     public string ExportArchiveLabel => LauncherArchiveFormat switch
     {
-        LauncherArchiveFormat.MultiMcZip => "Создать архив для MultiMC (.zip)",
-        LauncherArchiveFormat.ModrinthMrpack => "Создать архив для Modrinth (.mrpack)",
-        _ => "Создать архив"
+        LauncherArchiveFormat.MultiMcZip => T("Создать архив для MultiMC (.zip)", "Create archive for MultiMC (.zip)"),
+        LauncherArchiveFormat.ModrinthMrpack => T("Создать архив для Modrinth (.mrpack)", "Create archive for Modrinth (.mrpack)"),
+        _ => T("Создать архив", "Create archive")
     };
     public string ExportArchiveHint => LauncherArchiveFormat switch
     {
-        LauncherArchiveFormat.MultiMcZip =>
+        LauncherArchiveFormat.MultiMcZip => T(
             "MediaChat соберет полный ZIP-архив для MultiMC, откроет его папку и покажет инструкцию по импорту.",
-        LauncherArchiveFormat.ModrinthMrpack =>
+            "MediaChat will build a complete ZIP archive for MultiMC, open its folder, and show import instructions."),
+        LauncherArchiveFormat.ModrinthMrpack => T(
             "MediaChat соберет полный архив .mrpack для Modrinth App, откроет его папку и покажет инструкцию по импорту.",
+            "MediaChat will build a complete .mrpack archive for Modrinth App, open its folder, and show import instructions."),
         _ => ""
     };
     public bool CanImportPrism => IsAuthenticated && IsReady && IsPrismLauncher;
-    public string PrismImportLabel => $"Создать в {SelectedLauncher?.Name ?? "Prism Launcher"}";
+    public string PrismImportLabel => T("Создать в ", "Create in ") + (SelectedLauncher?.Name ?? "Prism Launcher");
     public bool CanBrowseProfile => IsAuthenticated && IsReady;
     public bool CanInstallJava => IsReady && SelectedJavaRelease != null;
     public bool CanPlay => IsAuthenticated && IsReady && SelectedLauncher != null && (!IsInstanceLauncher || SelectedProfile?.InstanceId != null);
@@ -237,25 +322,39 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public bool CanUpdateApp => ServerReady && IsReady;
     public bool CanToggleAutomaticApp => ServerReady && IsReady && selfUpdater.HasTrustedKeys;
     public bool Automatic => preferences.AutomaticPackUpdates ?? (session?.Folder == null || session.Automatic);
-    public string AutomaticLabel => "Автоматически обновлять сборку";
+    public string AutomaticLabel => T("Автоматически обновлять сборку", "Automatically update modpack");
     public bool AutomaticMediaChat => preferences.AutomaticMediaChatUpdates ?? true;
-    public string AutomaticMediaChatLabel => "Автоматически обновлять мод MediaChat";
+    public string AutomaticMediaChatLabel => T("Автоматически обновлять мод MediaChat", "Automatically update MediaChat mod");
     public bool AllowLivePacks => preferences.AllowLivePacks;
     public bool IsGameRunning => gameRunning;
     public bool HasPackUpdate => packUpdateAvailable;
     public bool HasMediaChatUpdate => mediaChatUpdateAvailable;
     public bool HasAppUpdate => availableAppVersion != null;
-    public string PackActionLabel => packUpdateAvailable ? "Обновить" : managedPack ? "Восстановить сборку" : "Установить";
-    public string PrimaryAction => IsGameRunning ? "Игра запущена" : SelectedProfile == null ? "Выбрать сборку" :
-        retryPack ? "Продолжить загрузку" : !buildInstalled ? (managedPack ? "Восстановить сборку" : "Установить сборку") :
-        packUpdateAvailable ? "Обновить сборку" : CanPlay ? "Играть" : "Выбрать лаунчер";
+    public string PackActionLabel => packUpdateAvailable ? T("Обновить", "Update")
+        : managedPack ? T("Восстановить сборку", "Repair modpack") : T("Установить", "Install");
+    internal enum PlayCommand { Running, SelectPack, Resume, Repair, Install, Update, Play, SelectLauncher }
+    internal PlayCommand PrimaryCommand => IsGameRunning ? PlayCommand.Running : SelectedProfile == null ? PlayCommand.SelectPack :
+        retryPack ? PlayCommand.Resume : !buildInstalled ? (managedPack ? PlayCommand.Repair : PlayCommand.Install) :
+        packUpdateAvailable ? PlayCommand.Update : CanPlay ? PlayCommand.Play : PlayCommand.SelectLauncher;
+    public string PrimaryAction => PrimaryCommand switch
+    {
+        PlayCommand.Running => T("Игра запущена", "Game running"),
+        PlayCommand.SelectPack => T("Выбрать сборку", "Select a modpack"),
+        PlayCommand.Resume => T("Продолжить загрузку", "Resume download"),
+        PlayCommand.Repair => T("Восстановить сборку", "Repair modpack"),
+        PlayCommand.Install => T("Установить сборку", "Install modpack"),
+        PlayCommand.Update => T("Обновить сборку", "Update modpack"),
+        PlayCommand.Play => T("Играть", "Play"),
+        _ => T("Выбрать лаунчер", "Select a launcher")
+    };
     private bool retryPack;
     private bool retryRepair;
     private bool managedPack;
     public string PackFailure { get; private set; } = "";
     internal bool CanRepairPack => managedPack && !packUpdateAvailable;
-    public string MediaChatActionLabel => mediaChatUpdateAvailable ? "Обновить" : mediaChatInstalled ? "Проверить файл" : "Установить";
-    public string AppUpdateActionLabel => HasAppUpdate ? "Обновить" : "Проверить обновления";
+    public string MediaChatActionLabel => mediaChatUpdateAvailable ? T("Обновить", "Update")
+        : mediaChatInstalled ? T("Проверить файл", "Verify file") : T("Установить", "Install");
+    public string AppUpdateActionLabel => HasAppUpdate ? T("Обновить", "Update") : T("Проверить обновления", "Check for updates");
     public bool AutomaticAppUpdates => preferences.AutomaticAppUpdates;
     public string ApplicationLocation => Environment.ProcessPath;
     public bool BackgroundServiceEnabled => backgroundServiceEnabled;
@@ -267,10 +366,12 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             var version = typeof(DesktopController).Assembly.GetName().Version;
             var mode = selfUpdater.HasTrustedKeys
-                ? (AutomaticAppUpdates ? "подписанные обновления устанавливаются автоматически" : "доступны подписанные обновления")
-                : "обновления отключены (нет доверенного ключа)";
-            var available = HasAppUpdate ? $" Доступна версия {availableAppVersion}." : "";
-            return $"Версия приложения {version} ({mode})." + available + (updateNotice == null ? "" : " " + updateNotice);
+                ? (AutomaticAppUpdates
+                    ? T("подписанные обновления устанавливаются автоматически", "signed updates install automatically")
+                    : T("доступны подписанные обновления", "signed updates are available"))
+                : T("обновления отключены (нет доверенного ключа)", "updates disabled (no trusted key)");
+            var available = HasAppUpdate ? T($" Доступна версия {availableAppVersion}.", $" Version {availableAppVersion} is available.") : "";
+            return T($"Версия приложения {version} ({mode}).", $"App version {version} ({mode}).") + available + (updateNotice == null ? "" : " " + updateNotice);
         }
     }
     internal SelfUpdateStatus? LastSelfUpdateStatus { get; private set; }
@@ -332,7 +433,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(AutomaticLabel));
         Changed(nameof(AutomaticMediaChat));
         Changed(nameof(AutomaticMediaChatLabel));
+        Changed(nameof(PackActionLabel));
         Changed(nameof(MediaChatActionLabel));
+        Changed(nameof(AppUpdateActionLabel));
         Changed(nameof(AllowLivePacks));
         Changed(nameof(AutomaticAppUpdates));
         Changed(nameof(AppVersion));
@@ -371,7 +474,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             var current = Volatile.Read(ref session);
             if (current == null || token.IsCancellationRequested || !Volatile.Read(ref serverReady))
-                throw new InvalidOperationException("Войдите в MediaChat в приложении.");
+                throw new InvalidOperationException(T("Войдите в MediaChat в приложении.", "Sign in to MediaChat in the app."));
             return connection.BrokerCode(current.Token, server, nonce, ct);
         });
         installer = new Installer(storage, api);
@@ -447,7 +550,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var value = address?.Trim();
         if (string.IsNullOrEmpty(value) || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
-            throw new InvalidDataException("Укажите домен или IP-адрес сервера MediaChat.");
+            throw new InvalidDataException(T("Укажите домен или IP-адрес сервера MediaChat.", "Enter the MediaChat server domain or IP address."));
         if (value.Contains("://", StringComparison.Ordinal)) return Api.NormalizeOrigin(value);
         if (IPAddress.TryParse(value, out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6)
             value = "[" + value + "]";
@@ -458,11 +561,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
     internal async Task ApplyOriginAsync(string address)
     {
         if (!CanApplyOrigin) return;
+        serverErrorText = null;
         ServerError = "";
         string next;
         try { next = NormalizeServerAddress(address); }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
         {
+            serverErrorText = null;
             ServerError = ex.Message;
             return;
         }
@@ -473,10 +578,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var sameOrigin = EqualPath(next, Origin);
         var previousStatus = ConnectionStatus;
+        var previousStatusText = connectionStatusText;
         var verified = false;
         switchingOrigin = true;
+        serverErrorText = null;
         ServerError = "";
-        ConnectionStatus = "Проверяем сервер MediaChat...";
+        connectionStatusText = ("Проверяем сервер MediaChat...", "Checking MediaChat server...");
+        ConnectionStatus = T(connectionStatusText.Value.ru, connectionStatusText.Value.en);
         RefreshState();
         try
         {
@@ -494,20 +602,33 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 if (exiting) return;
                 if (sameOrigin && !verified) SetServerReady(false);
+                connectionStatusText = ServerReady ? previousStatusText : null;
                 ConnectionStatus = ServerReady ? previousStatus : "";
-                ServerError = ex switch
+                switch (ex)
                 {
-                    ApiError or JsonException => "Сервер не подтвердил, что это MediaChat.",
-                    OperationCanceledException => "Сервер MediaChat не ответил вовремя.",
-                    HttpRequestException => "Не удалось подключиться к серверу MediaChat.",
-                    _ => ex.Message
-                };
+                    case ApiError or JsonException:
+                        serverErrorText = ("Сервер не подтвердил, что это MediaChat.", "The server did not confirm that it is MediaChat.");
+                        ServerError = T(serverErrorText.Value.ru, serverErrorText.Value.en);
+                        break;
+                    case OperationCanceledException:
+                        serverErrorText = ("Сервер MediaChat не ответил вовремя.", "The MediaChat server did not respond in time.");
+                        ServerError = T(serverErrorText.Value.ru, serverErrorText.Value.en);
+                        break;
+                    case HttpRequestException:
+                        serverErrorText = ("Не удалось подключиться к серверу MediaChat.", "Could not connect to the MediaChat server.");
+                        ServerError = T(serverErrorText.Value.ru, serverErrorText.Value.en);
+                        break;
+                    default:
+                        serverErrorText = null;
+                        ServerError = ex.Message;
+                        break;
+                }
                 return;
             }
             if (exiting) return;
             if (!sameOrigin)
             {
-                Status = "Переключаем сервер...";
+                Status = T("Переключаем сервер...", "Switching server...");
                 if (IsBusy)
                 {
                     var previous = activeCompletion.Task;
@@ -521,6 +642,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 session = null;
                 brokerConfig = null;
                 SetAccount(null);
+                updateNoticeText = null;
                 updateNotice = null;
                 LastSelfUpdateStatus = null;
                 recommendedNeoForgeVersion = PackArchive.NeoForgeVersion;
@@ -534,7 +656,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             HasConfiguredOrigin = true;
             Changed(nameof(Origin));
             SetServerReady(true);
-            ConnectionStatus = $"Сервер MediaChat подключен. Версия {version}.";
+            connectionStatusText = ($"Сервер MediaChat подключен. Версия {version}.", $"MediaChat server connected. Version {version}.");
+            ConnectionStatus = T(connectionStatusText.Value.ru, connectionStatusText.Value.en);
             if (!authenticated && !IsBusy) await BootstrapAsync();
         }
         finally
@@ -555,7 +678,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             version.GetString() is { Length: > 0 and <= 32 } number &&
             number.All(c => c == '.' || c is >= '0' and <= '9') && Version.TryParse(number, out _))
             return number;
-        throw new InvalidDataException("Сервер не подтвердил, что это MediaChat.");
+        throw new InvalidDataException(T("Сервер не подтвердил, что это MediaChat.", "The server did not confirm that it is MediaChat."));
     }
 
     private void SetServerReady(bool ready)
@@ -570,7 +693,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private async Task BootstrapAsync()
     {
-        await RunAsync("Проверяем сеанс...", InitializeAsync, originSwitch: true);
+        await RunAsync(T("Проверяем сеанс...", "Checking session..."), InitializeAsync, originSwitch: true);
         if (AutomaticAppUpdates && !settingsOpen) await CheckScheduledUpdatesAsync(originSwitch: true);
         else _ = CheckScheduledUpdatesAsync(originSwitch: true);
     }
@@ -583,30 +706,33 @@ internal sealed class DesktopController : INotifyPropertyChanged
             selfUpdater.CleanupOldHelpers();
             return selfUpdater.LoadState();
         }, ct);
-        updateNotice = restored?.lastStatus == "rolled_back"
-            ? "Предыдущее обновление было отменено (выполнен откат)." : null;
+        updateNoticeText = restored?.lastStatus == "rolled_back"
+            ? ("Предыдущее обновление было отменено (выполнен откат).", "The previous update was rolled back.")
+            : null;
+        updateNotice = updateNoticeText is { } notice ? T(notice.ru, notice.en) : null;
         try { session = await Task.Run(storage.Load, ct); }
         catch (Exception ex) when (ex is CryptographicException or IOException or FormatException or ArgumentException or SerializationException)
-        { return "Сохраненный сеанс поврежден или недоступен. Войдите заново."; }
-        if (session == null) return "Для установки модов войдите в аккаунт MediaChat.";
-        AccountName = "Сохраненный сеанс";
+        { return T("Сохраненный сеанс поврежден или недоступен. Войдите заново.", "The saved session is corrupted or unavailable. Please sign in again."); }
+        if (session == null) return T("Для установки модов войдите в аккаунт MediaChat.", "Sign in to your MediaChat account to install mods.");
+        accountFallbackName = ("Сохраненный сеанс", "Saved session");
+        AccountName = T(accountFallbackName.Value.ru, accountFallbackName.Value.en);
         var account = await api.Me(session.Token, ct);
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(account.id))
-            throw new InvalidDataException("Сервер не подтвердил сохраненный сеанс.");
+            throw new InvalidDataException(T("Сервер не подтвердил сохраненный сеанс.", "The server did not verify the saved session."));
         SetAccount(account);
         await LoadInstancesAsync(preferences.InstanceFolder ?? session.Folder, ct);
         if (session.Folder != null && !Directory.Exists(session.Folder))
         {
             var saveError = await DisableAutomaticAsync();
-            return "Папка сборки недоступна. " + (saveError ?? "Автообновление выключено.");
+            return T("Папка сборки недоступна. ", "Modpack folder is unavailable. ") + (saveError ?? T("Автообновление выключено.", "Auto-update disabled."));
         }
-        tray?.SetStatus(Automatic || AutomaticMediaChat ? "автообновление включено" : null);
-        return Automatic ? "Автоматическое обновление сборки включено." : "Обновление только по вашей команде.";
+        tray?.SetStatus(Automatic || AutomaticMediaChat ? T("автообновление включено", "auto-update enabled") : null);
+        return Automatic ? T("Автоматическое обновление сборки включено.", "Automatic modpack updates are enabled.") : T("Обновление только по вашей команде.", "Updates run only on request.");
     }
 
     internal Task AuthenticateAsync() => !ServerReady ? Task.CompletedTask :
-        RunAsync(IsAuthenticated ? "Выходим..." : "Открываем браузер...", AuthenticateCoreAsync);
+        RunAsync(IsAuthenticated ? T("Выходим...", "Signing out...") : T("Открываем браузер...", "Opening browser..."), AuthenticateCoreAsync);
 
     private async Task<string> AuthenticateCoreAsync(CancellationToken ct)
     {
@@ -614,9 +740,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             var result = await api.SignIn((url, code) =>
             {
-                Status = "Подтвердите вход в браузере. Код " + code;
+                Status = T("Подтвердите вход в браузере. Код ", "Confirm sign-in in your browser. Code ") + code;
                 if (!StartProcess(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }))
-                    throw new InvalidOperationException("Не удалось открыть браузер.");
+                    throw new InvalidOperationException(T("Не удалось открыть браузер.", "Could not open the browser."));
             }, ct);
             ct.ThrowIfCancellationRequested();
             var signed = new Session { Token = result.token };
@@ -624,7 +750,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             session = signed;
             SetAccount(result.user);
             await LoadInstancesAsync(preferences.InstanceFolder, ct);
-            return "Вход выполнен.";
+            return T("Вход выполнен.", "Signed in.");
         }
 
         var old = session;
@@ -632,7 +758,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             try { await api.RevokeBroker(old.Token, ct); }
             catch (Exception ex) when (!ct.IsCancellationRequested)
-            { return "Не удалось отозвать игровые сеансы. Выход не выполнен: " + ex.Message; }
+            { return T("Не удалось отозвать игровые сеансы. Выход не выполнен: ", "Could not revoke game sessions. Sign-out cancelled: ") + ex.Message; }
         }
         await Task.Run(() =>
         {
@@ -643,8 +769,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         try { await api.Logout(old.Token, ct); }
         catch (ApiError ex) when (ex.Status == HttpStatusCode.Unauthorized) { }
         catch (Exception) when (!ct.IsCancellationRequested)
-        { return "Локальный сеанс удален. Сервер не подтвердил выход. Отзовите сеанс на сайте."; }
-        return "Вы вышли из аккаунта. Обновления остановлены.";
+        { return T("Локальный сеанс удален. Сервер не подтвердил выход. Отзовите сеанс на сайте.", "Local session removed. The server did not confirm sign-out. Revoke the session on the website."); }
+        return T("Вы вышли из аккаунта. Обновления остановлены.", "Signed out. Updates stopped.");
     }
 
     private void ClearSession()
@@ -666,8 +792,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         authenticated = !string.IsNullOrWhiteSpace(account?.id);
         if (!authenticated) launchedGameFolder = null;
         Avatar = null;
+        MinecraftHead = null;
         avatarSource = default;
         avatarGeneration++;
+        avatarLoading = false;
+        ChatNameStyle = CanonicalNameStyle(account?.chatNameStyle);
         nextProfileRefresh = 0;
         UpdateProfile(account);
         if (authenticated) profileTimer.Start();
@@ -689,12 +818,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(LoginLabel));
     }
 
-    internal async Task RefreshProfileAsync()
+    internal async Task RefreshProfileAsync(bool force = false)
     {
         var current = session;
-        if (exiting || switchingOrigin || !ServerReady || !IsAuthenticated || current == null ||
-            refreshingProfile || Environment.TickCount64 < nextProfileRefresh) return;
+        if (exiting || switchingOrigin || !ServerReady || !IsAuthenticated || current == null) return;
+        if (refreshingProfile)
+        {
+            profileRefreshQueued |= force;
+            return;
+        }
+        if (!force && Environment.TickCount64 < nextProfileRefresh) return;
         var generation = accountGeneration;
+        var styleRevision = nameStyleRevision;
         var ct = originLifetime.Token;
         refreshingProfile = true;
         nextProfileRefresh = Environment.TickCount64 + 5000;
@@ -702,50 +837,102 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             var account = await api.Me(current.Token, ct);
             if (!ct.IsCancellationRequested && generation == accountGeneration && account.id == AccountId)
+            {
                 UpdateProfile(account);
+                if (styleRevision == nameStyleRevision)
+                    ChatNameStyle = CanonicalNameStyle(account.chatNameStyle);
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or ApiError or IOException or
             OperationCanceledException or SerializationException or ObjectDisposedException) { }
-        finally { refreshingProfile = false; }
+        finally
+        {
+            refreshingProfile = false;
+            if (profileRefreshQueued)
+            {
+                profileRefreshQueued = false;
+                _ = RefreshProfileAsync(force: true);
+            }
+        }
     }
 
     private void UpdateProfile(Account account)
     {
-        AccountName = account == null ? "Вход не выполнен"
-            : string.IsNullOrWhiteSpace(account.name) ? "Аккаунт MediaChat" : account.name;
+        if (account == null)
+        {
+            accountFallbackName = ("Вход не выполнен", "Not signed in");
+            AccountName = T(accountFallbackName.Value.ru, accountFallbackName.Value.en);
+        }
+        else if (string.IsNullOrWhiteSpace(account.name))
+        {
+            accountFallbackName = ("Аккаунт MediaChat", "MediaChat account");
+            AccountName = T(accountFallbackName.Value.ru, accountFallbackName.Value.en);
+        }
+        else
+        {
+            accountFallbackName = null;
+            AccountName = account.name;
+        }
         AccountHandle = string.IsNullOrWhiteSpace(account?.handle) ? "" : "@" + account.handle;
+        AccountMinecraftName = account?.minecraftName ?? "";
         AccountId = account?.id ?? "";
         AvatarInitials = string.IsNullOrWhiteSpace(account?.name) ? "?" : string.Concat(
             account.name.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Take(2)
                 .Select(word => StringInfo.GetNextTextElement(word).ToUpperInvariant()));
-        var source = (account?.avatarUrl, account?.effectiveLook?.skin ?? account?.look?.skin);
-        if (avatarSource == source) return;
+        var source = (custom: account?.avatarUrl, skin: account?.effectiveLook?.skin ?? account?.look?.skin);
+        if (source == avatarSource && (avatarLoading ||
+            (string.IsNullOrEmpty(source.custom) || Avatar != null) &&
+            (string.IsNullOrEmpty(source.skin) || MinecraftHead != null))) return;
+        if (source.custom != avatarSource.custom) Avatar = null;
+        if (source.skin != avatarSource.skin) MinecraftHead = null;
         avatarSource = source;
         var generation = ++avatarGeneration;
-        if (source == default || session == null) Avatar = null;
-        else _ = LoadAvatarAsync(account, session.Token, generation, originLifetime.Token);
+        if (source == default || session == null)
+        {
+            avatarLoading = false;
+            return;
+        }
+        _ = LoadAccountPicturesAsync(account, session.Token, generation, originLifetime.Token);
+    }
+
+    private async Task LoadAccountPicturesAsync(Account account, string token, int generation, CancellationToken ct)
+    {
+        avatarLoading = true;
+        try
+        {
+            await Task.WhenAll(
+                !string.IsNullOrEmpty(account.avatarUrl) && Avatar == null
+                    ? LoadAvatarAsync(account, token, generation, ct) : Task.CompletedTask,
+                !string.IsNullOrEmpty(avatarSource.skin) && MinecraftHead == null
+                    ? LoadMinecraftHeadAsync(account, token, generation, ct) : Task.CompletedTask);
+        }
+        finally
+        {
+            if (generation == avatarGeneration) avatarLoading = false;
+        }
     }
 
     private async Task LoadAvatarAsync(Account account, string token, int generation, CancellationToken ct)
     {
         try
         {
-            if (!string.IsNullOrEmpty(account.avatarUrl))
-            {
-                var custom = await api.Avatar(account, token, false, ct);
-                if (custom != null && !ct.IsCancellationRequested && generation == avatarGeneration)
-                {
-                    using var data = new MemoryStream(custom, false);
-                    using var source = data.AsRandomAccessStream();
-                    var picture = new BitmapImage { DecodePixelWidth = 128 };
-                    await picture.SetSourceAsync(source);
-                    if (!ct.IsCancellationRequested && generation == avatarGeneration) Avatar = picture;
-                    return;
-                }
-            }
+            var png = await api.Avatar(account, token, false, ct);
+            if (png == null || ct.IsCancellationRequested || generation != avatarGeneration) return;
+            using var data = new MemoryStream(png, false);
+            using var source = data.AsRandomAccessStream();
+            var picture = new BitmapImage { DecodePixelWidth = 128 };
+            await picture.SetSourceAsync(source);
+            if (!ct.IsCancellationRequested && generation == avatarGeneration) Avatar = picture;
+        }
+        catch (Exception) { }
+    }
+
+    private async Task LoadMinecraftHeadAsync(Account account, string token, int generation, CancellationToken ct)
+    {
+        try
+        {
             var png = await api.Skin(account, token, ct);
-            if (ct.IsCancellationRequested || generation != avatarGeneration) return;
-            if (png == null) { Avatar = null; return; }
+            if (png == null || ct.IsCancellationRequested || generation != avatarGeneration) return;
             using var stream = new MemoryStream(png, false);
             using var random = stream.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(BitmapDecoder.PngDecoderId, random);
@@ -765,16 +952,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     face[destination + channel] = (byte)(skin[overlay + channel] +
                         (skin[entry + channel] * remaining + 127) / 255);
             }
-            var image = new WriteableBitmap(8, 8);
+            const int scale = 5;
+            const int size = 8 * scale;
+            var enlarged = new byte[size * size * 4];
+            for (var y = 0; y < size; y++)
+            for (var x = 0; x < size; x++)
+                Buffer.BlockCopy(face, (y / scale * 8 + x / scale) * 4, enlarged, (y * size + x) * 4, 4);
+            var image = new WriteableBitmap(size, size);
             using var output = image.PixelBuffer.AsStream();
-            output.Write(face);
+            output.Write(enlarged);
             image.Invalidate();
-            Avatar = image;
+            MinecraftHead = image;
         }
-        catch (Exception)
-        {
-            if (!ct.IsCancellationRequested && generation == avatarGeneration) avatarSource = default;
-        }
+        catch (Exception) { }
     }
 
     private void SelectProfile(Profile profile)
@@ -817,8 +1007,14 @@ internal sealed class DesktopController : INotifyPropertyChanged
             SetPackAction(false, false);
             SetMediaChatAction(false, false);
         }
-        BuildStatus = IsAuthenticated && folder != null ? "Проверяем сборку..." : "Сборка не выбрана";
-        MediaChatStatus = IsAuthenticated && folder != null ? "Проверяем мод MediaChat..." : "Инстанс не выбран";
+        buildStatusText = IsAuthenticated && folder != null
+            ? ("Проверяем сборку...", "Checking modpack...")
+            : ("Сборка не выбрана", "No modpack selected");
+        BuildStatus = T(buildStatusText.Value.ru, buildStatusText.Value.en);
+        mediaChatStatusText = IsAuthenticated && folder != null
+            ? ("Проверяем мод MediaChat...", "Checking MediaChat mod...")
+            : ("Инстанс не выбран", "No instance selected");
+        MediaChatStatus = T(mediaChatStatusText.Value.ru, mediaChatStatusText.Value.en);
         _ = ObserveGameAsync();
         if (!IsAuthenticated || current == null || folder == null || exiting)
         {
@@ -891,12 +1087,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
             SetPackAction(installed, packUpdateAvailable);
             Changed(nameof(PackActionLabel));
             Changed(nameof(PrimaryAction));
-            BuildStatus = installed ? "Сборка установлена" : "Сборка не установлена";
+            buildStatusText = installed
+                ? ("Сборка установлена", "Modpack installed")
+                : ("Сборка не установлена", "Modpack not installed");
+            BuildStatus = T(buildStatusText.Value.ru, buildStatusText.Value.en);
         }
         catch (Exception)
         {
             if (!ct.IsCancellationRequested)
-                BuildStatus = "Состояние сборки недоступно";
+            {
+                buildStatusText = ("Состояние сборки недоступно", "Modpack status unavailable");
+                BuildStatus = T(buildStatusText.Value.ru, buildStatusText.Value.en);
+            }
         }
     }
 
@@ -913,12 +1115,16 @@ internal sealed class DesktopController : INotifyPropertyChanged
             ct.ThrowIfCancellationRequested();
             if (!EqualPath(SelectedProfile?.Folder, folder)) return;
             SetMediaChatAction(installed, mediaChatUpdateAvailable);
+            mediaChatStatusText = null;
             MediaChatStatus = text;
         }
         catch (Exception)
         {
             if (!ct.IsCancellationRequested && EqualPath(SelectedProfile?.Folder, folder))
-                MediaChatStatus = "Состояние мода недоступно";
+            {
+                mediaChatStatusText = ("Состояние мода недоступно", "Mod status unavailable");
+                MediaChatStatus = T(mediaChatStatusText.Value.ru, mediaChatStatusText.Value.en);
+            }
         }
     }
 
@@ -932,7 +1138,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (packEventsLifetime != null) return;
         packEventsLifetime = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
         var ct = packEventsLifetime.Token;
-        _ = PackUpdateEvents.ListenAsync(api, session.Token, (available, name) => window.DispatcherQueue.TryEnqueue(() =>
+        _ = DesktopEvents.ListenForPacksAsync(api, session.Token, (available, name) => window.DispatcherQueue.TryEnqueue(() =>
         {
             if (ct.IsCancellationRequested) return;
             packPublished = available;
@@ -949,6 +1155,15 @@ internal sealed class DesktopController : INotifyPropertyChanged
             }
             RequestMediaChatCheck();
         }), ct);
+        _ = DesktopEvents.ListenForProfileAsync(api, session.Token, () => window.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!ct.IsCancellationRequested) _ = RefreshProfileAsync(force: true);
+        }), connected => window.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ct.IsCancellationRequested) return;
+            if (connected) profileTimer.Stop();
+            else if (IsAuthenticated) profileTimer.Start();
+        }), ct);
     }
 
     private void StopPackEvents()
@@ -956,6 +1171,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         packEventsLifetime?.Cancel();
         packEventsLifetime?.Dispose();
         packEventsLifetime = null;
+        profileRefreshQueued = false;
         packPublished = false;
         packCheckPending = false;
         mediaChatCheckPending = false;
@@ -1094,7 +1310,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             brokerConfig = config;
             if (string.IsNullOrWhiteSpace(config.api) || string.IsNullOrWhiteSpace(config.networkId) ||
                 !EqualPath(Api.NormalizeOrigin(config.api), connection.Origin))
-                return askForApproval ? "Единый вход для этого сервера недоступен." : null;
+                return askForApproval ? T("Единый вход для этого сервера недоступен.", "Single sign-on is unavailable for this server.") : null;
             var alreadyConfigured = await Task.Run(() =>
             {
                 var path = Path.Combine(folder, "config", Broker.ConfigName);
@@ -1107,16 +1323,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 if (!askForApproval) return null;
                 var details = new StackPanel { Spacing = 8, Children =
                 {
-                    DialogText("Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?"),
+                    DialogText(T(
+                        "Разрешить выбранному экземпляру Minecraft использовать единый вход MediaChat и адреса этой сети?",
+                        "Allow the selected Minecraft instance to use MediaChat single sign-on and this network's addresses?")),
                     new LocationLink { Location = folder }
                 } };
-                if (!await ConfirmAsync("Доверенная сборка", details, ct))
-                    return "Настройка единого входа отменена.";
+                if (!await ConfirmAsync(T("Доверенная сборка", "Trusted modpack"), details, ct))
+                    return T("Настройка единого входа отменена.", "Single sign-on setup cancelled.");
             }
             ct.ThrowIfCancellationRequested();
             var currentDevice = deviceId;
             await Task.Run(() => currentBroker.Configure(folder, connection.Origin, config.networkId, config.trustedServers, currentDevice), ct);
-            return askForApproval ? "Единый вход подключен." : null;
+            return askForApproval ? T("Единый вход подключен.", "Single sign-on connected.") : null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1125,17 +1343,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            return askForApproval ? "Не удалось настроить единый вход. " + ex.Message : null;
+            return askForApproval ? T("Не удалось настроить единый вход. ", "Could not configure single sign-on. ") + ex.Message : null;
         }
     }
 
     private static string Roaming => Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
 
-    internal Task DiscoverLaunchersAsync() => RunAsync("Ищем установленные лаунчеры...", async ct =>
+    internal Task DiscoverLaunchersAsync() => RunAsync(T("Ищем установленные лаунчеры...", "Searching for installed launchers..."), async ct =>
     {
         await RefreshLaunchersAsync(ct);
         if (IsAuthenticated) await LoadInstancesAsync(preferences.InstanceFolder ?? session.Folder, ct);
-        return Launchers.Count == 0 ? "Лаунчеры не найдены. Можно указать EXE вручную." : $"Найдено лаунчеров: {Launchers.Count}.";
+        return Launchers.Count == 0
+            ? T("Лаунчеры не найдены. Можно указать EXE вручную.", "No launchers found. You can select an EXE manually.")
+            : T($"Найдено лаунчеров: {Launchers.Count}.", $"Launchers found: {Launchers.Count}.");
     });
 
     private async Task RefreshLaunchersAsync(CancellationToken ct)
@@ -1161,18 +1381,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     internal Task SelectLauncherAsync(LauncherOption option) => replacingLaunchers || option == null ||
         ReferenceEquals(option, SelectedLauncher) || !Launchers.Contains(option) ? Task.CompletedTask :
-        RunAsync("Загружаем инстансы лаунчера...", async ct =>
+        RunAsync(T("Загружаем инстансы лаунчера...", "Loading launcher instances..."), async ct =>
         {
             await SaveLauncherAsync(option.ExecutablePath, ct, option);
             if (option.SupportsImport) _ = RefreshInstalledJavaAsync();
-            return $"Выбран {option.Name}.";
+            return T($"Выбран {option.Name}.", $"Selected {option.Name}.");
         });
 
     internal Task DiscoverAsync() => !IsAuthenticated || SelectedLauncher == null ? Task.CompletedTask :
-        RunAsync("Ищем инстансы выбранного лаунчера...", async ct =>
+        RunAsync(T("Ищем инстансы выбранного лаунчера...", "Searching instances for the selected launcher..."), async ct =>
         {
             await LoadInstancesAsync(SelectedPath, ct);
-            return Profiles.Count == 0 ? "В выбранном лаунчере нет инстансов." : $"Найдено инстансов: {Profiles.Count}.";
+            return Profiles.Count == 0
+                ? T("В выбранном лаунчере нет инстансов.", "No instances found in the selected launcher.")
+                : T($"Найдено инстансов: {Profiles.Count}.", $"Instances found: {Profiles.Count}.");
         });
 
     private async Task LoadInstancesAsync(string preferred, CancellationToken ct)
@@ -1181,7 +1403,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         ct.ThrowIfCancellationRequested();
         if (Directory.Exists(preferred) && !profiles.Any(profile => EqualPath(profile.Folder, preferred)))
         {
-            try { profiles.Add(new Profile("Сохраненная сборка", preferred, SelectedLauncher?.ExecutablePath)); }
+            try { profiles.Add(new Profile(T("Сохраненная сборка", "Saved modpack"), preferred, SelectedLauncher?.ExecutablePath)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
         }
         ReplaceProfiles(profiles, preferred);
@@ -1203,24 +1425,24 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     internal Task SelectInstanceAsync(Profile profile) => replacingProfiles || !IsAuthenticated || profile == null ||
         ReferenceEquals(profile, SelectedProfile) || !Profiles.Contains(profile) ? Task.CompletedTask :
-        RunAsync("Сохраняем инстанс...", async ct =>
+        RunAsync(T("Сохраняем инстанс...", "Saving instance..."), async ct =>
         {
             await RememberInstanceAsync(profile, ct);
-            return "Инстанс выбран.";
+            return T("Инстанс выбран.", "Instance selected.");
         });
 
     internal Task ClearInstanceAsync() => !CanInstall ? Task.CompletedTask :
-        RunAsync("Сбрасываем выбор инстанса...", async ct =>
+        RunAsync(T("Сбрасываем выбор инстанса...", "Clearing selected instance..."), async ct =>
         {
             var next = preferences.Copy();
             next.InstanceFolder = "";
             await SavePreferencesAsync(next, ct);
             SelectProfile(null);
-            return "Выбор инстанса сброшен.";
+            return T("Выбор инстанса сброшен.", "Instance selection cleared.");
         });
 
     internal Task ConfigureSelectedBrokerAsync() => !CanInstall ? Task.CompletedTask :
-        RunAsync("Проверяем настройки единого входа...", ct =>
+        RunAsync(T("Проверяем настройки единого входа...", "Checking single sign-on settings..."), ct =>
             ConfigureBrokerAsync(SelectedPath, session.Token, ct, askForApproval: true));
 
     private async Task RememberInstanceAsync(Profile profile, CancellationToken ct)
@@ -1238,23 +1460,25 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var normalized = Paths.Local(path);
         if (EqualPath(Path.GetFileName(normalized), "mods"))
-            throw new IOException("Выберите родительскую папку каталога mods.");
+            throw new IOException(T("Выберите родительскую папку каталога mods.", "Select the parent folder of the mods directory."));
         return Profiles.FirstOrDefault(candidate => EqualPath(candidate.Folder, normalized))
-            ?? new Profile("Выбрано вручную", normalized, SelectedLauncher?.ExecutablePath);
+            ?? new Profile(T("Выбрано вручную", "Selected manually"), normalized, SelectedLauncher?.ExecutablePath);
     }
 
-    internal Task BrowseAsync() => !CanBrowseProfile ? Task.CompletedTask : RunAsync("Выберите папку игры.", async ct =>
+    internal Task BrowseAsync() => !CanBrowseProfile ? Task.CompletedTask : RunAsync(T("Выберите папку игры.", "Choose the game folder."), async ct =>
     {
-        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать папку сборки" };
+        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = T("Выбрать папку сборки", "Choose modpack folder") };
         var result = await picker.PickSingleFolderAsync().AsTask(ct);
         ct.ThrowIfCancellationRequested();
-        if (result == null) return "Выбор отменен.";
+        if (result == null) return T("Выбор отменен.", "Selection cancelled.");
         var profile = ResolveProfileForFolder(result.Path);
         await RememberInstanceAsync(profile, ct);
-        return profile.InstanceId != null ? "Найден и выбран инстанс лаунчера." : "Папка сборки выбрана.";
+        return profile.InstanceId != null
+            ? T("Найден и выбран инстанс лаунчера.", "Launcher instance found and selected.")
+            : T("Папка сборки выбрана.", "Modpack folder selected.");
     });
 
-    internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync("Проверяем запуск...", async ct =>
+    internal Task PlayAsync() => !CanPlay ? Task.CompletedTask : RunAsync(T("Проверяем запуск...", "Preparing launch..."), async ct =>
     {
         ct.ThrowIfCancellationRequested();
         var profile = SelectedProfile;
@@ -1276,36 +1500,38 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     Message = compat.Message
                 });
                 details.Children.Add(new LocationLink { Location = profile.Folder });
-                details.Children.Add(DialogText("Можно продолжить запуск с текущей версией загрузчика или отменить и выбрать другой инстанс."));
-                if (!await ConfirmAsync("Несовместимая версия загрузчика", details, ct, "Все равно играть"))
-                    return "Запуск отменен.";
+                details.Children.Add(DialogText(T(
+                    "Можно продолжить запуск с текущей версией загрузчика или отменить и выбрать другой инстанс.",
+                    "You can continue launching with the current loader version, or cancel and pick another instance.")));
+                if (!await ConfirmAsync(T("Несовместимая версия загрузчика", "Incompatible loader version"), details, ct, T("Все равно играть", "Play anyway")))
+                    return T("Запуск отменен.", "Launch cancelled.");
             }
         }
         ct.ThrowIfCancellationRequested();
-        Status = "Открываем лаунчер...";
+        Status = T("Открываем лаунчер...", "Opening launcher...");
         if (!StartProcess(MediaChat.Profiles.StartInfo(profile, launcher.ExecutablePath)))
-            return "Не удалось запустить лаунчер.";
+            return T("Не удалось запустить лаунчер.", "Could not launch the launcher.");
         launchedGameFolder = profile?.Folder;
-        return "Лаунчер запущен.";
+        return T("Лаунчер запущен.", "Launcher started.");
     });
 
-    internal Task ChooseLauncherAsync() => RunAsync("Выберите EXE лаунчера Minecraft.", async ct =>
+    internal Task ChooseLauncherAsync() => RunAsync(T("Выберите EXE лаунчера Minecraft.", "Choose the Minecraft launcher EXE."), async ct =>
     {
-        var picker = new FileOpenPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать лаунчер" };
+        var picker = new FileOpenPicker(window.InteractionWindowId) { CommitButtonText = T("Выбрать лаунчер", "Choose launcher") };
         picker.FileTypeFilter.Add(".exe");
         if (preferences.LauncherExe != null) picker.SuggestedFolder = Path.GetDirectoryName(preferences.LauncherExe);
         var result = await picker.PickSingleFileAsync().AsTask(ct);
-        if (result == null) return "Выбор отменен.";
+        if (result == null) return T("Выбор отменен.", "Selection cancelled.");
         var launcher = MediaChat.Profiles.ValidateLauncher(result.Path);
         await SaveLauncherAsync(launcher, ct);
-        return "Лаунчер сохранен.";
+        return T("Лаунчер сохранен.", "Launcher saved.");
     });
 
     internal Task ClearLauncherAsync() => !CanClearLauncher ? Task.CompletedTask :
-        RunAsync("Сбрасываем настройки лаунчера...", async ct =>
+        RunAsync(T("Сбрасываем настройки лаунчера...", "Clearing launcher settings..."), async ct =>
         {
             await SaveLauncherAsync(null, ct);
-            return "Путь к лаунчеру сброшен.";
+            return T("Путь к лаунчеру сброшен.", "Launcher path cleared.");
         });
 
     private async Task SaveLauncherAsync(string launcher, CancellationToken ct, LauncherOption known = null)
@@ -1326,7 +1552,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         javaScan?.Dispose();
         javaScan = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
         var ct = javaScan.Token;
-        InstalledJavaStatus = "Ищем установленную Java...";
+        installedJavaStatusText = ("Ищем установленную Java...", "Searching for installed Java...");
+        InstalledJavaStatus = T(installedJavaStatusText.Value.ru, installedJavaStatusText.Value.en);
         try
         {
             var installed = await InstalledJavaDiscovery.FindAsync(storageRoot, ct,
@@ -1334,12 +1561,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
             ct.ThrowIfCancellationRequested();
             InstalledJavaRuntimes.Clear();
             foreach (var runtime in installed) InstalledJavaRuntimes.Add(runtime);
-            InstalledJavaStatus = installed.Count == 0 ? "Установленная Java не найдена" : "";
+            installedJavaStatusText = installed.Count == 0
+                ? ("Установленная Java не найдена", "No installed Java found")
+                : null;
+            InstalledJavaStatus = installedJavaStatusText is { } text ? T(text.ru, text.en) : "";
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            if (!ct.IsCancellationRequested) InstalledJavaStatus = "Не удалось проверить установленную Java";
+            if (!ct.IsCancellationRequested)
+            {
+                installedJavaStatusText = ("Не удалось проверить установленную Java", "Could not check installed Java");
+                InstalledJavaStatus = T(installedJavaStatusText.Value.ru, installedJavaStatusText.Value.en);
+            }
         }
     }
 
@@ -1349,19 +1583,29 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         if (loadingJavaCatalog || JavaReleases.Count > 0) return;
         loadingJavaCatalog = true;
-        JavaCatalogStatus = "Загружаем каталог Jabba...";
+        javaCatalogStatusText = ("Загружаем каталог Jabba...", "Loading Jabba catalog...");
+        JavaCatalogStatus = T(javaCatalogStatusText.Value.ru, javaCatalogStatusText.Value.en);
         var ct = lifetime.Token;
         try
         {
             var releases = await JabbaJava.LoadCatalogAsync(ct);
             ct.ThrowIfCancellationRequested();
             foreach (var release in releases) JavaReleases.Add(release);
-            JavaCatalogStatus = releases.Count == 0 ? "В каталоге нет версий для Windows x64" : "";
+            javaCatalogStatusText = releases.Count == 0
+                ? ("В каталоге нет версий для Windows x64", "No Windows x64 versions found in catalog")
+                : null;
+            JavaCatalogStatus = javaCatalogStatusText is { } text ? T(text.ru, text.en) : "";
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException)
         {
-            if (!exiting) JavaCatalogStatus = "Не удалось загрузить каталог Jabba. Откройте раздел «Лаунчер» еще раз.";
+            if (!exiting)
+            {
+                javaCatalogStatusText = (
+                    "Не удалось загрузить каталог Jabba. Откройте раздел «Лаунчер» еще раз.",
+                    "Could not load the Jabba catalog. Reopen the Launcher section to try again.");
+                JavaCatalogStatus = T(javaCatalogStatusText.Value.ru, javaCatalogStatusText.Value.en);
+            }
         }
         finally { loadingJavaCatalog = false; }
     }
@@ -1415,7 +1659,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     });
 
     internal Task InstallJavaAsync() => !CanInstallJava ? Task.CompletedTask :
-        RunAsync("Устанавливаем выбранную Java через Jabba...", async ct =>
+        RunAsync(T("Устанавливаем выбранную Java через Jabba...", "Installing selected Java via Jabba..."), async ct =>
         {
             ReportProgress(OperationProgress.Indeterminate(), force: true);
             var release = SelectedJavaRelease;
@@ -1427,13 +1671,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 await SavePreferencesAsync(next, ct);
             }
             var label = JabbaJava.DescribeInstalled(executable) ?? release.ToString();
-            JavaStatus = $"Установлена {label}";
+            JavaStatus = T($"Установлена {label}", $"Installed {label}");
             await RefreshInstalledJavaAsync(ct);
-            return $"{release.Vendor} {release.Version} готова к использованию.";
+            return T($"{release.Vendor} {release.Version} готова к использованию.", $"{release.Vendor} {release.Version} is ready to use.");
         });
 
     internal Task ImportPrismAsync() => !CanImportPrism ? Task.CompletedTask :
-        RunAsync("Получаем описание сборки...", async ct =>
+        RunAsync(T("Получаем описание сборки...", "Fetching modpack details..."), async ct =>
         {
             var launcher = SelectedLauncher;
             var manifest = await FetchManifestAsync(session.Token, ct);
@@ -1446,10 +1690,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     var connection = api;
                     var accountToken = session.Token;
-                    Status = "Выберите необязательные моды.";
+                    Status = T("Выберите необязательные моды.", "Select optional mods.");
                     var picked = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups,
                         Array.Empty<string>(), ct, (mod, token) => connection.ModIcon(mod, accountToken, token));
-                    if (picked == null) return $"Импорт в {launcher.Name} отменен.";
+                    if (picked == null) return T($"Импорт в {launcher.Name} отменен.", $"Import into {launcher.Name} cancelled.");
                     selectedOptional = picked;
                 }
                 finally { dialogs.Release(); }
@@ -1466,7 +1710,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 try
                 {
-                    Status = $"Готовим полный архив сборки для {launcher.Name}...";
+                    Status = T($"Готовим полный архив сборки для {launcher.Name}...", $"Preparing full modpack archive for {launcher.Name}...");
                     ReportProgress(OperationProgress.Indeterminate(), force: true);
                     var javaPath = JabbaJava.FindJava21(storageRoot, preferences.Java21Path);
                     exported = await Task.Run(() => PackArchive.BuildAsync(LauncherArchiveFormat.MultiMcZip, zip, pack,
@@ -1485,7 +1729,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
-                        $"Не удалось подготовить архив для {launcher.Name}: {ex.Message}", pack, selectedOptional, ct);
+                        T($"Не удалось подготовить архив для {launcher.Name}: {ex.Message}", $"Could not prepare archive for {launcher.Name}: {ex.Message}"),
+                        pack, selectedOptional, ct);
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -1495,10 +1740,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     ResetProgress();
                     return await OfferDirectFolderInstallAsync(
-                        $"Не удалось открыть импорт в {launcher.Name}.", pack, selectedOptional, ct);
+                        T($"Не удалось открыть импорт в {launcher.Name}.", $"Could not open import in {launcher.Name}."),
+                        pack, selectedOptional, ct);
                 }
 
-                Status = $"Подтвердите импорт в {launcher.Name}.";
+                Status = T($"Подтвердите импорт в {launcher.Name}.", $"Confirm import in {launcher.Name}.");
                 ReportProgress(OperationProgress.Indeterminate(), force: true);
                 var wait = Stopwatch.StartNew();
                 while (wait.Elapsed < TimeSpan.FromMinutes(2))
@@ -1508,7 +1754,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         opened = false;
                         ResetProgress();
                         return await OfferDirectFolderInstallAsync(
-                            $"{launcher.Name} завершил запуск импорта с кодом {process.ExitCode}.", pack, selectedOptional, ct);
+                            T($"{launcher.Name} завершил запуск импорта с кодом {process.ExitCode}.", $"{launcher.Name} exited import launch with code {process.ExitCode}."),
+                            pack, selectedOptional, ct);
                     }
                     var profiles = await MediaChat.Profiles.FindForLauncherAsync(Roaming, launcher, ct);
                     var created = profiles.FirstOrDefault(profile =>
@@ -1529,28 +1776,43 @@ internal sealed class DesktopController : INotifyPropertyChanged
                         if (preview.Missing == 0 && preview.PreservedModified == 0)
                             await TryReportPackInstallAsync(pack.releaseId, ct);
                         var details = new StackPanel { Spacing = 6 };
-                        details.Children.Add(DialogText($"Инстанс MediaChat (версия {receipt.PackVersion}) создан в {launcher.Name}."));
-                        details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
+                        details.Children.Add(DialogText(T(
+                            $"Инстанс MediaChat (версия {receipt.PackVersion}) создан в {launcher.Name}.",
+                            $"MediaChat instance (version {receipt.PackVersion}) created in {launcher.Name}.")));
+                        details.Children.Add(DialogText(T(
+                            $"Совпадающих файлов: {preview.Matched.Count}",
+                            $"Matching files: {preview.Matched.Count}")));
                         if (preview.PreservedModified > 0)
-                            details.Children.Add(DialogText($"Измененных или ручных (будут сохранены): {preview.PreservedModified}"));
+                            details.Children.Add(DialogText(T(
+                                $"Измененных или ручных (будут сохранены): {preview.PreservedModified}",
+                                $"Modified or manual (will be kept): {preview.PreservedModified}")));
                         if (preview.Missing > 0)
-                            details.Children.Add(DialogText($"Отсутствующих файлов: {preview.Missing}"));
-                        details.Children.Add(DialogText("Добавить совпадающие файлы под управление MediaChat для автоматических обновлений? " +
-                            "Измененные и ручные моды останутся без изменений."));
-                        if (await ConfirmAsync("Инстанс создан", details, ct, "Управлять файлами"))
+                            details.Children.Add(DialogText(T(
+                                $"Отсутствующих файлов: {preview.Missing}",
+                                $"Missing files: {preview.Missing}")));
+                        details.Children.Add(DialogText(T(
+                            "Добавить совпадающие файлы под управление MediaChat для автоматических обновлений? Измененные и ручные моды останутся без изменений.",
+                            "Let MediaChat manage the matching files for automatic updates? Modified and manual mods will remain unchanged.")));
+                        if (await ConfirmAsync(T("Инстанс создан", "Instance created"), details, ct, T("Управлять файлами", "Manage files")))
                         {
                             var adopted = await Task.Run(() => Installer.AdoptExportReceipt(storage, created.Folder, receipt), ct);
                             await SaveSessionAsync(created.Folder, Automatic, CancellationToken.None);
                             ResetDeferral();
                             var network = await ConfigureBrokerAsync(created.Folder, session.Token, ct, askForApproval: true);
                             RefreshSelection();
-                            return $"Инстанс создан в {launcher.Name}. Под управлением MediaChat файлов: {adopted.Matched.Count}. {network}";
+                            return T(
+                                $"Инстанс создан в {launcher.Name}. Под управлением MediaChat файлов: {adopted.Matched.Count}. {network}",
+                                $"Instance created in {launcher.Name}. Files managed by MediaChat: {adopted.Matched.Count}. {network}");
                         }
-                        return $"Инстанс создан в {launcher.Name}. Файлы оставлены как ручные.";
+                        return T(
+                            $"Инстанс создан в {launcher.Name}. Файлы оставлены как ручные.",
+                            $"Instance created in {launcher.Name}. Files left unmanaged.");
                     }
                     await Task.Delay(TimeSpan.FromSeconds(1), ct);
                 }
-                return $"{launcher.Name} еще не подтвердил импорт. После завершения обновите список инстансов и нажмите «Установить» для привязки файлов.";
+                return T(
+                    $"{launcher.Name} еще не подтвердил импорт. После завершения обновите список инстансов и нажмите «Установить» для привязки файлов.",
+                    $"{launcher.Name} has not confirmed the import yet. Once finished, refresh instances and click Install to link the files.");
             }
             finally
             {
@@ -1564,10 +1826,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
         });
 
     internal Task ExportArchiveAsync() => !CanExportArchive ? Task.CompletedTask :
-        RunAsync("Получаем список файлов сборки...", async ct =>
+        RunAsync(T("Получаем список файлов сборки...", "Fetching modpack file list..."), async ct =>
         {
             var format = LauncherArchiveFormat;
-            var launcherName = LauncherFormats.DisplayName(format) ?? SelectedLauncher?.Name ?? "лаунчера";
+            var launcherName = LauncherFormats.DisplayName(format) ?? SelectedLauncher?.Name ?? T("лаунчера", "launcher");
             var extension = LauncherFormats.Extension(format);
             Pack manifest;
             try
@@ -1581,7 +1843,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 return await OfferDirectFolderInstallAsync(
-                    $"Не удалось получить описание сборки для {launcherName}: {ex.Message}", null, null, ct);
+                    T($"Не удалось получить описание сборки для {launcherName}: {ex.Message}", $"Could not fetch modpack details for {launcherName}: {ex.Message}"),
+                    null, null, ct);
             }
 
             string[] optionalSelection = null;
@@ -1595,10 +1858,10 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 {
                     var connection = api;
                     var accountToken = session.Token;
-                    Status = "Выберите необязательные моды для архива.";
+                    Status = T("Выберите необязательные моды для архива.", "Select optional mods for the archive.");
                     var picked = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups, initial, ct,
                         (mod, token) => connection.ModIcon(mod, accountToken, token));
-                    if (picked == null) return "Создание архива отменено.";
+                    if (picked == null) return T("Создание архива отменено.", "Archive creation cancelled.");
                     optionalSelection = picked;
                 }
                 finally { dialogs.Release(); }
@@ -1612,7 +1875,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             ExportedArchive exported;
             try
             {
-                Status = $"Собираем полный архив для {launcherName}...";
+                Status = T($"Собираем полный архив для {launcherName}...", $"Building full archive for {launcherName}...");
                 ReportProgress(OperationProgress.Indeterminate(), force: true);
                 var javaPath = format == LauncherArchiveFormat.MultiMcZip
                     ? JabbaJava.FindJava21(storageRoot, preferences.Java21Path)
@@ -1633,7 +1896,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 ResetProgress();
                 return await OfferDirectFolderInstallAsync(
-                    $"Не удалось создать архив для {launcherName}: {ex.Message}", pack, optionalSelection, ct);
+                    T($"Не удалось создать архив для {launcherName}: {ex.Message}", $"Could not create archive for {launcherName}: {ex.Message}"),
+                    pack, optionalSelection, ct);
             }
 
             ResetProgress();
@@ -1647,31 +1911,33 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 Children =
                 {
                     DialogText(LauncherFormats.ImportInstructions(format)),
-                    DialogText("Файл архива"),
+                    DialogText(T("Файл архива", "Archive file")),
                     new LocationLink { Location = created }
                 }
             };
-            await ShowDialogAsync(NewDialog($"Архив для {launcherName}", new ScrollViewer
+            await ShowDialogAsync(NewDialog(T($"Архив для {launcherName}", $"Archive for {launcherName}"), new ScrollViewer
             {
                 Content = content,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 MaxHeight = 360
-            }, "Готово", "Закрыть"), ct);
-            return $"Архив для {launcherName} создан: {Path.GetFileName(created)}.";
+            }, T("Готово", "Done"), T("Закрыть", "Close")), ct);
+            return T($"Архив для {launcherName} создан: {Path.GetFileName(created)}.", $"Archive created for {launcherName}: {Path.GetFileName(created)}.");
         });
 
     private async Task<string> OfferDirectFolderInstallAsync(string reason, Pack readyPack,
         string[] optionalSelection, CancellationToken ct)
     {
-        var prompt = reason + "\n\nМожно выбрать папку игры и установить сборку напрямую. Обновления и отслеживание файлов сохранятся.";
-        if (!await ConfirmAsync("Установка сборки напрямую", prompt, ct, "Выбрать папку"))
+        var prompt = reason + T(
+            "\n\nМожно выбрать папку игры и установить сборку напрямую. Обновления и отслеживание файлов сохранятся.",
+            "\n\nYou can select the game folder and install the modpack directly. Updates and file tracking will be preserved.");
+        if (!await ConfirmAsync(T("Установка сборки напрямую", "Direct modpack install"), prompt, ct, T("Выбрать папку", "Choose folder")))
             return reason;
 
-        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = "Выбрать папку сборки" };
+        var picker = new FolderPicker(window.InteractionWindowId) { CommitButtonText = T("Выбрать папку сборки", "Choose modpack folder") };
         var result = await picker.PickSingleFolderAsync().AsTask(ct);
         ct.ThrowIfCancellationRequested();
-        if (result == null) return "Выбор папки отменен.";
+        if (result == null) return T("Выбор папки отменен.", "Folder selection cancelled.");
         var profile = ResolveProfileForFolder(result.Path);
         await RememberInstanceAsync(profile, ct);
 
@@ -1691,15 +1957,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     internal Task SetAutomaticAppUpdatesAsync(bool enabled) => !CanToggleAutomaticApp || enabled == AutomaticAppUpdates
-        ? Task.CompletedTask : RunAsync("Настраиваем обновление приложения...", async ct =>
+        ? Task.CompletedTask : RunAsync(T("Настраиваем обновление приложения...", "Updating app update settings..."), async ct =>
         {
-            if (enabled && !await ConfirmAsync("Автообновление MediaChat",
-                "MediaChat будет проверять обновления при запуске и каждые 30 минут. Подписанные обновления будут " +
-                "устанавливаться автоматически с перезапуском приложения. Включить?", ct)) return "Настройки сохранены без изменений.";
+            if (enabled && !await ConfirmAsync(T("Автообновление MediaChat", "MediaChat auto-updates"),
+                T(
+                    "MediaChat будет проверять обновления при запуске и каждые 30 минут. Подписанные обновления будут устанавливаться автоматически с перезапуском приложения. Включить?",
+                    "MediaChat will check for updates at startup and every 30 minutes. Signed updates will install automatically and restart the app. Enable?"), ct))
+                return T("Настройки сохранены без изменений.", "Settings left unchanged.");
             var next = preferences.Copy();
             next.AutomaticAppUpdates = enabled;
             await SavePreferencesAsync(next, ct);
-            return enabled ? "Автообновление приложения включено." : "Автообновление приложения отключено.";
+            return enabled ? T("Автообновление приложения включено.", "App auto-updates enabled.") : T("Автообновление приложения отключено.", "App auto-updates disabled.");
         });
 
     internal async Task SetBackgroundServiceAsync(bool enabled)
@@ -1707,12 +1975,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (!CanConfigureBackgroundService || enabled == BackgroundServiceEnabled) return;
         configuringBackgroundService = true;
         Changed(nameof(CanConfigureBackgroundService));
-        Status = "Настраиваем фоновую службу Windows...";
+        Status = T("Настраиваем фоновую службу Windows...", "Configuring Windows background service...");
         try
         {
             var applied = await WindowsBackgroundService.ConfigureAsync(enabled);
-            Status = !applied ? "Настройка фоновой службы отменена." : enabled
-                ? "Фоновая служба Windows включена." : "Фоновая служба Windows отключена.";
+            Status = !applied ? T("Настройка фоновой службы отменена.", "Background service setup cancelled.") : enabled
+                ? T("Фоновая служба Windows включена.", "Windows background service enabled.")
+                : T("Фоновая служба Windows отключена.", "Windows background service disabled.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)
         { Status = ex.Message; }
@@ -1732,37 +2001,39 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     internal Task SetAutomaticAsync(bool enabled) => !CanToggleAutomatic || enabled == Automatic ? Task.CompletedTask :
-        RunAsync("Настраиваем обновление сборки...", async ct =>
+        RunAsync(T("Настраиваем обновление сборки...", "Updating modpack update settings..."), async ct =>
         {
             var next = preferences.Copy();
             next.AutomaticPackUpdates = enabled;
             await SavePreferencesAsync(next, ct);
             if (!enabled) ResetDeferral();
             else RequestPackCheck();
-            tray?.SetStatus(enabled || AutomaticMediaChat ? "автообновление включено" : null);
-            return enabled ? "Обновления включены." : "Обновления отключены.";
+            tray?.SetStatus(enabled || AutomaticMediaChat ? T("автообновление включено", "auto-update enabled") : null);
+            return enabled ? T("Обновления включены.", "Updates enabled.") : T("Обновления отключены.", "Updates disabled.");
         });
 
     internal Task SetAutomaticMediaChatAsync(bool enabled) => !CanToggleAutomaticMediaChat || enabled == AutomaticMediaChat
-        ? Task.CompletedTask : RunAsync("Настраиваем обновление мода MediaChat...", async ct =>
+        ? Task.CompletedTask : RunAsync(T("Настраиваем обновление мода MediaChat...", "Updating MediaChat mod update settings..."), async ct =>
         {
             var next = preferences.Copy();
             next.AutomaticMediaChatUpdates = enabled;
             await SavePreferencesAsync(next, ct);
             if (!enabled) ResetMediaChatDeferral();
             else RequestMediaChatCheck();
-            tray?.SetStatus(Automatic || enabled ? "автообновление включено" : null);
-            return enabled ? "Автообновление мода MediaChat включено." : "Автообновление мода MediaChat отключено.";
+            tray?.SetStatus(Automatic || enabled ? T("автообновление включено", "auto-update enabled") : null);
+            return enabled
+                ? T("Автообновление мода MediaChat включено.", "MediaChat mod auto-updates enabled.")
+                : T("Автообновление мода MediaChat отключено.", "MediaChat mod auto-updates disabled.");
         });
 
     internal Task SetAllowLivePacksAsync(bool enabled) => !IsReady || enabled == AllowLivePacks ? Task.CompletedTask :
-        RunAsync("Сохраняем настройки сборки...", async ct =>
+        RunAsync(T("Сохраняем настройки сборки...", "Saving modpack settings..."), async ct =>
         {
             var next = preferences.Copy();
             next.AllowLivePacks = enabled;
             await SavePreferencesAsync(next, ct);
             if (enabled && Automatic) RequestPackCheck();
-            return "Настройки обновления сохранены.";
+            return T("Настройки обновления сохранены.", "Update settings saved.");
         });
 
     private async Task SaveSessionAsync(string folder, bool automatic, CancellationToken ct)
@@ -1781,17 +2052,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
         ResetDeferral();
         try { await Task.Run(() => storage.RememberPreferences(disabled)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
-        { return "Не удалось сохранить отключение автообновления. " + ex.Message; }
+        { return T("Не удалось сохранить отключение автообновления. ", "Could not save disabling auto-updates. ") + ex.Message; }
         return null;
     }
 
     internal Task ConfigureOptionalAsync() => !CanConfigureOptional ? Task.CompletedTask :
-        RunAsync("Получаем список дополнительных модов...", async ct =>
+        RunAsync(T("Получаем список дополнительных модов...", "Fetching optional mods list..."), async ct =>
         {
             var folder = SelectedPath;
             await CheckInstallFolderAsync(folder, ct);
             var manifest = await FetchManifestAsync(session.Token, ct);
-            if (manifest.optionalGroups?.Length is null or 0) return "В этой сборке пока нет дополнительных модов.";
+            if (manifest.optionalGroups?.Length is null or 0) return T("В этой сборке пока нет дополнительных модов.", "This modpack has no optional mods yet.");
             var initial = await ReadOptionalAsync(manifest, folder, ct);
             await dialogs.WaitAsync(ct);
             string[] selected;
@@ -1799,18 +2070,18 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 var connection = api;
                 var accountToken = session.Token;
-                Status = "Выберите необязательные моды.";
+                Status = T("Выберите необязательные моды.", "Select optional mods.");
                 selected = await OptionalModsDialog.ShowAsync(Root, manifest.optionalGroups, initial, ct,
                     (mod, token) => connection.ModIcon(mod, accountToken, token));
             }
             finally { dialogs.Release(); }
-            if (selected == null) return "Выбор дополнительных модов отменен.";
+            if (selected == null) return T("Выбор дополнительных модов отменен.", "Optional mod selection cancelled.");
             return await InstallManifestAsync(folder, OptionalMods.Select(manifest, selected), false, false, ct,
                 optionalSelection: selected);
         });
 
     internal Task InstallAsync(bool repairMissing = false) => !CanInstall ? Task.CompletedTask :
-        RunAsync("Получаем список модов...", async ct =>
+        RunAsync(T("Получаем список модов...", "Fetching mod list..."), async ct =>
         {
             repairMissing |= retryPack && retryRepair;
             retryPack = false;
@@ -1824,14 +2095,16 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 var pack = OptionalMods.Select(manifest, await ReadOptionalAsync(manifest, folder, ct));
                 var liveOnly = AllowLivePacks && await Task.Run(() => GameProcess.IsRunning(folder), ct);
                 if (liveOnly && !await HasPendingPackChangesAsync(folder, pack, ct, liveOnly: true))
-                    return "Закройте игру, чтобы обновить остальные файлы сборки.";
+                    return T("Закройте игру, чтобы обновить остальные файлы сборки.", "Close the game to update the remaining modpack files.");
                 return await InstallManifestAsync(folder, pack, false, liveOnly, ct, rawManifest: manifest, repairMissing: repairMissing);
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
             {
                 retryPack = true;
                 retryRepair = repairMissing;
-                PackFailure = ct.IsCancellationRequested ? "Загрузка приостановлена. Готовые файлы сохранены." : ex.Message;
+                PackFailure = ct.IsCancellationRequested
+                    ? T("Загрузка приостановлена. Готовые файлы сохранены.", "Download paused. Completed files were saved.")
+                    : ex.Message;
                 Changed(nameof(PackFailure));
                 throw;
             }
@@ -1852,37 +2125,40 @@ internal sealed class DesktopController : INotifyPropertyChanged
         return Uri.TryCreate("tcp://" + address, UriKind.Absolute, out var uri) ? uri.DnsSafeHost : "";
     }
 
-    internal Task TestVoiceChatAsync(string host, int port) => RunAsync("Проверяем Simple Voice Chat…", async ct =>
+    internal Task TestVoiceChatAsync(string host, int port) => RunAsync(T("Проверяем Simple Voice Chat…", "Testing Simple Voice Chat…"), async ct =>
     {
         try
         {
             var latency = await VoiceChatProbe.PingAsync(host, port, ct);
-            return latency is long ms ? $"Голосовой сервер ответил за {ms} мс" : $"Нет ответа по UDP на порту {port}";
+            return latency is long ms
+                ? T($"Голосовой сервер ответил за {ms} мс", $"Voice server responded in {ms} ms")
+                : T($"Нет ответа по UDP на порту {port}", $"No UDP response on port {port}");
         }
-        catch (System.Net.Sockets.SocketException) { return "Не удалось связаться с голосовым сервером"; }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return "Не удалось разрешить адрес сервера"; }
+        catch (System.Net.Sockets.SocketException) { return T("Не удалось связаться с голосовым сервером", "Could not reach the voice server"); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return T("Не удалось разрешить адрес сервера", "Could not resolve server address"); }
     });
 
     internal Task SendMinecraftLogAsync() => !IsAuthenticated ? Task.CompletedTask :
-        RunAsync("Проверяем запрос на журнал…", async ct =>
+        RunAsync(T("Проверяем запрос на журнал…", "Checking log request…"), async ct =>
     {
         var folder = SelectedPath;
-        if (string.IsNullOrEmpty(folder)) return "Выберите инстанс в разделе «Сборка»";
+        if (string.IsNullOrEmpty(folder)) return T("Выберите инстанс в разделе «Сборка»", "Select an instance in the Modpack section");
         var token = session.Token;
         var inbox = await api.DiagnosticInbox(token, ct);
-        if (!Guid.TryParseExact(inbox.request?.id, "D", out var request)) return "Запросов на журнал нет";
+        if (!Guid.TryParseExact(inbox.request?.id, "D", out var request)) return T("Запросов на журнал нет", "No log requests pending");
         var log = await Task.Run(() => MinecraftDiagnosticLog.ReadTail(folder), ct);
-        if (string.IsNullOrWhiteSpace(log)) return "В latest.log нет строк для отправки";
+        if (string.IsNullOrWhiteSpace(log)) return T("В latest.log нет строк для отправки", "latest.log has no lines to send");
         var preview = new StackPanel { Spacing = 8, Children =
         {
-            DialogText("Этот фрагмент latest.log получит владелец сервера."),
+            DialogText(T("Этот фрагмент latest.log получит владелец сервера.", "This excerpt of latest.log will be sent to the server owner.")),
             new TextBox { Text = log, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 220,
-                Header = "Последние строки журнала" },
+                Header = T("Последние строки журнала", "Latest log lines") },
         }};
-        if (!await ConfirmAsync("Отправить журнал Minecraft?", preview, ct, "Отправить")) return "Журнал не отправлен";
+        if (!await ConfirmAsync(T("Отправить журнал Minecraft?", "Send Minecraft log?"), preview, ct, T("Отправить", "Send")))
+            return T("Журнал не отправлен", "Log not sent");
         ct.ThrowIfCancellationRequested();
         await api.SendDiagnosticLog(request, log, token, ct);
-        return "Журнал отправлен";
+        return T("Журнал отправлен", "Log sent");
     });
 
     private Task<string[]> ReadOptionalAsync(Pack pack, string folder, CancellationToken ct) => Task.Run(() =>
@@ -1907,19 +2183,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     internal Task InstallMediaChatAsync() => !CanConfigureMediaChat ? Task.CompletedTask :
-        RunAsync("Получаем описание мода MediaChat...", async ct =>
+        RunAsync(T("Получаем описание мода MediaChat...", "Fetching MediaChat mod details..."), async ct =>
         {
             var folder = SelectedPath;
             await CheckInstallFolderAsync(folder, ct);
             Pack pack;
             try { pack = await api.MediaChatManifest(session.Token, ct); }
             catch (ApiError ex) when (ex.Status == HttpStatusCode.NotFound)
-            { return "Мод MediaChat недоступен на сервере."; }
-            if (pack.mods.Length == 0) return "Мод MediaChat недоступен на сервере.";
+            { return T("Мод MediaChat недоступен на сервере.", "MediaChat mod is not available on the server."); }
+            if (pack.mods.Length == 0) return T("Мод MediaChat недоступен на сервере.", "MediaChat mod is not available on the server.");
             UpdateRecommendedNeoForge(pack);
             var relative = Installer.RelativePath(pack.mods[0], true);
             var details = new StackPanel { Spacing = 6 };
-            details.Children.Add(DialogText($"Версия {pack.version}"));
+            details.Children.Add(DialogText(T($"Версия {pack.version}", $"Version {pack.version}")));
             var profile = EqualPath(SelectedProfile?.Folder, folder)
                 ? SelectedProfile
                 : new Profile("", folder, SelectedLauncher?.ExecutablePath);
@@ -1936,16 +2212,19 @@ internal sealed class DesktopController : INotifyPropertyChanged
                     Message = compat.Message
                 });
             details.Children.Add(new LocationLink { Location = Path.Combine(folder, relative), Caption = relative });
-            details.Children.Add(DialogText("Папка инстанса"));
+            details.Children.Add(DialogText(T("Папка инстанса", "Instance folder")));
             details.Children.Add(new LocationLink { Location = folder });
-            details.Children.Add(DialogText("Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. " +
-                "Будет изменен только файл mods/MediaChat.jar; остальные моды, конфиги и пользовательские файлы не затрагиваются."));
-            var title = mediaChatInstalled ? "Обновление мода MediaChat" : "Установка мода MediaChat";
-            var accept = mediaChatInstalled ? "Обновить" : "Установить";
+            details.Children.Add(DialogText(T(
+                "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. Будет изменен только файл mods/MediaChat.jar; остальные моды, конфиги и пользовательские файлы не затрагиваются.",
+                "Close the game. Mods run code when Minecraft starts. Continue only if you trust the server. Only mods/MediaChat.jar will be modified; other mods, configs, and user files are untouched.")));
+            var title = mediaChatInstalled
+                ? T("Обновление мода MediaChat", "Update MediaChat mod")
+                : T("Установка мода MediaChat", "Install MediaChat mod");
+            var accept = mediaChatInstalled ? T("Обновить", "Update") : T("Установить", "Install");
             if (!await ConfirmAsync(title, details, ct, accept))
-                return "Установка отменена.";
+                return T("Установка отменена.", "Installation cancelled.");
             await CheckInstallFolderAsync(folder, ct);
-            Status = "Проверяем файл и устанавливаем мод MediaChat...";
+            Status = T("Проверяем файл и устанавливаем мод MediaChat...", "Verifying file and installing MediaChat mod...");
             ReportProgress(OperationProgress.Indeterminate(), force: true);
             var result = await Task.Run(() => installer.InstallMediaChat(folder, pack, session.Token, ct,
                 progress => ReportProgress(progress)), ct);
@@ -2024,7 +2303,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         catch (IOException) when (GameProcess.IsRunning(target))
         {
             if (AutomaticMediaChat) deferredMediaChatFolder = target;
-            throw new GameRunningException("Обновление мода MediaChat продолжится после выхода из игры.");
+            throw new GameRunningException(T(
+                "Обновление мода MediaChat продолжится после выхода из игры.",
+                "MediaChat mod update will resume after you close the game."));
         }
     }
 
@@ -2097,7 +2378,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         catch (IOException) when (GameProcess.IsRunning(target))
         {
             if (packPublished) deferredPackFolder = target;
-            throw new GameRunningException("Обновление сборки продолжится после выхода из игры.");
+            throw new GameRunningException(T(
+                "Обновление сборки продолжится после выхода из игры.",
+                "Modpack update will resume after you close the game."));
         }
     }
 
@@ -2121,15 +2404,20 @@ internal sealed class DesktopController : INotifyPropertyChanged
             {
                 var preview = await Task.Run(() => Installer.PreviewExportAdoption(folder, receipt), ct);
                 var details = new StackPanel { Spacing = 6 };
-                details.Children.Add(DialogText($"Папка содержит маркер архива MediaChat (версия {receipt.PackVersion})."));
-                details.Children.Add(DialogText($"Совпадающих файлов: {preview.Matched.Count}"));
+                details.Children.Add(DialogText(T(
+                    $"Папка содержит маркер архива MediaChat (версия {receipt.PackVersion}).",
+                    $"Folder contains a MediaChat archive marker (version {receipt.PackVersion}).")));
+                details.Children.Add(DialogText(T($"Совпадающих файлов: {preview.Matched.Count}", $"Matching files: {preview.Matched.Count}")));
                 if (preview.PreservedModified > 0)
-                    details.Children.Add(DialogText($"Измененных или ручных (будут сохранены): {preview.PreservedModified}"));
+                    details.Children.Add(DialogText(T(
+                        $"Измененных или ручных (будут сохранены): {preview.PreservedModified}",
+                        $"Modified or manual (will be kept): {preview.PreservedModified}")));
                 if (preview.Missing > 0)
-                    details.Children.Add(DialogText($"Отсутствующих файлов: {preview.Missing}"));
-                details.Children.Add(DialogText("Добавить совпадающие файлы под управление MediaChat, чтобы будущие обновления могли заменять их? " +
-                    "Файлы с измененным содержимым и ручные моды останутся без изменений."));
-                if (await ConfirmAsync("Найден импортированный архив MediaChat", details, ct, "Управлять файлами"))
+                    details.Children.Add(DialogText(T($"Отсутствующих файлов: {preview.Missing}", $"Missing files: {preview.Missing}")));
+                details.Children.Add(DialogText(T(
+                    "Добавить совпадающие файлы под управление MediaChat, чтобы будущие обновления могли заменять их? Файлы с измененным содержимым и ручные моды останутся без изменений.",
+                    "Let MediaChat manage matching files so future updates can replace them? Modified and manual mods will remain unchanged.")));
+                if (await ConfirmAsync(T("Найден импортированный архив MediaChat", "Imported MediaChat archive found"), details, ct, T("Управлять файлами", "Manage files")))
                 {
                     await Task.Run(() => Installer.AdoptExportReceipt(storage, folder, receipt), ct);
                     if (rawManifest != null && optionalSelection == null && receipt.OptionalGroupIds != null)
@@ -2143,9 +2431,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
             var files = mods.Concat((pack.files ?? Array.Empty<Mod>()).Select(file => Installer.RelativePath(file, false)))
                 .Where(file => !liveOnly || Installer.IsLivePackPath(file)).ToArray();
             if (!liveOnly && files.Length == 0 && !knownFolder && !await HasPendingPackChangesAsync(folder, pack, ct))
-                return "В наборе нет файлов для установки.";
+                return T("В наборе нет файлов для установки.", "There are no files to install in this pack.");
             var details = new StackPanel { Spacing = 6 };
-            details.Children.Add(DialogText($"Версия {pack.version}, файлов: {files.Length}"));
+            details.Children.Add(DialogText(T($"Версия {pack.version}, файлов: {files.Length}", $"Version {pack.version}, files: {files.Length}")));
             if (!liveOnly)
             {
                 var profile = EqualPath(SelectedProfile?.Folder, folder)
@@ -2166,21 +2454,27 @@ internal sealed class DesktopController : INotifyPropertyChanged
             }
             foreach (var file in files.Take(8))
                 details.Children.Add(new LocationLink { Location = Path.Combine(folder, file), Caption = file });
-            if (files.Length > 8) details.Children.Add(DialogText("И еще " + (files.Length - 8)));
-            details.Children.Add(DialogText("Папка сборки"));
+            if (files.Length > 8) details.Children.Add(DialogText(T("И еще ", "And ") + (files.Length - 8) + T("", " more")));
+            details.Children.Add(DialogText(T("Папка сборки", "Modpack folder")));
             details.Children.Add(new LocationLink { Location = folder });
-            details.Children.Add(DialogText(liveOnly ? "Будут обновлены ресурспаки и шейдерпаки." :
-                "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. " +
-                "Устаревшие файлы MediaChat будут отключены." +
-                (Automatic && !knownFolder ? " Следующие версии этой сборки будут устанавливаться автоматически." : "")));
-            if (repairMissing) details.Children.Add(DialogText("Отсутствующие файлы MediaChat будут скачаны заново."));
-            if (!await ConfirmAsync(liveOnly ? "Обновление ресурсов" : repairMissing ? "Восстановление сборки" : "Установка сборки", details, ct,
-                liveOnly ? "Обновить" : "Установить"))
-                return "Установка отменена.";
+            details.Children.Add(DialogText(liveOnly
+                ? T("Будут обновлены ресурспаки и шейдерпаки.", "Resource packs and shader packs will be updated.")
+                : T(
+                    "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. Устаревшие файлы MediaChat будут отключены.",
+                    "Close the game. Mods run code when Minecraft starts. Continue only if you trust the server. Outdated MediaChat files will be disabled.") +
+                (Automatic && !knownFolder
+                    ? T(" Следующие версии этой сборки будут устанавливаться автоматически.", " Future versions of this modpack will install automatically.")
+                    : "")));
+            if (repairMissing) details.Children.Add(DialogText(T("Отсутствующие файлы MediaChat будут скачаны заново.", "Missing MediaChat files will be downloaded again.")));
+            var title = liveOnly ? T("Обновление ресурсов", "Update resources")
+                : repairMissing ? T("Восстановление сборки", "Repair modpack")
+                : T("Установка сборки", "Install modpack");
+            if (!await ConfirmAsync(title, details, ct, liveOnly ? T("Обновить", "Update") : T("Установить", "Install")))
+                return T("Установка отменена.", "Installation cancelled.");
         }
         if (!liveOnly) await CheckInstallFolderAsync(folder, ct);
-        Status = liveOnly ? "Обновляем ресурспаки и шейдерпаки..." :
-            background ? "Обновляем сборку..." : "Проверяем файлы и устанавливаем набор...";
+        Status = liveOnly ? T("Обновляем ресурспаки и шейдерпаки...", "Updating resource packs and shader packs...") :
+            background ? T("Обновляем сборку...", "Updating modpack...") : T("Проверяем файлы и устанавливаем набор...", "Verifying files and installing modpack...");
         ReportProgress(OperationProgress.Indeterminate(), force: true);
         var result = await Task.Run(() => installer.Install(folder, pack, session.Token, ct, livePacksOnly: liveOnly,
             onProgress: progress => ReportProgress(progress), repairMissing: repairMissing), ct);
@@ -2204,16 +2498,16 @@ internal sealed class DesktopController : INotifyPropertyChanged
             try
             {
                 await Task.Run(() => storage.RememberOptionalGroups(folder, optionalSelection));
-                result += " Выбор дополнительных модов сохранен.";
+                result += T(" Выбор дополнительных модов сохранен.", " Optional mod selection saved.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or
                 InvalidDataException or SerializationException)
             {
-                result += " Не удалось сохранить выбор дополнительных модов. " + ex.Message;
+                result += T(" Не удалось сохранить выбор дополнительных модов. ", " Could not save optional mod selection. ") + ex.Message;
                 if (SameFolder && Automatic)
                 {
                     var saveError = await DisableAutomaticAsync();
-                    result += " " + (saveError ?? "Автообновление сборки отключено.");
+                    result += " " + (saveError ?? T("Автообновление сборки отключено.", "Modpack auto-updates disabled."));
                     tray?.SetStatus(null);
                 }
             }
@@ -2236,13 +2530,13 @@ internal sealed class DesktopController : INotifyPropertyChanged
         DefaultButton = ContentDialogButton.Close
     };
 
-    private Task<bool> ConfirmAsync(string title, object content, CancellationToken ct, string accept = "Разрешить") =>
+    private Task<bool> ConfirmAsync(string title, object content, CancellationToken ct, string accept = null) =>
         ShowDialogAsync(NewDialog(title, new ScrollViewer
         {
             Content = content is string text ? DialogText(text) : content,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 350
-        }, accept, "Отмена"), ct);
+        }, accept ?? T("Разрешить", "Allow"), T("Отмена", "Cancel")), ct);
 
     private async Task<bool> ShowDialogAsync(ContentDialog dialog, CancellationToken ct)
     {
@@ -2268,7 +2562,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     }
 
     internal Task CheckAppUpdateAsync() => !CanUpdateApp ? Task.CompletedTask :
-        RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(false, ct));
+        RunAsync(T("Проверяем обновление приложения...", "Checking for app updates..."), ct => CheckSelfUpdateAsync(false, ct));
 
     private async Task<string> CheckSelfUpdateAsync(bool background, CancellationToken ct)
     {
@@ -2276,29 +2570,31 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             SetAvailableAppVersion(null);
             LastSelfUpdateStatus = SelfUpdateStatus.Disabled;
-            return "Доверенный ключ обновлений не настроен. Обновление приложения отключено.";
+            return T("Доверенный ключ обновлений не настроен. Обновление приложения отключено.", "Trusted update key is not configured. App updates are disabled.");
         }
-        var executable = Environment.ProcessPath ?? throw new IOException("Путь к приложению недоступен.");
-        if (!background) Status = "Проверяем и загружаем обновление приложения...";
+        var executable = Environment.ProcessPath ?? throw new IOException(T("Путь к приложению недоступен.", "Application path is unavailable."));
+        if (!background) Status = T("Проверяем и загружаем обновление приложения...", "Checking and downloading app update...");
         var result = await Task.Run(() => selfUpdater.CheckAndStageAsync(executable, ct, progress =>
         {
             if (background && progress.IsIndeterminate) return;
-            if (background && !progress.IsIndeterminate) UpdateStatus("Загружаем обновление приложения...");
+            if (background && !progress.IsIndeterminate) UpdateStatus(T("Загружаем обновление приложения...", "Downloading app update..."));
             ReportProgress(progress);
         }), ct);
         ResetProgress();
         LastSelfUpdateStatus = result.Status;
         SetAvailableAppVersion(result.Status == SelfUpdateStatus.Staged ? result.Envelope?.metadata?.version : null);
         if (result.Status != SelfUpdateStatus.Staged || result.PlanPath == null) return result.Message;
-        var target = result.Envelope?.metadata?.version ?? "новая версия";
-        if (background && !AutomaticAppUpdates) return $"Подготовлено обновление приложения до версии {target}.";
+        var target = result.Envelope?.metadata?.version ?? T("новая версия", "new version");
+        if (background && !AutomaticAppUpdates) return T($"Подготовлено обновление приложения до версии {target}.", $"App update staged for version {target}.");
         var notes = result.Envelope?.metadata?.notes;
         var changes = string.IsNullOrWhiteSpace(notes) ? "" :
-            "\n\nИзменения\n" + (notes.Length <= 500 ? notes : notes.Substring(0, 500) + "...");
-        if (!background && !await ConfirmAsync("Обновление приложения",
-            $"Подготовлена подписанная версия MediaChat {target}.{changes}\n\n" +
-            "Приложение закроется, установит обновление с проверкой подписи и запустится снова.", ct, "Установить"))
-            return "Установка обновления приложения отменена. Подготовленный файл сохранен.";
+            T("\n\nИзменения\n", "\n\nChanges\n") + (notes.Length <= 500 ? notes : notes.Substring(0, 500) + "...");
+        if (!background && !await ConfirmAsync(T("Обновление приложения", "App update"),
+            T(
+                $"Подготовлена подписанная версия MediaChat {target}.{changes}\n\nПриложение закроется, установит обновление с проверкой подписи и запустится снова.",
+                $"Signed MediaChat version {target} is ready.{changes}\n\nThe app will close, install the verified update, and restart."),
+            ct, T("Установить", "Install")))
+            return T("Установка обновления приложения отменена. Подготовленный файл сохранен.", "App update installation cancelled. The staged file was kept.");
         var helper = await Task.Run(() => selfUpdater.PrepareHelperCopy(executable), ct);
         ct.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(helper) { UseShellExecute = false };
@@ -2307,9 +2603,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (background && (!window.AppWindow.IsVisible ||
             window.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized }))
             start.ArgumentList.Add(SelfUpdateApplier.BackgroundArg);
-        if (!StartProcess(start)) return "Не удалось запустить помощник обновления.";
+        if (!StartProcess(start)) return T("Не удалось запустить помощник обновления.", "Could not start the update helper.");
         Exit();
-        return $"Устанавливаем обновление приложения до версии {target}...";
+        return T($"Устанавливаем обновление приложения до версии {target}...", $"Installing app update to version {target}...");
     }
 
     private async Task CheckScheduledUpdatesAsync(bool originSwitch = false)
@@ -2320,7 +2616,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         try
         {
             if (AutomaticAppUpdates && !settingsOpen)
-                await RunAsync("Проверяем обновление приложения...", ct => CheckSelfUpdateAsync(true, ct),
+                await RunAsync(T("Проверяем обновление приложения...", "Checking for app updates..."), ct => CheckSelfUpdateAsync(true, ct),
                     background: true, originSwitch: originSwitch);
             else
                 await ProbeAppUpdateAsync();
@@ -2358,7 +2654,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         if (progress != null)
         {
             Status = progress;
-            if (background) tray?.SetStatus("проверка обновлений...");
+            if (background) tray?.SetStatus(T("проверка обновлений...", "checking for updates..."));
         }
         RefreshState();
         try
@@ -2369,13 +2665,15 @@ internal sealed class DesktopController : INotifyPropertyChanged
             if (!background) return;
             tray?.SetStatus(message);
             if (!window.AppWindow.IsVisible && (message.Contains("Обновлено файлов:") ||
-                message.Contains("Подготовлено обновление приложения"))) tray?.Notify(message);
+                message.Contains("Подготовлено обновление приложения") ||
+                message.Contains("Updated files:") ||
+                message.Contains("App update staged"))) tray?.Notify(message);
         }
         catch (GameRunningException ex)
         {
             if (exiting) return;
             Status = ex.Message;
-            tray?.SetStatus("обновление отложено (закройте игру)");
+            tray?.SetStatus(T("обновление отложено (закройте игру)", "update deferred (close the game)"));
             var alreadyNotified = isMediaChat ? deferredMediaChatNotified : deferredNotified;
             if (background && !window.AppWindow.IsVisible && !alreadyNotified)
             {
@@ -2394,11 +2692,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
                 try { await Task.Run(() => { broker.Remove(folder); storage.Forget(); }); }
                 catch { }
             }
-            Status = ct.IsCancellationRequested ? "Операция отменена."
-                : ex is OperationCanceledException ? "Сервер не ответил вовремя." : ex.Message;
+            Status = ct.IsCancellationRequested ? T("Операция отменена.", "Operation cancelled.")
+                : ex is OperationCanceledException ? T("Сервер не ответил вовремя.", "The server did not respond in time.") : ex.Message;
             if (background)
             {
-                tray?.SetStatus("ошибка обновления");
+                tray?.SetStatus(T("ошибка обновления", "update error"));
                 if (!window.AppWindow.IsVisible) tray?.Notify(Status, warning: true);
             }
         }

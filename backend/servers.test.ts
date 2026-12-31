@@ -164,6 +164,53 @@ test('prevents spoofing on game server heartbeat and stats endpoints',async()=>{
   }finally{store.db.close()}
 })
 
+test('stores per-server TAB content with owner and game-server authentication',async()=>{
+  const serverKey='test-server-key'
+  const {store,makeUser,call}=setup(serverKey)
+  try{
+    const owner=makeUser('TabOwner',true),player=makeUser('TabPlayer')
+    const adminPost=(path:string,body:unknown)=>call('POST',path,{cookie:owner.token,body})
+    const settingsPath='/api/admin/servers/main/settings'
+    const publicPath='/api/servers'
+    const tabPath='/api/game/servers/main/tab'
+    const readTab=(path=tabPath)=>call('GET',path,{bearer:serverKey})
+    const basic={id:'main',name:'Main',address:'play.example.test:25565'}
+    const defaults={tabHeader:'',tabFooter:'',tabMetricsFormat:null}
+    const format='TPS {tps}, MSPT {mspt}, {used} / {allocated}'
+    expect((await adminPost('/api/admin/servers',basic)).body.server.settings).toMatchObject(defaults)
+    expect((await readTab()).body).toEqual(defaults)
+    expect((await call('POST',settingsPath,{cookie:player.token,body:{tabHeader:'hello'}})).status).toBe(403)
+    expect((await call('GET',tabPath,{cookie:owner.token})).status).toBe(403)
+    expect((await call('GET',tabPath,{bearer:'wrong-key'})).status).toBe(403)
+    expect((await readTab('/api/game/servers/unknown/tab')).status).toBe(404)
+
+    const saved={tabHeader:'Основной сервер\nВыживание',tabFooter:'До встречи!',tabMetricsFormat:format}
+    expect((await adminPost('/api/admin/servers',{...basic,settings:{...saved,tabHeader:'Основной сервер\r\nВыживание'}})).body.server.settings).toMatchObject(saved)
+    expect((await readTab()).body).toEqual(saved)
+    expect((await call('GET',publicPath,{cookie:player.token})).body.servers[0]).not.toHaveProperty('tabHeader')
+    expect((await adminPost('/api/admin/servers',{...basic,name:'Edited'})).body.server.settings).toMatchObject(saved)
+    expect((await adminPost('/api/admin/servers',{...basic,id:'secondary'})).body.server.settings).toMatchObject(defaults)
+    expect((await readTab('/api/game/servers/secondary/tab')).body).toEqual(defaults)
+
+    for(const input of [
+      {tabHeader:'x'.repeat(513)},{tabFooter:'line\n'.repeat(8)+'next'},
+      {tabFooter:'hidden\0text'},{tabHeader:null},
+      {tabMetricsFormat:'{tps}\n{mspt}'},{tabMetricsFormat:'{ping}'},{tabMetricsFormat:'x'.repeat(241)},
+    ])expect((await adminPost(settingsPath,input)).status).toBe(400)
+    expect((await readTab()).body).toEqual(saved)
+
+    const disabled={...saved,tabMetricsFormat:'',tabFooter:''}
+    expect((await adminPost(settingsPath,{tabMetricsFormat:'',tabFooter:''})).body.server.settings).toMatchObject(disabled)
+    expect((await readTab()).body).toEqual(disabled)
+    expect((await adminPost(settingsPath,{tabMetricsFormat:null})).status).toBe(200)
+    expect((await readTab()).body).toEqual({...disabled,tabMetricsFormat:null})
+    expect((await adminPost('/api/admin/servers',{id:'main',enabled:false})).status).toBe(200)
+    expect((await readTab()).status).toBe(403)
+    expect((await call('DELETE','/api/admin/servers/main',{cookie:owner.token})).status).toBe(200)
+    expect(store.one('SELECT 1 FROM server_tab_settings WHERE serverId=?','main')).toBeNull()
+  }finally{store.db.close()}
+})
+
 test('fails closed when MEDIA_CHAT_SERVER_KEY is empty',async()=>{
   const {store,makeUser,call}=setup('')
   try{

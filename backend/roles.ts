@@ -1,4 +1,5 @@
-import {actor,check,highestRole,json,now,ok,permissions,permit,Store,str,uuid,type User,type Role,type Routes} from './core'
+import {actor,check,highestRole,json,now,ok,permissions,permit,roleColorPattern,storedRoleGradient,Store,str,uuid,validRoleGradient,type User,type Role,type Routes} from './core'
+import {publishProfileEvent} from './events'
 import {minecraftPermissionNode,minecraftRoleProtected} from './minecraft-permissions'
 import {
   DEFAULT_SHARED_DRIVE_QUOTA_BYTES,
@@ -78,30 +79,48 @@ export function administration(s:Store,route:Routes){
     if(b.id!==undefined)editRole(s,me,roles,id)
     const position=b.position
     check(typeof position==='number'&&Number.isSafeInteger(position)&&position>0,'Укажите положительный целый приоритет.')
-    const name=str(b.name,48),color=str(b.color,7)
-    check(/^#[0-9a-f]{6}$/i.test(color),'Неверный цвет.')
+    const name=str(b.name,48),solidColor=str(b.color,7)
+    check(roleColorPattern.test(solidColor),'Неверный цвет.')
+    const rawStops=b.gradientStops
+    check(rawStops===undefined||rawStops===null||validRoleGradient(rawStops),'Нужны 2–7 цветов градиента с возрастающими целыми позициями от 0 до 100%.')
+    const gradientStops=rawStops?.map(({color,position})=>({color,position}))??rawStops
     const allow=keys(b.allow),deny=keys(b.deny)
     check(!allow.some(k=>deny.includes(k)),'Право нельзя одновременно разрешить и запретить.')
-    manageable(me,roles,{id,name,color,position,allow,deny,system:false})
-    s.atomic(()=>{
+    manageable(me,roles,{id,name,color:solidColor,gradientStops:gradientStops??null,position,allow,deny,system:false})
+    const affected=s.atomic(()=>{
       s.run('UPDATE roles SET position=position WHERE id=?',id)
+      const previous=s.one<{color:string,position:number,gradientEnd:string|null,gradientStops:string|null}>(`SELECT r.color,r.position,g.gradientEnd,g.gradientStops
+        FROM roles r LEFT JOIN role_gradients g ON g.roleId=r.id WHERE r.id=?`,id)
+      const previousStops=storedRoleGradient(previous?.color,previous?.gradientStops,previous?.gradientEnd)
+      const color=(gradientStops===undefined?previousStops:gradientStops)?.[0]?.color??solidColor
       if(minecraftRoleProtected(s,id))permit(me,'minecraft.permissions.manage')
       s.run(`INSERT INTO roles(id,name,color,position,allow,deny) VALUES(?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,position=excluded.position,
         allow=excluded.allow,deny=excluded.deny WHERE roles.system=0`,id,name,color,position,JSON.stringify(allow),JSON.stringify(deny))
+      if(gradientStops===null)s.run('DELETE FROM role_gradients WHERE roleId=?',id)
+      else if(gradientStops)s.run(`INSERT INTO role_gradients(roleId,gradientEnd,gradientStops) VALUES(?,?,?)
+        ON CONFLICT(roleId) DO UPDATE SET gradientEnd=excluded.gradientEnd,gradientStops=excluded.gradientStops`,
+        id,gradientStops.at(-1)!.color,JSON.stringify(gradientStops))
       s.audit(me.id,'role.save',id)
+      return previous&&(previous.color!==color||Number(previous.position)!==position
+        ||gradientStops!==undefined&&JSON.stringify(previousStops)!==JSON.stringify(gradientStops))
+        ?s.all<{userId:string}>('SELECT userId FROM membership WHERE roleId=?',id):[]
     })
+    for(const {userId} of affected)publishProfileEvent(s,userId)
     return {ok:true,id}
   })
   route('POST','/api/admin/roles/:id/delete',(req,{id})=>{
     const me=actor(s,req,'roles.manage')
     editRole(s,me,s.roles(),id)
-    s.atomic(()=>{
+    const affected=s.atomic(()=>{
       s.run('UPDATE roles SET position=position WHERE id=?',id)
       if(minecraftRoleProtected(s,id))permit(me,'minecraft.permissions.manage')
+      const members=s.all<{userId:string}>('SELECT userId FROM membership WHERE roleId=?',id)
       s.run('DELETE FROM roles WHERE id=? AND system=0',id)
       s.audit(me.id,'role.delete',id)
+      return members
     })
+    for(const {userId} of affected)publishProfileEvent(s,userId)
     return ok
   })
   route('POST','/api/admin/users/:id',async(req,{id})=>{
@@ -112,7 +131,8 @@ export function administration(s:Store,route:Routes){
     check(b.isOwner===undefined,'Владение нельзя изменять через панель управления.',403)
     check(b.roleIds!==undefined||b.quota!==undefined)
     const hierarchyError='Нельзя менять себя, равного или старшего.'
-    return s.atomic(()=>{
+    const roleChanged=s.atomic(()=>{
+      let roleChanged=false
       if(b.roleIds!==undefined){
         check(lower||me.isOwner&&target.isOwner,hierarchyError,403)
         permit(me,'roles.assign')
@@ -130,6 +150,7 @@ export function administration(s:Store,route:Routes){
           if(minecraftRoleProtected(s,key))permit(me,'minecraft.permissions.manage')
           if(wanted.has(key))s.run('INSERT INTO membership VALUES(?,?)',id,key)
           else s.run('DELETE FROM membership WHERE userId=? AND roleId=?',id,key)
+          roleChanged=true
         }
         s.audit(me.id,'role.assign',id)
       }
@@ -140,8 +161,10 @@ export function administration(s:Store,route:Routes){
         s.run('UPDATE users SET quota=? WHERE id=?',b.quota,id)
         s.audit(me.id,'quota.set',id)
       }
-      return ok
+      return roleChanged
     })
+    if(roleChanged)publishProfileEvent(s,id)
+    return ok
   })
   route('GET','/api/admin/upload-limits',req=>{
     actor(s,req,'quota.manage')

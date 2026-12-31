@@ -129,6 +129,35 @@ describe('chat media uploads and privacy',()=>{
     await problem(()=>call('POST','/api/chat/media/upload',uploadReq('owner','global',tooBig,'big.png')),413)
   })
 
+  it('converts real AVIF and TIFF uploads to PNG for web and game sessions',async()=>{
+    const ownerWeb='owner-web-conversion'
+    store.run('INSERT INTO sessions(hash,userId,kind,expires) VALUES(?,?,?,?)',hash(ownerWeb),'owner','web',Date.now()+60_000)
+    const input=await makePng(24,18)
+    for(const source of [await sharp(input).avif().toBuffer(),await sharp(input).tiff().toBuffer()]){
+      for(const web of [false,true]){
+        const request=uploadReq('owner','global',source,'source.bin')
+        if(web){
+          request.headers.delete('authorization')
+          request.headers.set('cookie','mc_session='+ownerWeb)
+        }
+        const {media}=await call('POST','/api/chat/media/upload',request) as
+          {media:{id:string,mime:string,name:string,width:number,height:number}}
+        expect(media).toMatchObject({mime:'image/png',name:'source.png',width:24,height:18})
+        expect((await sharp(join(chatMediaDir(store),media.id)).metadata()).format).toBe('png')
+      }
+    }
+  })
+
+  it.skipIf(!Bun.which('ffmpeg')||!Bun.which('ffprobe'))('converts animated AVIF to a chat preview with FFmpeg',async()=>{
+    const {media}=await call('POST','/api/chat/media/upload',uploadReq('owner','global',animatedAvifFixture,'clip.avif')) as
+      {media:{id:string,mime:string,name:string}}
+    expect(media).toMatchObject({mime:'image/png',name:'clip.png'})
+    const meta=await sharp(join(chatMediaDir(store),media.id)).metadata()
+    expect(meta.format).toBe('png')
+    expect(meta.width).toBeGreaterThan(0)
+    expect(meta.height).toBeGreaterThan(0)
+  })
+
   it('enforces strict DM and group membership on chat messages and images',async()=>{
     const dm=await call('POST','/api/chat/dm',jsonReq('owner',{userId:'guest'})) as {channel:{id:string}}
     const dmId=dm.channel.id

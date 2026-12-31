@@ -1,4 +1,19 @@
-import { ApiError, get, post } from './api'
+import { ApiError, get, post, type ChatNameStyle } from './api'
+import { ROLE_COLOR_PATTERN, validRoleGradient, type RoleGradientStop } from './roleGradient'
+
+export type { ChatNameStyle } from './api'
+
+export function preferredChatName(
+  name: string,
+  minecraftName?: string | null,
+  style?: ChatNameStyle | null
+): string {
+  return style === 'display' ? (name || minecraftName || '') : (minecraftName || name)
+}
+
+function normalizeChatNameStyle(raw: unknown): ChatNameStyle {
+  return raw === 'display' ? 'display' : 'minecraft'
+}
 
 export type ChatChannelKind = 'server' | 'global' | 'group' | 'dm'
 export type ChatGroupAccess = 'invite' | 'request' | 'open'
@@ -11,6 +26,7 @@ export interface ChatUser {
   name: string
   minecraftName: string | null
   handle: string
+  chatNameStyle?: ChatNameStyle
   avatarUrl: string | null
   look: { skin: string | null }
 }
@@ -34,6 +50,8 @@ export interface ChatChannel {
 export interface ChatReplyPreview {
   id: string
   senderName: string
+  senderMinecraftName?: string
+  senderChatNameStyle?: ChatNameStyle
   text: string
 }
 
@@ -116,6 +134,8 @@ export interface ChatMessage {
   senderId: string
   senderName: string
   senderMinecraftName: string
+  senderChatNameStyle?: ChatNameStyle
+  senderNameColors?: RoleGradientStop[]
   senderHandle: string
   clientId: string
   text: string
@@ -142,6 +162,7 @@ export interface ChatPlayer {
   name: string
   handle?: string
   minecraftName?: string
+  chatNameStyle?: ChatNameStyle
   avatarUrl?: string | null
   skinUrl?: string | null
   profileId?: string | null
@@ -291,6 +312,8 @@ export interface RawChatMessage {
   senderId: string
   senderName: string
   senderMinecraftName?: string | null
+  senderChatNameStyle?: ChatNameStyle | null
+  senderNameColors?: unknown
   senderHandle?: string | null
   clientId: string
   text: string
@@ -301,7 +324,7 @@ export interface RawChatMessage {
   senderProfileId?: string | null
   reactions?: RawChatReaction[]
   replyToId?: string | null
-  reply?: { id?: unknown; senderName?: unknown; text?: unknown } | null
+  reply?: { id?: unknown; senderName?: unknown; senderMinecraftName?: unknown; senderChatNameStyle?: unknown; text?: unknown } | null
 }
 
 export interface RawChatSnapshot {
@@ -486,17 +509,26 @@ function normalizeReply(raw: RawChatMessage['reply']): ChatReplyPreview | null {
   return {
     id: raw.id,
     senderName: raw.senderName,
+    ...(typeof raw.senderMinecraftName === 'string' ? { senderMinecraftName: raw.senderMinecraftName } : {}),
+    senderChatNameStyle: normalizeChatNameStyle(raw.senderChatNameStyle),
     text: typeof raw.text === 'string' ? raw.text : '',
   }
 }
 
 export function normalizeMessage(raw: RawChatMessage): ChatMessage {
+  const stops = raw.senderNameColors
+  const solid = Array.isArray(stops) && stops.length === 1 ? stops[0] : null
+  const senderNameColors = validRoleGradient(stops) ? stops
+    : solid?.position === 0 && typeof solid.color === 'string' && ROLE_COLOR_PATTERN.test(solid.color)
+      ? [{ color: solid.color, position: 0 }] : []
   return {
     id: raw.id,
     channelId: raw.channelId,
     senderId: raw.senderId,
     senderName: raw.senderName,
     senderMinecraftName: raw.senderMinecraftName || raw.senderName,
+    senderChatNameStyle: normalizeChatNameStyle(raw.senderChatNameStyle),
+    senderNameColors,
     senderHandle: raw.senderHandle || raw.senderName,
     clientId: raw.clientId,
     text: raw.text,

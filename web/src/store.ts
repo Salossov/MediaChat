@@ -68,6 +68,123 @@ export const useSite = defineStore('site',()=>{
   let lookEpoch=0
   let restoreSeq=0
   let refreshPromise:Promise<boolean>|null=null
+  let profileEpoch=0
+  let profileSse:EventSource|null=null
+  let profileReconnectTimer:number|null=null
+  let profileReconnectAttempts=0
+  let profileLastEventId:string|null=null
+  let profileOpenedOnce=false
+  let profileRefreshPromise:Promise<void>|null=null
+  let profileRefreshQueued=false
+  let profileOnReady:((ev:MessageEvent<string>)=>void)|null=null
+  let profileOnUpdate:((ev:MessageEvent<string>)=>void)|null=null
+  function parseProfileEvent(raw:string){
+    try{
+      const data=JSON.parse(raw) as Record<string,unknown>
+      return data&&typeof data==='object'&&!Array.isArray(data)?data:null
+    }catch{return null}
+  }
+  function recordProfileEventId(ev:MessageEvent<string>,payload:Record<string,unknown>|null){
+    if(ev.lastEventId&&ev.lastEventId.trim()){profileLastEventId=ev.lastEventId.trim();return}
+    if(payload&&typeof payload.epoch==='string'&&typeof payload.seq==='number'){
+      profileLastEventId=`${payload.epoch}:${payload.seq}`
+    }
+  }
+  function clearProfileReconnect(){
+    if(profileReconnectTimer!==null){
+      clearTimeout(profileReconnectTimer)
+      profileReconnectTimer=null
+    }
+  }
+  function closeProfileEvents(resetCursor=false){
+    clearProfileReconnect()
+    if(profileSse){
+      if(profileOnReady)profileSse.removeEventListener('ready',profileOnReady)
+      if(profileOnUpdate)profileSse.removeEventListener('profile',profileOnUpdate)
+      profileSse.onopen=null
+      profileSse.onerror=null
+      profileSse.close()
+      profileSse=null
+    }
+    profileOnReady=null
+    profileOnUpdate=null
+    if(resetCursor){
+      profileLastEventId=null
+      profileOpenedOnce=false
+      profileReconnectAttempts=0
+    }
+  }
+  function refreshProfile(expectedEpoch:number,expectedUserId:string):Promise<void>{
+    if(!online||expectedEpoch!==profileEpoch||user.value?.id!==expectedUserId)return Promise.resolve()
+    if(profileRefreshPromise){
+      profileRefreshQueued=true
+      return profileRefreshPromise
+    }
+    const target=account.value
+    let promise:Promise<void>|null=null
+    promise=(async()=>{
+      try{
+        do{
+          profileRefreshQueued=false
+          const beforeLook=lookSignature(user.value)
+          const profile=await get<User>('/api/me')
+          if(expectedEpoch!==profileEpoch||account.value!==target||user.value?.id!==expectedUserId||profile.id!==expectedUserId)return
+          updateUser(profile)
+          if(lookSignature(profile)!==beforeLook)void restoreLook()
+        }while(profileRefreshQueued&&expectedEpoch===profileEpoch&&user.value?.id===expectedUserId)
+      }catch{}
+      finally{
+        if(profileRefreshPromise===promise)profileRefreshPromise=null
+      }
+    })()
+    profileRefreshPromise=promise
+    return promise
+  }
+  function scheduleProfileReconnect(expectedEpoch:number,expectedUserId:string){
+    if(!online||profileReconnectTimer!==null||expectedEpoch!==profileEpoch||user.value?.id!==expectedUserId)return
+    const delay=Math.min(30_000,2_000*Math.pow(2,Math.min(profileReconnectAttempts,4)))
+    profileReconnectAttempts+=1
+    profileReconnectTimer=window.setTimeout(()=>{
+      profileReconnectTimer=null
+      if(expectedEpoch===profileEpoch&&user.value?.id===expectedUserId)openProfileEvents(expectedEpoch,expectedUserId)
+    },delay)
+  }
+  function openProfileEvents(expectedEpoch:number,expectedUserId:string){
+    if(!online||typeof EventSource==='undefined'||expectedEpoch!==profileEpoch||user.value?.id!==expectedUserId)return
+    closeProfileEvents(false)
+    const url=profileLastEventId?'/api/profile/events?since='+encodeURIComponent(profileLastEventId):'/api/profile/events'
+    let source:EventSource
+    try{source=new EventSource(url,{withCredentials:true})}
+    catch{scheduleProfileReconnect(expectedEpoch,expectedUserId);return}
+    profileSse=source
+    source.onopen=()=>{
+      if(expectedEpoch!==profileEpoch||profileSse!==source)return
+      profileReconnectAttempts=0
+      clearProfileReconnect()
+    }
+    profileOnReady=(ev:MessageEvent<string>)=>{
+      if(expectedEpoch!==profileEpoch||profileSse!==source)return
+      const payload=parseProfileEvent(ev.data)
+      recordProfileEventId(ev,payload)
+      const shouldRefresh=!profileOpenedOnce||payload?.resync===true
+      profileOpenedOnce=true
+      if(shouldRefresh)void refreshProfile(expectedEpoch,expectedUserId)
+    }
+    profileOnUpdate=(ev:MessageEvent<string>)=>{
+      if(expectedEpoch!==profileEpoch||profileSse!==source)return
+      const payload=parseProfileEvent(ev.data)
+      if(!payload||payload.type!=='profile'||payload.userId!==expectedUserId)return
+      recordProfileEventId(ev,payload)
+      void refreshProfile(expectedEpoch,expectedUserId)
+    }
+    source.addEventListener('ready',profileOnReady)
+    source.addEventListener('profile',profileOnUpdate)
+    source.onerror=()=>{
+      if(expectedEpoch!==profileEpoch||profileSse!==source)return
+      closeProfileEvents(false)
+      scheduleProfileReconnect(expectedEpoch,expectedUserId)
+    }
+  }
   function setLocale(next:Locale){
     locale.value=next
     saveLocale(next)
@@ -312,12 +429,17 @@ export const useSite = defineStore('site',()=>{
     lookEpoch++
     restoreSeq++
     refreshPromise=null
+    profileEpoch++
+    profileRefreshPromise=null
+    profileRefreshQueued=false
+    closeProfileEvents(true)
     const next=player(profile.name,profile.email,profile.linked,profile.id)
     next.look=initialLook()
     const queryPage=new URL(location.href).searchParams.get('page')
     const initialPage:Page=deviceCode.value?'device':queryPage==='download'?'download':'overview'
     open(next,initialPage)
     user.value=profile
+    openProfileEvents(profileEpoch,profile.id)
     await Promise.all([restoreLook(),loadDevice()])
     if(profile.linked)void refreshLook()
   }
@@ -365,6 +487,10 @@ export const useSite = defineStore('site',()=>{
     lookEpoch++
     restoreSeq++
     refreshPromise=null
+    profileEpoch++
+    profileRefreshPromise=null
+    profileRefreshQueued=false
+    closeProfileEvents(true)
     user.value=null
     account.value=accounts.value[0]
     device.value=null

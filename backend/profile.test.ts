@@ -11,6 +11,7 @@ import {postgresSql,splitSqlStatements} from './postgres'
 
 let dir=''
 let origin=''
+let listener:ReturnType<typeof Bun.serve>|undefined
 let serverKey=''
 let service:ReturnType<typeof createService>
 
@@ -98,6 +99,7 @@ describe('legacy user/profile schema migrations',()=>{
       expect(linked.minecraftNameLocked).toBe(true)
       expect(linked.minecraftNameNextAt).toBeNull()
       expect(linked.displayNameNextAt).toBeNull()
+      expect(linked.chatNameStyle).toBe('minecraft')
       expect(linked.avatarUrl).toBeNull()
 
       const offline=store.user('u-off')
@@ -106,6 +108,7 @@ describe('legacy user/profile schema migrations',()=>{
       expect(offline.minecraftName).toBe('OfflineOld')
       expect(offline.linked).toBe(false)
       expect(offline.minecraftNameLocked).toBe(false)
+      expect(offline.chatNameStyle).toBe('minecraft')
       expect(offline.avatarUrl).toBeNull()
 
       const reg=store.one<{minecraft:string,minecraftName:string|null}>(
@@ -127,14 +130,15 @@ describe('legacy user/profile schema migrations',()=>{
     expect(ddl).toContain('"displayNameChangedAt" TEXT')
     expect(ddl).toContain('avatar BYTEA')
     expect(ddl).toContain('"avatarRevision" BIGINT NOT NULL DEFAULT 0')
+    expect(ddl).toContain(`"chatNameStyle" TEXT NOT NULL DEFAULT 'minecraft' CHECK("chatNameStyle" IN ('minecraft','display'))`)
   })
 })
 
 describe('identity profile and custom avatar API',()=>{
   beforeAll(()=>{
     dir=mkdtempSync(join(tmpdir(),'mc-profile-api-'))
-    const port=41000+Math.floor(Math.random()*12000)
-    origin='http://127.0.0.1:'+port
+    listener=Bun.serve({hostname:'127.0.0.1',port:0,fetch:req=>service.app.fetch(req)})
+    origin=listener.url.origin
     serverKey=secret()
     service=createService({
       dir,
@@ -144,11 +148,10 @@ describe('identity profile and custom avatar API',()=>{
       exe:join(dir,'missing.exe'),
       newWorld:true
     })
-    service.app.listen({hostname:'127.0.0.1',port})
   })
 
   afterAll(async()=>{
-    await service.app.stop()
+    await listener?.stop(true)
     service.db.db.close()
     Bun.gc(true)
     await Bun.sleep(40)
@@ -254,12 +257,12 @@ describe('identity profile and custom avatar API',()=>{
     expect(desktopMe).toMatchObject({name:'Алиса Новая',handle:'alicemc',minecraftName:'Alice_Final',minecraftNameLocked:false,avatarUrl:null})
 
     const gameMe=(await api('/api/me',aliceGame.token)).body
-    expect(gameMe).toMatchObject({name:'Алиса Новая',handle:'alicemc',minecraftName:'Alice_Final',minecraftNameLocked:false,avatarUrl:null})
+    expect(gameMe).toMatchObject({name:'Алиса Новая',handle:'alicemc',minecraftName:'Alice_Final',minecraftNameLocked:false,chatNameStyle:'minecraft',avatarUrl:null})
     expect(gameMe.isOwner).toBeUndefined()
 
     const gamePublic=(await api('/api/game/users/'+userId,'Bearer '+serverKey)).body
     expect(gamePublic).toMatchObject({
-      id:userId,name:'Алиса Новая',handle:'alicemc',minecraftName:'Alice_Final',minecraftNameLocked:false,avatarUrl:null
+      id:userId,name:'Алиса Новая',handle:'alicemc',minecraftName:'Alice_Final',minecraftNameLocked:false,chatNameStyle:'minecraft',avatarUrl:null
     })
     expect(gamePublic.isOwner).toBeUndefined()
     expect(gamePublic.email).toBeUndefined()
@@ -374,5 +377,57 @@ describe('identity profile and custom avatar API',()=>{
     expect(cleared.avatarUrl).toBeNull()
     await api(`/api/looks/${userId}/avatar?v=3`,cookie,undefined,404)
     await api(`/api/looks/${userId}/avatar?v=4`,cookie,undefined,404)
+  })
+
+  it('publishes profile SSE invalidations after persisted name, minecraftName, and avatar changes',async()=>{
+    const reg=await api('/api/register','',{name:'EvtUser',email:'evt@example.test',password:secret()})
+    const cookie=reg.cookie
+    const userId=reg.body.id as string
+    const abort=new AbortController()
+    const streamRes=await fetch(origin+'/api/profile/events',{
+      headers:{Cookie:cookie,Origin:origin},
+      signal:abort.signal
+    })
+    expect(streamRes.status).toBe(200)
+    const reader=streamRes.body!.getReader()
+    const decoder=new TextDecoder()
+    let buffer=''
+    const nextEvent=async()=>{
+      while(true){
+        const idx=buffer.indexOf('\n\n')
+        if(idx>=0){
+          const block=buffer.slice(0,idx)
+          buffer=buffer.slice(idx+2)
+          let event='message',data=''
+          for(const line of block.split('\n')){
+            if(line.startsWith('event:'))event=line.slice(6).trim()
+            else if(line.startsWith('data:'))data+=line.slice(5).trim()
+          }
+          if(data)return {event,data:JSON.parse(data) as Record<string,unknown>}
+          continue
+        }
+        const chunk=await reader.read()
+        if(chunk.done)throw new Error('SSE closed early')
+        buffer+=decoder.decode(chunk.value,{stream:true})
+      }
+    }
+    try{
+      expect((await nextEvent()).event).toBe('ready')
+      // No-op profile update does not emit profile event
+      await api('/api/profile',cookie,{name:'EvtUser',minecraftName:'EvtUser'})
+      // Display name change emits profile event
+      await api('/api/profile',cookie,{name:'Evt Display'})
+      expect(await nextEvent()).toMatchObject({event:'profile',data:{type:'profile',userId}})
+      // Minecraft name change emits profile event
+      await api('/api/profile',cookie,{minecraftName:'EvtMcNew'})
+      expect(await nextEvent()).toMatchObject({event:'profile',data:{type:'profile',userId}})
+      // Avatar change emits profile event
+      const png=await makeImage(32,32,'png')
+      await api('/api/profile/avatar',cookie,{data:dataUrl(png,'image/png')})
+      expect(await nextEvent()).toMatchObject({event:'profile',data:{type:'profile',userId}})
+    }finally{
+      abort.abort()
+      await reader.cancel().catch(()=>{})
+    }
   })
 })

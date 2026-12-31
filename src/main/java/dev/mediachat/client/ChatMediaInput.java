@@ -1,7 +1,5 @@
 package dev.mediachat.client;
 
-import org.lwjgl.PointerBuffer;
-import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.tinyfd.TinyFileDialogs;
 
 import java.io.ByteArrayOutputStream;
@@ -11,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,7 +19,6 @@ final class ChatMediaInput {
     static final int DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
     private static final int MAX_SUPPORTED_IMAGE_BYTES = 64 * 1024 * 1024;
     private static volatile int serverMaxImageBytes = DEFAULT_MAX_IMAGE_BYTES;
-    private static final Set<String> EXTENSIONS = Set.of("png", "jpg", "jpeg", "webp", "gif");
 
     static int maxImageBytes() {
         return serverMaxImageBytes;
@@ -58,19 +54,8 @@ final class ChatMediaInput {
         }
         return CompletableFuture.supplyAsync(() -> {
             try {
-                String selected;
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    PointerBuffer filters = stack.mallocPointer(5);
-                    filters.put(stack.UTF8("*.png"));
-                    filters.put(stack.UTF8("*.jpg"));
-                    filters.put(stack.UTF8("*.jpeg"));
-                    filters.put(stack.UTF8("*.webp"));
-                    filters.put(stack.UTF8("*.gif"));
-                    filters.flip();
-                    selected = TinyFileDialogs.tinyfd_openFileDialog(
-                            "Выберите изображение", null, filters,
-                            "Изображения (PNG, JPEG, WebP, GIF)", false);
-                }
+                String selected = TinyFileDialogs.tinyfd_openFileDialog(
+                        "Выберите изображение", null, null, null, false);
                 if (selected == null || selected.isBlank()) return null;
                 return readImageFile(Path.of(selected));
             } finally {
@@ -94,10 +79,6 @@ final class ChatMediaInput {
                 throw new IllegalArgumentException("Файл изображения не найден");
             }
             String fileName = path.getFileName() == null ? "image.png" : path.getFileName().toString();
-            String ext = extension(fileName);
-            if (!EXTENSIONS.contains(ext)) {
-                throw new IllegalArgumentException("Поддерживаются только PNG, JPEG, WebP и GIF");
-            }
             long size = Files.size(path);
             int limit = maxImageBytes();
             if (size <= 0) throw new IllegalArgumentException("Файл изображения пуст");
@@ -107,9 +88,6 @@ final class ChatMediaInput {
                 bytes = readBounded(in, limit);
             }
             if (bytes.length == 0) throw new IllegalArgumentException("Файл изображения пуст");
-            if (!isSupportedImage(bytes)) {
-                throw new IllegalArgumentException("Файл не является корректным изображением");
-            }
             return new SelectedImage(fileName, bytes);
         } catch (IOException error) {
             throw new IllegalStateException("Не удалось прочитать файл изображения", error);
@@ -272,12 +250,6 @@ final class ChatMediaInput {
             out.write(buffer, 0, read);
         }
         return out.toByteArray();
-    }
-
-    private static String extension(String fileName) {
-        int dot = fileName.lastIndexOf('.');
-        if (dot < 0 || dot == fileName.length() - 1) return "";
-        return fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
     }
 
     static String friendlyError(Throwable error, String fallback) {

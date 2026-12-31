@@ -590,6 +590,14 @@ if(testUrl){
       const m2=(await s2.json() as {message:{id:string}}).message
       expect(m2).toMatchObject({replyToId:m1.id,reply:{id:m1.id,text:'hello @Bob'}})
 
+      const stylePath='/api/chat/name-preference'
+      const styleWrite=await req(service,stylePath,{cookie:aliceCookie,body:{nameStyle:'display'}})
+      expect(styleWrite.status).toBe(200)
+      const styleRead=await req(service,stylePath,{bearer:aliceDesktopToken})
+      expect(await styleRead.json()).toEqual({nameStyle:'display'})
+      const restoredStyle=await req(service,stylePath,{bearer:aliceGameToken,body:{nameStyle:'minecraft'}})
+      expect(await restoredStyle.json()).toEqual({nameStyle:'minecraft'})
+
       const read=await req(service,'/api/chat/read',{cookie:aliceCookie,body:{channelId:'global',messageId:m2.id}})
       expect(read.status).toBe(200)
       expect(await read.json()).toMatchObject({lastReadId:m2.id,firstUnreadId:null})

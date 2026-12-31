@@ -95,7 +95,7 @@ function timingMatches(colorFrames:ProbeFrame[],alphaFrames:ProbeFrame[]){
   return true
 }
 
-export async function avifFrames(raw:Uint8Array,kind:'sticker'|'emoji'):Promise<Buffer|null>{
+export async function avifFrames(raw:Uint8Array,kind:'sticker'|'emoji'|'poster'):Promise<Buffer|null>{
   try{
     if(raw.byteLength<16||raw.byteLength>MAX_SOURCE_BYTES)return null
     if(!inspectAvifContainer(raw).isAvis)return null
@@ -135,7 +135,7 @@ export async function avifFrames(raw:Uint8Array,kind:'sticker'|'emoji'):Promise<
     const frames=metadata.packets?.filter(p=>p.stream_index===colorStream.index)
     if(!frames||frames.length!==frameCount||frameCount<2||frameCount>MAX_FRAMES)return null
     const {width,height}=colorStream
-    const maxSourceSide=kind==='emoji'?128:512
+    const maxSourceSide=kind==='poster'?4096:kind==='emoji'?128:512
     if(!width||!height||width>maxSourceSide||height>maxSourceSide||width*height*frameCount>MAX_INPUT_PIXELS)return null
 
     if(alphaStream){
@@ -145,19 +145,24 @@ export async function avifFrames(raw:Uint8Array,kind:'sticker'|'emoji'):Promise<
       if(!alphaFrames||alphaFrames.length!==frameCount||!timingMatches(frames,alphaFrames))return null
     }
 
-    const expectedBytes=width*height*frameCount*4
+    const decodeFrames=kind==='poster'?1:frameCount
+    const maxDecodePixels=kind==='poster'?String(MAX_INPUT_PIXELS):'262144'
+    const expectedBytes=width*height*decodeFrames*4
     const ffmpegArgs=alphaStream
       ?[
-        '-v','error','-nostdin','-protocol_whitelist','pipe','-threads','2','-max_pixels','262144','-f','mov','-i','pipe:0',
+        '-v','error','-nostdin','-protocol_whitelist','pipe','-threads','2','-max_pixels',maxDecodePixels,'-f','mov','-i','pipe:0',
         '-filter_complex',`[0:${colorStream.index}]setpts=PTS-STARTPTS,format=rgba[c];[0:${alphaStream.index}]setpts=PTS-STARTPTS,format=gray[a];[c][a]alphamerge,format=rgba[out]`,
-        '-map','[out]','-frames:v',String(frameCount),'-an','-sn','-dn','-fps_mode','passthrough','-pix_fmt','rgba','-f','rawvideo','pipe:1',
+        '-map','[out]','-frames:v',String(decodeFrames),'-an','-sn','-dn','-fps_mode','passthrough','-pix_fmt','rgba','-f','rawvideo','pipe:1',
       ]
       :[
-        '-v','error','-nostdin','-protocol_whitelist','pipe','-threads','2','-max_pixels','262144','-f','mov','-i','pipe:0',
-        '-map','0:'+colorStream.index,'-frames:v',String(frameCount),'-an','-sn','-dn','-fps_mode','passthrough','-pix_fmt','rgba','-f','rawvideo','pipe:1',
+        '-v','error','-nostdin','-protocol_whitelist','pipe','-threads','2','-max_pixels',maxDecodePixels,'-f','mov','-i','pipe:0',
+        '-map','0:'+colorStream.index,'-frames:v',String(decodeFrames),'-an','-sn','-dn','-fps_mode','passthrough','-pix_fmt','rgba','-f','rawvideo','pipe:1',
       ]
     const decoded=await runTool('ffmpeg',ffmpegArgs,raw,expectedBytes)
     if(!decoded||decoded.byteLength!==expectedBytes)return null
+    if(kind==='poster'){
+      return await sharp(decoded,{raw:{width,height,channels:4}}).png().toBuffer()
+    }
 
     const outputMax=kind==='emoji'?48:128
     const scale=Math.min(1,outputMax/Math.max(width,height))

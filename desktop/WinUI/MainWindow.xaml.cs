@@ -16,8 +16,8 @@ namespace MediaChat;
 public sealed partial class MainWindow : Window
 {
     private const int CompactWidth = 428;
-    private const int AccountHeight = 144;
-    private const int AccountBusyHeight = 230;
+    private const int AccountHeight = 160;
+    private const int AccountBusyHeight = 246;
     private const int ConnectHeight = 196;
     private const int SignInHeight = 244;
     private const int PendingLoginHeight = 300;
@@ -47,6 +47,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         Controller = new DesktopController(this);
         Controller.PropertyChanged += ControllerChanged;
+        Shell.Language = Controller.Language;
         Address.Text = Controller.HasConfiguredOrigin ? Controller.Origin : string.Empty;
         UpdateAddressTooltip();
         UpdateAddressError();
@@ -193,6 +194,11 @@ public sealed partial class MainWindow : Window
     {
         switch (args.PropertyName)
         {
+            case nameof(DesktopController.Language):
+                Shell.Language = Controller.Language;
+                ServerLink.RefreshLocalization();
+                RefreshVisibleState();
+                break;
             case nameof(DesktopController.Origin):
                 loginStartedHere = false;
                 Address.Text = Controller.Origin ?? string.Empty;
@@ -307,15 +313,15 @@ public sealed partial class MainWindow : Window
 
     private async void ActivatePlayAction(object sender, RoutedEventArgs args)
     {
-        switch (Controller.PrimaryAction)
+        switch (Controller.PrimaryCommand)
         {
-            case "Играть": await Controller.PlayAsync(); break;
-            case "Восстановить сборку": await Controller.InstallAsync(repairMissing: true); break;
-            case "Продолжить загрузку":
-            case "Установить сборку":
-            case "Обновить сборку": await Controller.InstallAsync(); break;
-            case "Выбрать лаунчер": ShowSettings("launcher"); break;
-            case "Выбрать сборку": ShowSettings("build"); break;
+            case DesktopController.PlayCommand.Play: await Controller.PlayAsync(); break;
+            case DesktopController.PlayCommand.Repair: await Controller.InstallAsync(repairMissing: true); break;
+            case DesktopController.PlayCommand.Resume:
+            case DesktopController.PlayCommand.Install:
+            case DesktopController.PlayCommand.Update: await Controller.InstallAsync(); break;
+            case DesktopController.PlayCommand.SelectLauncher: ShowSettings("launcher"); break;
+            case DesktopController.PlayCommand.SelectPack: ShowSettings("build"); break;
         }
     }
 
@@ -323,9 +329,9 @@ public sealed partial class MainWindow : Window
     {
         var verified = MatchesVerifiedAddress && Controller.CanApplyOrigin;
         VerifiedMark.Visibility = verified ? Visibility.Visible : Visibility.Collapsed;
-        ConnectionState.Text = verified ? "Сервер проверен" :
+        ConnectionState.Text = verified ? DesktopUiText.Translate("Сервер проверен", "Server verified") :
             Controller.CanApplyOrigin || string.IsNullOrEmpty(Controller.ConnectionStatus) ?
-                "Сервер не подключен" : Controller.ConnectionStatus;
+                DesktopUiText.Translate("Сервер не подключен", "Server not connected") : Controller.ConnectionStatus;
         var showServerLink = verified && AddressError.Visibility != Visibility.Visible;
         ConnectionStateColumn.Width = showServerLink ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
         ServerLinkColumn.Width = showServerLink ? new GridLength(1, GridUnitType.Star) : new GridLength(0);

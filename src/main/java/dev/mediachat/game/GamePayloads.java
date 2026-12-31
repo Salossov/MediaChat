@@ -1,6 +1,7 @@
 package dev.mediachat.game;
 
 import dev.mediachat.client.GameTicketClient;
+import dev.mediachat.client.ClientTabMetrics;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.codec.StreamCodec;
@@ -8,6 +9,7 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.event.RegisterConfigurationTasksEvent;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 
@@ -23,7 +25,10 @@ public final class GamePayloads {
     public static void register(RegisterPayloadHandlersEvent event) {
         event.registrar("1").optional()
                 .configurationToClient(Challenge.TYPE, Challenge.CODEC, GameTicketClient::handle)
-                .configurationToServer(Ticket.TYPE, Ticket.CODEC, GameAccess::verifyTicket);
+                .configurationToServer(Ticket.TYPE, Ticket.CODEC, GameAccess::verifyTicket)
+                .playToClient(TabStatus.TYPE, TabStatus.CODEC, (payload, context) -> {
+                    if (FMLEnvironment.dist.isClient()) ClientTabMetrics.handle(payload, context);
+                });
     }
 
     @SubscribeEvent
@@ -51,6 +56,31 @@ public final class GamePayloads {
 
         @Override
         public Type<Ticket> type() {
+            return TYPE;
+        }
+    }
+
+    public record TabStatus(String header, String footer, boolean metricsEnabled,
+                            boolean metricsPresent, String metricsText)
+            implements CustomPacketPayload {
+        public static final int MAX_HEADER_CHARS = 512;
+        public static final int MAX_FOOTER_CHARS = 512;
+        public static final int MAX_METRICS_CHARS = 240;
+        public static final Type<TabStatus> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath("mediachat", "tab_status_v2"));
+        public static final StreamCodec<FriendlyByteBuf, TabStatus> CODEC = StreamCodec.of(
+                (buffer, value) -> {
+                    buffer.writeUtf(value.header(), MAX_HEADER_CHARS);
+                    buffer.writeUtf(value.footer(), MAX_FOOTER_CHARS);
+                    buffer.writeBoolean(value.metricsEnabled());
+                    buffer.writeBoolean(value.metricsPresent());
+                    buffer.writeUtf(value.metricsText(), MAX_METRICS_CHARS);
+                },
+                buffer -> new TabStatus(buffer.readUtf(MAX_HEADER_CHARS), buffer.readUtf(MAX_FOOTER_CHARS),
+                        buffer.readBoolean(), buffer.readBoolean(), buffer.readUtf(MAX_METRICS_CHARS)));
+
+        @Override
+        public Type<TabStatus> type() {
             return TYPE;
         }
     }
