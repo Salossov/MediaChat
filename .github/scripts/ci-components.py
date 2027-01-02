@@ -45,7 +45,7 @@ def select_components(paths):
             selected.update(COMPONENTS)
         if path.startswith(("src/", "gradle/", "ops/server/")) or path in {
             "build.gradle", "settings.gradle", "gradle.properties",
-            "gradlew", "gradlew.bat", "ops/package_server.py",
+            "gradlew", "gradlew.bat", "ops/package_server.py", "update-mod.ps1",
         }:
             selected.add("mod")
         if path.startswith("backend/") or path in {"ops/backup.py", "ops/test_backup.py"}:

@@ -14,7 +14,6 @@ internal sealed class WindowsBackgroundService : ServiceBase
 {
     internal const string Argument = "--windows-service";
     private const string Name = "MediaChatBackground";
-    private const string ReleasePath = "/Salossov/MediaChat/releases";
     private static readonly string InstallDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "MediaChat Background");
     internal static string CacheDirectory => Path.Combine(InstallDirectory, "Updates");
@@ -106,7 +105,7 @@ internal sealed class WindowsBackgroundService : ServiceBase
     private static async Task CacheUpdatesAsync(CancellationToken ct)
     {
         using var updater = new SelfUpdateManager("https://github.com", CacheDirectory,
-            typeof(WindowsBackgroundService).Assembly.GetName().Version, releasePath: ReleasePath);
+            typeof(WindowsBackgroundService).Assembly.GetName().Version, releasePath: SelfUpdateManager.GitHubReleases);
         while (!ct.IsCancellationRequested)
         {
             var delay = TimeSpan.FromMinutes(30);

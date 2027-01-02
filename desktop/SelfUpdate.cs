@@ -727,7 +727,9 @@ internal static class SelfUpdateApplier
 
 internal sealed class SelfUpdateManager : IDisposable
 {
+    internal const string GitHubReleases = "/Salossov/MediaChat/releases";
     private readonly HttpClient client;
+    private readonly HttpClient fallback;
     private readonly string stateDir;
     private readonly Version currentVersion;
     private readonly string channel;
@@ -738,15 +740,18 @@ internal sealed class SelfUpdateManager : IDisposable
     internal string StatePath => Path.Combine(stateDir, "update-state.json");
     internal bool HasTrustedKeys => trustedKeys != null && trustedKeys.Count > 0;
 
+    internal static SelfUpdateManager ForLauncher(string server, string stateDir, Version currentVersion,
+        string sharedCache = null, IReadOnlyCollection<SelfUpdateKey> trustedKeys = null,
+        HttpMessageHandler githubHandler = null, HttpMessageHandler serverHandler = null, Func<DateTimeOffset> clock = null) =>
+        new("https://github.com", stateDir, currentVersion, trustedKeys: trustedKeys, handler: githubHandler,
+            clock: clock, releasePath: GitHubReleases, sharedCache: sharedCache,
+            fallbackAddress: server, fallbackHandler: serverHandler);
+
     internal SelfUpdateManager(string address, string stateDir, Version currentVersion,
         string channel = "stable", IReadOnlyCollection<SelfUpdateKey> trustedKeys = null,
         HttpMessageHandler handler = null, Func<DateTimeOffset> clock = null, string releasePath = null,
-        string sharedCache = null)
+        string sharedCache = null, string fallbackAddress = null, HttpMessageHandler fallbackHandler = null)
     {
-        if (!Uri.TryCreate(address ?? "http://127.0.0.1:3210", UriKind.Absolute, out var uri)
-            || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
-            || uri.UserInfo != "" || uri.PathAndQuery != "/" || uri.Fragment != "")
-            throw new SelfUpdateException("Адрес сервера обновлений должен использовать HTTPS или локальный HTTP без пути.");
         if (string.IsNullOrWhiteSpace(stateDir))
             throw new SelfUpdateException("Не задан каталог состояния обновлений.");
         this.stateDir = Paths.Local(stateDir, false);
@@ -756,9 +761,19 @@ internal sealed class SelfUpdateManager : IDisposable
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.releasePath = releasePath;
         this.sharedCache = sharedCache;
-        client = new HttpClient(handler ?? new HttpClientHandler
+        client = CreateClient(address ?? "http://127.0.0.1:3210", handler, releasePath != null);
+        if (fallbackAddress != null) fallback = CreateClient(fallbackAddress, fallbackHandler, false);
+    }
+
+    private static HttpClient CreateClient(string address, HttpMessageHandler handler, bool redirects)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri)
+            || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
+            || uri.UserInfo != "" || uri.PathAndQuery != "/" || uri.Fragment != "")
+            throw new SelfUpdateException("Адрес сервера обновлений должен использовать HTTPS или локальный HTTP без пути.");
+        return new HttpClient(handler ?? new HttpClientHandler
         {
-            AllowAutoRedirect = releasePath != null, UseCookies = false, UseProxy = !uri.IsLoopback
+            AllowAutoRedirect = redirects, UseCookies = false, UseProxy = !uri.IsLoopback
         }) { BaseAddress = uri, Timeout = TimeSpan.FromMinutes(3) };
     }
 
@@ -774,10 +789,42 @@ internal sealed class SelfUpdateManager : IDisposable
 
     internal async Task<(SelfUpdateEnvelope Envelope, byte[] RawBytes)> FetchAndVerifyAsync(CancellationToken ct)
     {
+        var (envelope, raw, _) = await ResolveManifestAsync(ct).ConfigureAwait(false);
+        return (envelope, raw);
+    }
+
+    private static bool Unavailable(Exception ex, CancellationToken ct) =>
+        !ct.IsCancellationRequested && (ex is HttpRequestException || ex is IOException || ex is OperationCanceledException);
+
+    private async Task<(SelfUpdateEnvelope Envelope, byte[] RawBytes, HttpClient Source)> ResolveManifestAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         if (!HasTrustedKeys)
             throw new SelfUpdateException("Доверенный ключ обновлений не настроен. Автообновление приложения отключено.");
-        var path = releasePath == null ? "/api/updater/manifest" : releasePath + "/latest/download/manifest.json";
-        var raw = await ReadBytesAsync(path, SelfUpdateVerifier.MaxManifestBytes, ct).ConfigureAwait(false);
+        const string apiPath = "/api/updater/manifest";
+        var source = client;
+        byte[] raw;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(6));
+            raw = await ReadBytesAsync(client, releasePath == null ? apiPath : releasePath + "/latest/download/manifest.json",
+                SelfUpdateVerifier.MaxManifestBytes, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (releasePath != null && Unavailable(ex, ct))
+        {
+            ct.ThrowIfCancellationRequested();
+            var cached = ReadSharedRelease();
+            if (cached != null) return (cached.Value.Envelope, cached.Value.RawBytes, client);
+            if (fallback == null) throw;
+            source = fallback;
+            raw = await ReadBytesAsync(source, apiPath, SelfUpdateVerifier.MaxManifestBytes, ct).ConfigureAwait(false);
+        }
+        return (VerifyManifest(raw), raw, source);
+    }
+
+    private SelfUpdateEnvelope VerifyManifest(byte[] raw)
+    {
         var state = LoadState();
         DateTimeOffset? minPublished = null;
         if (!string.IsNullOrEmpty(state?.lastPublishedAt))
@@ -787,7 +834,31 @@ internal sealed class SelfUpdateManager : IDisposable
         }
         SelfUpdateVerifier.VerifyEnvelopeJson(raw, trustedKeys, channel, currentVersion, clock(),
             out var envelope, allowEqualVersion: true, minPublishedAt: minPublished);
-        return (envelope, raw);
+        return envelope;
+    }
+
+    private (SelfUpdateEnvelope Envelope, byte[] RawBytes)? ReadSharedRelease()
+    {
+        if (sharedCache == null) return null;
+        try
+        {
+            var state = Paths.LocalFile(Path.Combine(sharedCache, "update-state.json"));
+            if (new FileInfo(state).Length > SelfUpdateVerifier.MaxManifestBytes) return null;
+            var digest = Json.Decode<SelfUpdateState>(File.ReadAllBytes(state))?.pendingSha256;
+            if (digest == null || !Regex.IsMatch(digest, @"\A[a-f0-9]{64}\z")) return null;
+            var stem = Path.Combine(sharedCache, "staging", digest);
+            var file = Paths.LocalFile(stem + ".manifest.json");
+            if (new FileInfo(file).Length > SelfUpdateVerifier.MaxManifestBytes) return null;
+            var raw = File.ReadAllBytes(file);
+            var envelope = VerifyManifest(raw);
+            var meta = envelope.metadata;
+            if (meta.sha256 != digest || SelfUpdateVerifier.NormalizeVersion(SelfUpdateVerifier.ParseStrictVersion(meta.version)) <= currentVersion ||
+                !MatchesArtifact(stem + ".exe", meta)) return null;
+            return (envelope, raw);
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is SelfUpdateException ||
+            ex is System.Runtime.Serialization.SerializationException || ex is InvalidDataException)
+        { return null; }
     }
 
     internal async Task<SelfUpdateResult> CheckAndStageAsync(string currentExePath, CancellationToken ct,
@@ -797,7 +868,8 @@ internal sealed class SelfUpdateManager : IDisposable
             return new SelfUpdateResult(SelfUpdateStatus.Disabled,
                 "Доверенный ключ обновлений не настроен. Автообновление приложения отключено.");
         onProgress?.Invoke(OperationProgress.Indeterminate());
-        var (envelope, rawManifest) = await FetchAndVerifyAsync(ct).ConfigureAwait(false);
+        var (envelope, rawManifest, source) = await ResolveManifestAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         var meta = envelope.metadata;
         var targetVersion = SelfUpdateVerifier.NormalizeVersion(SelfUpdateVerifier.ParseStrictVersion(meta.version));
         if (targetVersion == currentVersion)
@@ -814,9 +886,20 @@ internal sealed class SelfUpdateManager : IDisposable
         {
             if (releasePath == null || !MatchesArtifact(stagedPath, meta))
             {
-                var download = releasePath == null ? meta.url : releasePath + "/download/v" + targetVersion.ToString(4) + "/" + meta.fileName;
                 if (!TryCopySharedArtifact(tempPath, meta))
-                    await DownloadVerifiedAsync(download, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
+                {
+                    var download = source == fallback || releasePath == null ? meta.url :
+                        releasePath + "/download/v" + targetVersion.ToString(4) + "/" + meta.fileName;
+                    try
+                    {
+                        await DownloadVerifiedAsync(source, download, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (fallback != null && source != fallback && Unavailable(ex, ct))
+                    {
+                        SelfUpdateCodec.TryDelete(tempPath);
+                        await DownloadVerifiedAsync(fallback, meta.url, tempPath, meta.size, meta.sha256, ct, onProgress).ConfigureAwait(false);
+                    }
+                }
                 SelfUpdateVerifier.VerifyFile(tempPath, meta.size, meta.sha256);
                 if (Paths.Exists(stagedPath)) File.Replace(tempPath, stagedPath, null);
                 else File.Move(tempPath, stagedPath);
@@ -838,11 +921,12 @@ internal sealed class SelfUpdateManager : IDisposable
         }
 
         var previous = LoadState();
+        var serviceCache = releasePath != null && string.IsNullOrEmpty(currentExePath);
         SelfUpdateCodec.WriteAtomic(StatePath, Json.Encode(new SelfUpdateState
         {
-            lastVersion = releasePath == null ? previous?.lastVersion : meta.version,
-            lastSha256 = releasePath == null ? previous?.lastSha256 : meta.sha256,
-            lastPublishedAt = releasePath == null ? previous?.lastPublishedAt : meta.publishedAt,
+            lastVersion = serviceCache ? meta.version : previous?.lastVersion,
+            lastSha256 = serviceCache ? meta.sha256 : previous?.lastSha256,
+            lastPublishedAt = serviceCache ? meta.publishedAt : previous?.lastPublishedAt,
             pendingVersion = meta.version,
             pendingSha256 = meta.sha256,
             lastStatus = "staged",
@@ -948,11 +1032,11 @@ internal sealed class SelfUpdateManager : IDisposable
         catch { }
     }
 
-    private async Task<byte[]> ReadBytesAsync(string path, int maxBytes, CancellationToken ct)
+    private static async Task<byte[]> ReadBytesAsync(HttpClient client, string path, int maxBytes, CancellationToken ct)
     {
         using var response = await client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw new SelfUpdateException("Сервер обновлений вернул HTTP " + (int)response.StatusCode + ".");
+            throw new HttpRequestException("Сервер обновлений вернул HTTP " + (int)response.StatusCode + ".");
         if (response.Content.Headers.ContentLength > maxBytes)
             throw new SelfUpdateException("Ответ сервера обновлений превышает допустимый размер.");
         using var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
@@ -970,12 +1054,12 @@ internal sealed class SelfUpdateManager : IDisposable
         return output.ToArray();
     }
 
-    private async Task DownloadVerifiedAsync(string path, string destination, long expectedSize,
+    private static async Task DownloadVerifiedAsync(HttpClient client, string path, string destination, long expectedSize,
         string expectedSha256, CancellationToken ct, Action<OperationProgress> onProgress = null)
     {
         using var response = await client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw new SelfUpdateException("Не удалось скачать обновление: HTTP " + (int)response.StatusCode + ".");
+            throw new HttpRequestException("Не удалось скачать обновление: HTTP " + (int)response.StatusCode + ".");
         if (response.Content.Headers.ContentLength.HasValue &&
             response.Content.Headers.ContentLength.Value != expectedSize)
             throw new SelfUpdateException("Размер загрузки не совпадает с подписанными метаданными.");
@@ -1002,5 +1086,9 @@ internal sealed class SelfUpdateManager : IDisposable
             throw new SelfUpdateException("Размер или SHA-256 загрузки не совпал с подписанными метаданными.");
     }
 
-    public void Dispose() => client.Dispose();
+    public void Dispose()
+    {
+        client.Dispose();
+        fallback?.Dispose();
+    }
 }

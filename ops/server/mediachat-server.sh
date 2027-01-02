@@ -3,6 +3,18 @@ set -eu
 cd -- "$(dirname -- "$0")"
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+check_mediachat_jar() {
+    mediachat_jar=''
+    for candidate in mods/*.[jJ][aA][rR]; do
+        [ -f "$candidate" ] || continue
+        printf '%s\n' "${candidate##*/}" | grep -Eiq '^(MediaChat|mediachat-[0-9]+(\.[0-9]+)+([+-][a-z0-9][a-z0-9.+-]*)?)\.jar$' || continue
+        [ -z "$mediachat_jar" ] || fail 'Multiple MediaChat JARs in mods. Keep exactly one.'
+        mediachat_jar="$candidate"
+    done
+    [ -n "$mediachat_jar" ] && [ -s "$mediachat_jar" ] || fail 'A MediaChat JAR is missing or empty in mods.'
+}
+
 read -r version digest < neoforge.txt
 args="libraries/net/neoforged/neoforge/$version/unix_args.txt"
 
@@ -14,7 +26,7 @@ java -XshowSettings:properties -version 2>&1 | grep -Eq 'java.specification.vers
 
 case "${1:-}" in
     install)
-        [ -s mods/MediaChat.jar ] || fail 'mods/MediaChat.jar is missing.'
+        check_mediachat_jar
         if [ ! -s "$args" ] || [ ! -f run.sh ]; then
             [ ! -f run.sh ] || fail 'A different or incomplete installation exists. Extract into a fresh directory.'
             installer="neoforge-$version-installer.jar"
@@ -35,7 +47,7 @@ case "${1:-}" in
         ;;
     start)
         [ -s "$args" ] && [ -f run.sh ] || fail 'Run install first.'
-        [ -s mods/MediaChat.jar ] || fail 'mods/MediaChat.jar is missing.'
+        check_mediachat_jar
         grep -Eq '^eula=true[[:space:]]*$' eula.txt || fail 'Read https://aka.ms/MinecraftEULA and set eula=true yourself if you agree.'
         [ -f server.env ] || fail 'server.env is missing.'
         unset MEDIA_CHAT_URL MEDIA_CHAT_SERVER_ID MEDIA_CHAT_MIXED MEDIA_CHAT_SERVER_KEY

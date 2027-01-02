@@ -281,6 +281,7 @@ internal static class PackArchive
                                 source => tracker.SetSource(handle, source)).ConfigureAwait(false);
                             staging.Flush(true);
                             VerifyStream(staging, entry.Mod);
+                            var installedPath = Installer.InstalledPath(entry.Relative, staging);
                             staging.Position = 0;
 
                             await zipGate.WaitAsync(workerCt).ConfigureAwait(false);
@@ -288,7 +289,7 @@ internal static class PackArchive
                             {
                                 workerCt.ThrowIfCancellationRequested();
                                 var alreadyCompressed = entry.IsMod || entry.Relative.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-                                var zipEntry = archive.CreateEntry(prefix + entry.Relative,
+                                var zipEntry = archive.CreateEntry(prefix + installedPath,
                                     alreadyCompressed ? CompressionLevel.NoCompression : CompressionLevel.Fastest);
                                 using (var entryStream = zipEntry.Open())
                                 {

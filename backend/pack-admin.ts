@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {createReadStream,existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs'
+import {createReadStream,existsSync,mkdirSync,readdirSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync,type Dirent} from 'node:fs'
 import {open} from 'node:fs/promises'
 import {basename,join} from 'node:path'
 import {actor,check,json,now,Problem,session,type Routes,type Store} from './core'
@@ -10,6 +10,8 @@ import {
   isMediaChatJarPath,
   isSafePackFolderName,
   kindForPackPath,
+  MEDIA_CHAT_JAR_NAME,
+  MEDIA_CHAT_JAR_PATH,
   normalizePackPath,
   parseLooseResourcepackEntry,
   safePackPath,
@@ -228,6 +230,7 @@ const base=(s:Store)=>join(s.config.dir,'pack-build')
 const filesDir=(s:Store)=>join(base(s),'files')
 const statePath=(s:Store)=>join(base(s),'state.json')
 const isMediaChatJar=isMediaChatJarPath
+const isLegacyMediaChatJar=(path:string)=>normalizePackPath(path).toLowerCase()===MEDIA_CHAT_JAR_PATH.toLowerCase()
 const isUuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 const validGroupName=(value:unknown):value is string=>typeof value==='string'&&value.length<=80&&value.trim().length>0&&!/[\x00-\x1f\x7f]/.test(value)
 const approvedPrefix=isApprovedPackPrefix
@@ -623,8 +626,27 @@ function parseReleaseManifest(raw:string):PublishedItem[]{
   try{
     const parsed=JSON.parse(raw)
     check(Array.isArray(parsed),'Поврежденный манифест релиза.',503)
-    validateOptionalManifest(parsed)
-    return parsed as PublishedItem[]
+    const items=parsed as PublishedItem[]
+    const aliases=items.filter(item=>item.kind==='mod'&&typeof item.path==='string'&&isMediaChatJar(item.path)&&!isLegacyMediaChatJar(item.path))
+    if(!aliases.length){
+      validateOptionalManifest(items)
+      return items
+    }
+    const legacy=items.find(item=>item.kind==='mod'&&typeof item.path==='string'&&isLegacyMediaChatJar(item.path))
+    const aliasIds=new Set(aliases.map(item=>item.id))
+    const normalized=items.flatMap(item=>{
+      if(!legacy&&item===aliases[0]){
+        const {optionalGroup,requires,...media}=item
+        return [{...media,path:MEDIA_CHAT_JAR_PATH,name:MEDIA_CHAT_JAR_NAME,filename:MEDIA_CHAT_JAR_NAME}]
+      }
+      if(aliasIds.has(item.id))return []
+      if(!Array.isArray(item.requires)||!item.requires.some(id=>aliasIds.has(id)))return [item]
+      const {requires,...rest}=item
+      const remaining=requires.filter(id=>!aliasIds.has(id))
+      return [remaining.length?{...rest,requires:remaining}:rest]
+    })
+    validateOptionalManifest(normalized)
+    return normalized
   }catch(error){
     if(error instanceof Problem)throw error
     throw new Problem(503,'Поврежденный манифест релиза.')
@@ -926,12 +948,12 @@ async function mapLimit<T,R>(values:T[],limit:number,run:(value:T)=>Promise<R>):
   }))
   return result
 }
-export function findServerMediaChatJar(s:Store){
-  if(existsSync(s.config.mods)){
-    for(const entry of readdirSync(s.config.mods,{withFileTypes:true})){
-      if(entry.isFile()&&entry.name.toLowerCase()==='mediachat.jar')return join(s.config.mods,entry.name)
-    }
-  }
+export function findServerMediaChatJar(s:Store,entries?:Dirent[]){
+  const mods=s.config.mods
+  const files=entries??(existsSync(mods)?readdirSync(mods,{withFileTypes:true}):[])
+  const media=files.filter(entry=>entry.isFile()&&isMediaChatJar('mods/'+entry.name))
+  check(media.length<=1,'В папке mods найдено несколько файлов MediaChat.',503)
+  if(media.length)return join(mods,media[0].name)
   const bundled=join(import.meta.dir,'..','build','libs','mediachat.jar')
   return existsSync(bundled)?bundled:null
 }
@@ -1119,12 +1141,13 @@ export function registerPackAdmin(
       const hasSha512=body.sha512!==undefined
       check(!hasSha512||isSha512(body.sha512),'Некорректный хеш SHA-512 Modrinth.',422)
       const expected=hasSha512?(body.sha512 as string):undefined
-      const {bytes,url:canonicalUrl}=await downloadModrinth(url,expected)
-      const fileName=urlFilename(new URL(canonicalUrl))
+      const fileName=urlFilename(modrinthUrl(url))
       const kind=String(body.kind||'mod') as Kind
       check(kind==='mod'||kind==='config'||kind==='resourcepack'||kind==='shader','Недопустимый тип файла.')
       path=safePath(String(body.path||((kind==='mod'?'mods/':kind==='resourcepack'?'resourcepacks/':kind==='shader'?'shaderpacks/':'config/')+fileName)),kind)
       check(kindFor(path)===kind,'Тип файла не соответствует пути.')
+      check(!isMediaChatJar(path),'MediaChat.jar управляется сервером и не заменяется через черновик.',403)
+      const {bytes,url:canonicalUrl}=await downloadModrinth(url,expected)
       const safeTitle=sanitizePlatformText(body.title,160)
       const safeVersion=sanitizePlatformText(body.version,100)
       const safeIconUrl=modrinthIconUrl(body.iconUrl)?.href
@@ -1158,6 +1181,7 @@ export function registerPackAdmin(
       check(file.size>0&&file.size<=MAX_FILE,'Размер файла должен быть до 512 МиБ.',413)
       const rawPath=String(form.get('path')||'')
       path=safePath(rawPath,kindFor(rawPath))
+      check(!isMediaChatJar(path),'MediaChat.jar управляется сервером и не заменяется через черновик.',403)
       const bytes=new Uint8Array(await file.arrayBuffer())
       item=makeItem(s,path,bytes)
     }
@@ -1223,6 +1247,14 @@ export function registerPackAdmin(
         const mmcPack=!mrpack?files.get('mmc-pack.json'):undefined
         let suggestedNeoForgeVersion:string|undefined
         let suggestedPackName:string|undefined
+        let foundMediaChat=false
+
+        const skipMediaChat=(path:string,duplicate=false)=>{
+          if(!isMediaChatJar(path))return false
+          check(!foundMediaChat&&!duplicate,'В архиве найдено несколько файлов MediaChat.',400)
+          foundMediaChat=true
+          return true
+        }
 
         if(mmcPack&&mmcPack.size>0&&mmcPack.size<=1024*1024){
           suggestedNeoForgeVersion=parseMmcPackNeoForge(await mmcPack.text())
@@ -1265,7 +1297,7 @@ export function registerPackAdmin(
           }
           let safe:string
           try{safe=safePath(candidate,kindFor(candidate))}catch{continue}
-          if(isMediaChatJar(safe))continue
+          if(skipMediaChat(safe,blob.duplicate))continue
           check(blob.size<=MAX_FILE,'Файл архива превышает лимит.',413)
           if(blob.size===0)continue
           target.set(safe.toLowerCase(),{path:safe,file:blob})
@@ -1299,7 +1331,7 @@ export function registerPackAdmin(
             if(!approvedPrefix(raw))continue
             let safe:string
             try{safe=safePath(raw,kindFor(raw))}catch{continue}
-            if(isMediaChatJar(safe))continue
+            if(skipMediaChat(safe))continue
             check(isSha512(entry.hashes?.sha512),'Для файла mrpack отсутствует корректный хеш SHA-512.',422)
             check(isSha1(entry.hashes?.sha1),'Для файла mrpack отсутствует корректный хеш SHA-1.',422)
             if(entry.fileSize!==undefined){
@@ -1462,13 +1494,11 @@ export function registerPackAdmin(
     const state=readState(s)
     const effectivePackName=(hasName?(explicitName??''):(state.name??'')).trim()
     const publishedRevision=state.revision
-    let media=state.items.find(item=>isMediaChatJar(item.path))
-    if(!media){
-      const source=findServerMediaChatJar(s)
-      if(source){
-        const bytes=new Uint8Array(readFileSync(source))
-        media=makeItem(s,'mods/MediaChat.jar',bytes,'manual')
-      }
+    const source=findServerMediaChatJar(s)
+    let media=state.items.find(item=>isLegacyMediaChatJar(item.path))
+    if(!media&&source){
+      const bytes=new Uint8Array(readFileSync(source))
+      media=makeItem(s,MEDIA_CHAT_JAR_PATH,bytes,'manual')
     }
     check(media,'Сначала добавьте MediaChat.jar в сборку.',503)
     const publishedItems:PublishedItem[]=[media,...state.items.filter(item=>item.id!==media.id&&!isMediaChatJar(item.path))].map(stripUpdate)

@@ -162,6 +162,41 @@ describe('pack-paths rules',()=>{
 })
 
 describe('streaming raw archive import and Prism support',()=>{
+  it('skips the protected MediaChat jar and rejects repeated aliases in ZIP and mrpack',async()=>{
+    const h=makeHarness()
+    try{
+      const upload=(entries:ZipFixture[])=>{
+        const zip=buildZip(entries)
+        return h.call('POST','/api/pack/admin/import',new Request('http://localhost/api/pack/admin/import?mode=replace',{
+          method:'POST',
+          headers:{cookie:'mc_session=owner-tok','content-type':'application/zip','content-length':String(zip.byteLength)},
+          body:zip as BodyInit,
+        }))
+      }
+      const versioned={name:'minecraft/mods/MediaChat-0.5.2.1.jar',content:'ignored'}
+      const example={name:'minecraft/mods/Example.jar',content:'mod'}
+      const accepted=await upload([versioned,example]) as {items:Array<{path:string}>,revision:number}
+      expect(accepted.items.map(item=>item.path)).toEqual(['mods/Example.jar'])
+      await expectProblem(()=>upload([versioned,example,{name:'minecraft/mods/MediaChat.jar',content:'duplicate'}]),400)
+      await expectProblem(()=>upload([versioned,example,versioned]),400)
+
+      const index={name:'modrinth.index.json',content:JSON.stringify({
+        formatVersion:1,game:'minecraft',dependencies:{minecraft:'1.21.1',neoforge:'21.1.268'},
+        files:[{path:'mods/mediachat-0.5.2.1.jar'}],
+      })}
+      const override={name:'overrides/config/example.toml',content:'active=true'}
+      await expectProblem(()=>upload([index,override,{name:'client-overrides/mods/MediaChat.jar',content:'duplicate'}]),400)
+      const draft=await h.call('GET','/api/pack/admin',new Request('http://localhost/api/pack/admin',{
+        headers:{cookie:'mc_session=owner-tok'},
+      })) as {revision:number}
+      expect(draft.revision).toBe(accepted.revision)
+      const mrpack=await upload([index,override]) as {items:Array<{path:string}>}
+      expect(mrpack.items.map(item=>item.path)).toEqual(['config/example.toml'])
+    }finally{
+      h.cleanup()
+    }
+  })
+
   it('imports Prism ZIP via streaming raw upload, packs loose resourcepacks, filters junk, and sets NeoForge suggestion without clobbering',async()=>{
     const h=makeHarness()
     try{

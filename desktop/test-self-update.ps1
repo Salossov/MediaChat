@@ -286,6 +286,71 @@ internal static class SelfUpdateTestMain
             await service.CheckAndStageAsync(null, CancellationToken.None);
             Assert(release.Requests == 3, "service reuses the already verified release on the next check");
 
+            FakeUpdaterServer GitHub() => new FakeUpdaterServer
+            {
+                ManifestPath = release.ManifestPath, ManifestBytes = Json.Encode(v2Env),
+                ArtifactPath = release.ArtifactPath, ArtifactBytes = v2Bytes
+            };
+            SelfUpdateManager Launcher(string name, FakeUpdaterServer github, FakeUpdaterServer mirror, string cache = null) =>
+                SelfUpdateManager.ForLauncher(mirror == null ? null : Origin, Path.Combine(root, name),
+                    new Version(0, 3, 0, 0), cache, new[] { trusted.PublicKey }, github, mirror, () => now);
+            var primary = GitHub();
+            var stale = new FakeUpdaterServer { ManifestBytes = Json.Encode(trusted.Sign(Metadata(v1Bytes, now, "0.3.0.0"))) };
+            using (var launcher = Launcher("primary", primary, stale, machineCache))
+            {
+                var result = await launcher.CheckAndStageAsync(targetExe, CancellationToken.None);
+                Assert(result.Status == SelfUpdateStatus.Staged && primary.Requests == 1 && stale.Requests == 0 &&
+                    launcher.LoadState().lastVersion == null && launcher.LoadState().pendingVersion == "0.4.0.0",
+                    "GitHub metadata selects service cache even when backend is stale, without committing before apply");
+            }
+            var direct = GitHub();
+            using (var launcher = Launcher("no-server", direct, null))
+            {
+                var result = await launcher.CheckAndStageAsync(targetExe, CancellationToken.None);
+                Assert(File.Exists(result.PlanPath) && direct.Requests == 2, "launcher needs no server to download from GitHub");
+            }
+            var offline = GitHub();
+            offline.ManifestStatus = HttpStatusCode.ServiceUnavailable;
+            using (var launcher = Launcher("offline", offline, null, machineCache))
+            {
+                var result = await launcher.CheckAndStageAsync(targetExe, CancellationToken.None);
+                Assert(File.Exists(result.PlanPath) && offline.Requests == 1, "signed service cache works offline");
+            }
+            var badSignature = GitHub();
+            badSignature.ManifestBytes = Json.Encode(attacker.Sign(v2Meta));
+            using (var launcher = Launcher("tampered", badSignature, stale, machineCache))
+            {
+                await RejectAsync<SelfUpdateException>(() => launcher.CheckAndStageAsync(targetExe, CancellationToken.None),
+                    "invalid GitHub signature cannot trigger fallback");
+                Assert(stale.Requests == 0, "no mirror request on signature failure");
+            }
+            var noArtifact = GitHub();
+            noArtifact.ArtifactStatus = HttpStatusCode.NotFound;
+            var mirrorFile = new FakeUpdaterServer { ArtifactPath = v2Meta.url, ArtifactBytes = v2Bytes };
+            using (var launcher = Launcher("mirror-file", noArtifact, mirrorFile))
+            {
+                var result = await launcher.CheckAndStageAsync(targetExe, CancellationToken.None);
+                Assert(File.Exists(result.PlanPath) && noArtifact.Requests == 2 && mirrorFile.Requests == 1,
+                    "unavailable GitHub asset falls back to the exact signed digest");
+            }
+            var noRelease = GitHub();
+            noRelease.ManifestStatus = HttpStatusCode.BadGateway;
+            var mirror = new FakeUpdaterServer { ManifestBytes = Json.Encode(v2Env), ArtifactPath = v2Meta.url, ArtifactBytes = v2Bytes };
+            SelfUpdateCodec.WriteAtomic(cached.StagedPath.Replace(".exe", ".manifest.json"), Json.Encode(attacker.Sign(v2Meta)));
+            using (var launcher = Launcher("mirror", noRelease, mirror, machineCache))
+            {
+                var result = await launcher.CheckAndStageAsync(targetExe, CancellationToken.None);
+                Assert(File.Exists(result.PlanPath) && mirror.Requests == 1 && noRelease.Requests == 1,
+                    "untrusted cache metadata ignored, mirror verifies the cached file independently");
+            }
+            var cancelled = GitHub();
+            using (var launcher = Launcher("cancelled", cancelled, mirror, machineCache))
+            {
+                await RejectAsync<OperationCanceledException>(() => launcher.CheckAndStageAsync(targetExe, new CancellationToken(true)),
+                    "cancelled check cannot fall through to the mirror");
+                Assert(cancelled.Requests == 0 && mirror.Requests == 1, "cancellation prevents network access");
+            }
+
             using var backend = new FakeUpdaterServer
             {
                 ManifestBytes = Json.Encode(v2Env), ArtifactPath = v2Meta.url, ArtifactStatus = HttpStatusCode.NotFound

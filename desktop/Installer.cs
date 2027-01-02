@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -107,7 +108,8 @@ internal sealed class Installer
         {
             if (!isMod || !mod.name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("В папке mods разрешены только JAR-файлы.");
-            return "mods/" + mod.name;
+            var relative = "mods/" + mod.name;
+            return IsMediaChatModPath(relative) ? MediaChatModPath : relative;
         }
         var path = mod.path;
         if (path.Length > 240 || path[0] == '/' || path.IndexOf('\\') >= 0 || path.IndexOf(':') >= 0 ||
@@ -137,7 +139,8 @@ internal sealed class Installer
         var normalized = string.Join("/", parts);
         if (ForbiddenSegment.IsMatch(normalized) || ForbiddenPrefix.IsMatch(normalized))
             throw new InvalidDataException($"Файл «{normalized}» содержит личные данные, кэш или данные мира.");
-        return normalized;
+        // Keep one stable ledger key across upgrades and older server manifests.
+        return IsMediaChatModPath(normalized) ? MediaChatModPath : normalized;
     }
 
     // Older releases included generated JEI history and Spark cache files.
@@ -150,8 +153,41 @@ internal sealed class Installer
         return pack;
     }
 
-    internal static bool IsMediaChatModPath(string relative) =>
-        string.Equals(relative, MediaChatModPath, StringComparison.OrdinalIgnoreCase);
+    internal static bool IsMediaChatModPath(string relative) => relative != null &&
+        Regex.IsMatch(relative, @"\Amods/mediachat(?:-[0-9]+(?:\.[0-9]+){2,3})?\.jar\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    internal static string MediaChatFileName(string version) =>
+        Regex.IsMatch(version ?? "", @"\A[0-9]{1,5}(?:\.[0-9]{1,5}){2,3}\z")
+            ? "mediachat-" + version + ".jar" : "MediaChat.jar";
+
+    private static string ReadMediaChatVersion(Stream stream)
+    {
+        try
+        {
+            using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+            var entry = archive.GetEntry("META-INF/neoforge.mods.toml");
+            if (entry == null || entry.Length > 1024 * 1024) return null;
+            using var reader = new StreamReader(entry.Open());
+            var metadata = reader.ReadToEnd();
+            foreach (var section in Regex.Split(metadata, @"(?m)^\s*\[\[mods\]\]\s*(?:#.*)?$").Skip(1))
+            {
+                var fields = section.Split('[')[0];
+                if (!Regex.IsMatch(fields, @"(?m)^\s*modId\s*=\s*['""]mediachat['""]\s*(?:#.*)?$")) continue;
+                var version = Regex.Match(fields, @"(?m)^\s*version\s*=\s*['""]([0-9.]+)['""]\s*(?:#.*)?$");
+                return version.Success ? version.Groups[1].Value : "";
+            }
+        }
+        catch (InvalidDataException) { }
+        return null;
+    }
+
+    internal static string InstalledPath(string relative, Stream verifiedJar)
+    {
+        if (!IsMediaChatModPath(relative)) return relative;
+        verifiedJar.Position = 0;
+        return "mods/" + MediaChatFileName(ReadMediaChatVersion(verifiedJar));
+    }
 
     internal static Pack PrepareMediaChatPack(Pack pack)
     {
@@ -281,6 +317,7 @@ internal sealed class Installer
         internal string Before;
         internal string Staged;
         internal string Backup;
+        internal string RenamedPath;
         internal bool Applied;
     }
 
@@ -479,7 +516,7 @@ internal sealed class Installer
         {
             next[relative] = mod.sha256.ToLowerInvariant();
             if (before != next[relative])
-                changes.Add(new Change { Mod = mod, IsMod = true, Path = target, Before = before, Expected = next[relative] });
+                changes.Add(new Change { Mod = mod, IsMod = true, Path = target, RelativePath = relative, Before = before, Expected = next[relative] });
         }
         return (next, changes, preserved);
     }
@@ -642,6 +679,17 @@ internal sealed class Installer
                 Paths.Local(Path.GetDirectoryName(change.Path));
                 Check(change);
                 if (change.Mod != null) VerifyStaged(change.Staged, change.Expected);
+                string destination = null;
+                if (change.Mod != null && IsMediaChatModPath(change.RelativePath))
+                {
+                    if (!string.Equals(Target(folder, MediaChatModPath, inspectOtherJars: true), change.Path,
+                        StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Состав папки mods изменился. Повторите проверку.");
+                    using var jar = File.OpenRead(change.Staged);
+                    destination = Path.Combine(folder, InstalledPath(change.RelativePath, jar).Replace('/', Path.DirectorySeparatorChar));
+                    if (string.Equals(destination, change.Path, StringComparison.OrdinalIgnoreCase)) destination = null;
+                    else if (Paths.Exists(destination)) throw new IOException("В папке mods уже есть " + Path.GetFileName(destination));
+                }
                 if (!livePacksOnly) EnsureGameClosed(folder);
                 if (change.Before == null) File.Move(change.Staged, change.Path);
                 else
@@ -651,6 +699,11 @@ internal sealed class Installer
                     else File.Replace(change.Staged, change.Path, change.Backup);
                 }
                 change.Applied = true;
+                if (destination != null)
+                {
+                    File.Move(change.Path, destination);
+                    change.RenamedPath = destination;
+                }
                 appliedChanges++;
                 if (totalFiles == 0)
                     onProgress?.Invoke(OperationProgress.Items(appliedChanges, changes.Count));
@@ -672,9 +725,14 @@ internal sealed class Installer
                     if (change.Mod == null) File.Move(change.Backup, change.Path);
                     else
                     {
-                        if (Current(change.Path) != change.Expected) { failed = true; continue; }
-                        if (change.Backup == null) File.Delete(change.Path);
-                        else File.Replace(change.Backup, change.Path, null);
+                        var installed = change.RenamedPath ?? change.Path;
+                        if (Current(installed) != change.Expected) { failed = true; continue; }
+                        if (change.Backup == null) File.Delete(installed);
+                        else
+                        {
+                            if (change.RenamedPath != null) File.Move(installed, change.Path);
+                            File.Replace(change.Backup, change.Path, null);
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { failed = true; }
@@ -828,13 +886,29 @@ internal sealed class Installer
         return preview;
     }
 
-    private static string Target(string folder, string relative)
+    private static string Target(string folder, string relative, bool inspectOtherJars = false)
     {
         var target = Path.GetFullPath(Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar)));
         var prefix = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         if (!target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             throw new IOException("Путь файла вышел за пределы сборки.");
-        Paths.Local(Path.GetDirectoryName(target), false);
+        var parent = Paths.Local(Path.GetDirectoryName(target), false);
+        if (IsMediaChatModPath(relative) && Directory.Exists(parent))
+        {
+            string found = null;
+            foreach (var path in Directory.EnumerateFiles(parent, "*.jar"))
+            {
+                if (!IsMediaChatModPath("mods/" + Path.GetFileName(path)))
+                {
+                    if (!inspectOtherJars) continue;
+                    using var stream = File.OpenRead(Paths.LocalFile(path));
+                    if (ReadMediaChatVersion(stream) == null) continue;
+                }
+                if (found != null) throw new IOException("В папке mods несколько копий MediaChat. Оставьте одну версию.");
+                found = path;
+            }
+            if (found != null) return found;
+        }
         return target;
     }
 

@@ -63,6 +63,7 @@ internal static class Tests
     private sealed class Fake : HttpMessageHandler
     {
         internal readonly Dictionary<string, string> Data = new();
+        internal readonly Dictionary<string, byte[]> Artifacts = new();
         internal Pack Manifest;
         internal Pack MediaChatManifest;
         internal HttpStatusCode MediaChatStatus;
@@ -130,6 +131,8 @@ internal static class Tests
                     Downloads++;
                     DuringDownload?.Invoke();
                     var hash = path.Substring("/api/pack/files/".Length);
+                    if (Artifacts.TryGetValue(hash, out var artifact))
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(artifact) };
                     var file = (Manifest?.mods ?? Array.Empty<Mod>())
                         .Concat(Manifest?.files ?? Array.Empty<Mod>())
                         .Concat(MediaChatManifest?.mods ?? Array.Empty<Mod>())
@@ -1684,6 +1687,48 @@ internal static class Tests
         Assert(File.ReadAllText(Path.Combine(untracked, "mods", "MediaChat.jar")) == "own-mc-jar" &&
             store.MediaChatManaged(untracked).Count == 0,
             "untracked user MediaChat.jar is preserved and never adopted");
+
+        Mod Release(string version)
+        {
+            using var bytes = new MemoryStream();
+            using (var zip = new ZipArchive(bytes, ZipArchiveMode.Create, true))
+            using (var writer = new StreamWriter(zip.CreateEntry("META-INF/neoforge.mods.toml").Open()))
+                writer.Write($"[[mods]]\nmodId=\"mediachat\"\nversion=\"{version}\"\n[[dependencies.mediachat]]\nmodId=\"neoforge\"\n");
+            var data = bytes.ToArray();
+            var digest = SelfUpdateCodec.Sha256Hex(data);
+            server.Artifacts[digest] = data;
+            return new Mod { name = "MediaChat.jar", size = data.Length, sha256 = digest, url = "/api/pack/files/" + digest };
+        }
+        var oldRelease = Release("0.5.2.0");
+        var newRelease = Release("0.5.2.1");
+        var mods = Path.Combine(fresh, "mods");
+        void CheckSingleJar(string version)
+        {
+            var only = Directory.GetFiles(mods, "*.jar").Single();
+            Assert(Path.GetFileName(only) == $"mediachat-{version}.jar", "one versioned MediaChat JAR after update");
+        }
+        await installer.InstallMediaChat(fresh, Bundle(oldRelease), Token, CT);
+        CheckSingleJar("0.5.2.0");
+        await installer.InstallMediaChat(fresh, Bundle(newRelease), Token, CT);
+        CheckSingleJar("0.5.2.1");
+        Assert(!Installer.HasPendingMediaChatChanges(fresh, Bundle(newRelease), store.MediaChatManaged(fresh)),
+            "versioned path resolves through the independent mod ledger");
+        await installer.Install(fresh, Bundle(oldRelease), Token, CT);
+        CheckSingleJar("0.5.2.1");
+        var duplicate = Path.Combine(mods, "MediaChat.jar");
+        File.WriteAllBytes(duplicate, server.Artifacts[oldRelease.sha256]);
+        await Reject<IOException>(() => installer.InstallMediaChat(fresh, Bundle(oldRelease), Token, CT));
+        Assert(Storage.Digest(duplicate) == oldRelease.sha256 && Directory.GetFiles(mods, "*.jar").Length == 2,
+            "pre-existing duplicates are reported without changing user files");
+        var clean = Directory.CreateDirectory(Path.Combine(root, "mc-versioned")).FullName;
+        await installer.Install(clean, Bundle(newRelease), Token, CT);
+        Assert(File.Exists(Path.Combine(clean, "mods", "mediachat-0.5.2.1.jar")) &&
+            Installer.MatchesInstalledPack(clean, Bundle(newRelease), store.Managed(clean), store.MediaChatManaged(clean), CT),
+            "pack install and validation use the version from inside the JAR");
+        var archivePath = Path.Combine(root, "versioned.mrpack");
+        await PackArchive.BuildAsync(LauncherArchiveFormat.ModrinthMrpack, archivePath, Bundle(newRelease), api, Token, null, CT);
+        using var export = new ZipArchive(File.OpenRead(archivePath), ZipArchiveMode.Read);
+        Assert(export.GetEntry("overrides/mods/mediachat-0.5.2.1.jar") != null, "modpack export includes a versioned JAR");
     }
 
     public static async Task<int> Main()

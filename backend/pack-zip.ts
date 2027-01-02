@@ -20,6 +20,7 @@ export type ExtractedFile={
 
 export type ArchiveFile={
   size:number
+  duplicate?:boolean
   bytes():Promise<Uint8Array>
   text():Promise<string>
   extractTo?(destPath:string,limit:number):Promise<ExtractedFile>
@@ -78,6 +79,7 @@ function stripSingleTopFolder(entries:Array<{name:string,file:ArchiveFile}>):Map
   for(const entry of kept){
     const name=cut?entry.name.slice(cut):entry.name
     if(!name||name.endsWith('/'))continue
+    if(map.has(name))entry.file.duplicate=true
     map.set(name,entry.file)
   }
   return map

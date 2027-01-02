@@ -311,7 +311,7 @@ const files = computed(() => draft.value?.items.filter(item => item.kind !== 'mo
 const groups = computed(() => draft.value?.optionalGroups ?? [])
 const groupByMod = computed(() => new Map(groups.value.flatMap(group => group.modIds.map(id => [id, group] as const))))
 const optionalCount = computed(() => mods.value.filter(item => groupByMod.value.has(item.id)).length)
-const selectable = (item: Item) => item.kind === 'mod' && /\.jar$/i.test(item.path) && item.path.toLowerCase() !== 'mods/mediachat.jar'
+const selectable = (item: Item) => item.kind === 'mod' && /\.jar$/i.test(item.path) && !/^mods\/mediachat(?:-\d+(?:\.\d+){2,3})?\.jar$/i.test(item.path)
 const groupCandidates = computed(() => {
   const term = groupQuery.value.trim().toLocaleLowerCase('ru')
   return mods.value.filter(item =>
@@ -2269,7 +2269,7 @@ onBeforeUnmount(() => {
           <label>Заметка к релизу
             <input v-model="releaseNote" class="pack-note-input" maxlength="240" placeholder="Что изменилось" :disabled="busy">
           </label>
-          <p v-if="draft.bundled">MediaChat.jar добавится при публикации.</p>
+          <p v-if="draft.bundled">Мод MediaChat добавится при публикации.</p>
           <button type="submit" class="admin-button" :disabled="busy || staleDraft">
             <Send :size="15" aria-hidden="true" /> Опубликовать в {{ publishChannel }}
           </button>

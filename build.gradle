@@ -7,8 +7,16 @@ group = 'dev.mediachat'
 version = file('desktop/version.txt').text.trim()
 tasks.named('jar') {
     archiveFileName = 'mediachat.jar'
+    manifest { attributes('Implementation-Version': project.version.toString()) }
     from('LICENSE') { into 'META-INF' }
 }
+def distributionJar = tasks.register('distributionJar', Copy) {
+    from(tasks.named('jar').flatMap { it.archiveFile })
+    into layout.buildDirectory.dir('distributions')
+    rename { "mediachat-${project.version}.jar" }
+    inputs.property 'releaseVersion', project.version
+}
+tasks.named('assemble') { dependsOn distributionJar }
 tasks.named('processResources') {
     inputs.property 'releaseVersion', project.version
     filesMatching('META-INF/neoforge.mods.toml') { expand releaseVersion: project.version }

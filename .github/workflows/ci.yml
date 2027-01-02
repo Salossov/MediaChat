@@ -227,24 +227,11 @@ jobs:
           path: build
       - name: Package and smoke-test the tested components
         shell: pwsh
-        env:
-          MEDIA_CHAT_IMAGE: ghcr.io/${{ github.repository }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Copy-Item build/web/generated -Destination web -Recurse
           bun install --cwd backend --frozen-lockfile
           python ops/package_windows.py
-          $image = $env:MEDIA_CHAT_IMAGE.ToLowerInvariant()
-          if ($image -notmatch '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._-]+/[a-z0-9._-]+$') { throw 'Invalid release image' }
-          (Get-Content -Raw compose.yaml).Replace('ghcr.io/salossov/mediachat', $image) |
-            Set-Content -Encoding utf8NoBOM -NoNewline build/compose.yaml
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mediachat-package
-          if-no-files-found: error
-          path: |
-            build/MediaChat-network-preview-win-x64.zip
-            build/compose.yaml
 
   linux:
     name: Docker integration
@@ -355,10 +342,6 @@ jobs:
           path: build/libs
       - uses: actions/download-artifact@v8
         with:
-          name: mediachat-package
-          path: build
-      - uses: actions/download-artifact@v8
-        with:
           name: desktop-update
           path: build/signed
       - name: Prepare verified release files
@@ -379,7 +362,9 @@ jobs:
             jq -e '.isDraft == true' build/release-state.json
           else
             gh release create "$tag" --verify-tag --draft --title "MediaChat $tag" \
-              --notes "Windows, NeoForge 1.21.1, Docker Compose. GHCR: ghcr.io/${GITHUB_REPOSITORY,,}:$tag and :backup-$tag."
+              --notes "Windows, NeoForge 1.21.1. [Compose](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$tag/compose.yaml) · [License](https://github.com/$GITHUB_REPOSITORY/blob/$tag/LICENSE) · [Update server mod](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$tag/update-mod.ps1)
+
+          GHCR: ghcr.io/${GITHUB_REPOSITORY,,}:$tag and :backup-$tag."
           fi
           gh release upload "$tag" build/github-release/* --clobber
           gh release edit "$tag" --draft=false --latest

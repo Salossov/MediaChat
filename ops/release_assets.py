@@ -26,8 +26,9 @@ with ZipFile(jar) as archive:
 out = build / "github-release"
 out.mkdir()
 checksums = []
-for path in [exe, jar, manifest, root / "LICENSE", build / "compose.yaml", build / "MediaChat-network-preview-win-x64.zip"]:
-    shutil.copyfile(path, out / path.name)
+for path in [exe, jar, manifest]:
+    name = f"mediachat-{version}.jar" if path == jar else path.name
+    shutil.copyfile(path, out / name)
     with path.open("rb") as f:
-        checksums.append(hashlib.file_digest(f, "sha256").hexdigest() + "  " + path.name)
+        checksums.append(hashlib.file_digest(f, "sha256").hexdigest() + "  " + name)
 (out / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")

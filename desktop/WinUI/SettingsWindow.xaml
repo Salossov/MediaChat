@@ -129,15 +129,12 @@
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="{x:Bind Controller.L('Язык', 'Language', Controller.Language), Mode=OneWay}" Style="{StaticResource SectionHeading}" />
                                     <ComboBox x:Name="LanguageChoice"
-                                              Header="{x:Bind Controller.L('Язык интерфейса', 'Interface language', Controller.Language), Mode=OneWay}"
                                               AutomationProperties.Name="{x:Bind Controller.L('Язык интерфейса', 'Interface language', Controller.Language), Mode=OneWay}"
                                               HorizontalAlignment="Left" MinWidth="220"
                                               SelectionChanged="SelectLanguage">
                                         <ComboBoxItem x:Name="LanguageRussianOption" Tag="ru" Content="Русский" />
                                         <ComboBoxItem x:Name="LanguageEnglishOption" Tag="en" Content="English" />
                                     </ComboBox>
-                                    <TextBlock Text="{x:Bind Controller.L('Применяется сразу к интерфейсу приложения.', 'Applies immediately to the app interface.', Controller.Language), Mode=OneWay}"
-                                               Style="{StaticResource SecondaryText}" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -490,8 +487,6 @@
                                     <CheckBox x:Name="BackgroundService" IsChecked="{x:Bind Controller.BackgroundServiceEnabled, Mode=OneWay}"
                                               IsEnabled="{x:Bind Controller.CanConfigureBackgroundService, Mode=OneWay}"
                                               Click="SetBackgroundService" Content="{x:Bind Controller.L('Фоновая служба Windows', 'Windows background service', Controller.Language), Mode=OneWay}" />
-                                    <TextBlock Text="{x:Bind Controller.L('Готовит обновления до входа в Windows. После закрытия окна приложение остается в трее.', 'Prepares updates before Windows sign-in. Closing the window leaves the app in the system tray.', Controller.Language), Mode=OneWay}"
-                                               Style="{StaticResource SecondaryText}" />
                                     <local:LocationLink x:Name="ApplicationPathLink" Location="{x:Bind Controller.ApplicationLocation}"
                                                         AutomationProperties.Name="{x:Bind Controller.L('Путь к приложению', 'Application path', Controller.Language), Mode=OneWay}" />
                                 </StackPanel>

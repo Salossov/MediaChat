@@ -16,7 +16,15 @@ try {
     if (!$java21) {
         throw 'Java 21 is required.'
     }
-    if (!(Test-Path -LiteralPath 'mods/MediaChat.jar' -PathType Leaf)) { throw 'mods/MediaChat.jar is missing.' }
+    $mediaChatJars = @(
+        if (Test-Path -LiteralPath 'mods' -PathType Container) {
+            Get-ChildItem -LiteralPath 'mods' -File -Force -Filter '*.jar' | Where-Object {
+                $_.Name -match '^(MediaChat|mediachat-[0-9]+(\.[0-9]+)+([+-][a-z0-9][a-z0-9.+-]*)?)\.jar$'
+            }
+        }
+    )
+    if ($mediaChatJars.Count -gt 1) { throw 'Multiple MediaChat JARs in mods. Keep exactly one.' }
+    if (!$mediaChatJars.Count -or !$mediaChatJars[0].Length) { throw 'A MediaChat JAR is missing or empty in mods.' }
 
     if ($Action -eq 'install') {
         if (!(Test-Path -LiteralPath $argFile -PathType Leaf) -or !(Test-Path -LiteralPath 'run.bat' -PathType Leaf)) {

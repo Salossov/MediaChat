@@ -149,7 +149,7 @@ internal sealed class Window : Form
         { preferences = new DesktopPreferences(); }
         this.metricsClient = metricsClient ?? new MetricsClient(api.Origin);
         ownsMetricsClient = metricsClient == null;
-        this.selfUpdater = selfUpdater ?? new SelfUpdateManager(
+        this.selfUpdater = selfUpdater ?? SelfUpdateManager.ForLauncher(
             api.Origin,
             storage.UpdaterRoot,
             typeof(Window).Assembly.GetName().Version);

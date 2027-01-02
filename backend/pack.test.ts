@@ -201,12 +201,62 @@ describe('pack routes',()=>{
     await problem(()=>call('GET','/api/pack/files/:digest',request(),{digest:'MediaChat.jar'}),404)
   })
 
+  it('serves and publishes the versioned server jar under the legacy name',async()=>{
+    rmSync(join(store.config.mods,'MediaChat.jar'))
+    const bytes=neoJar('mediachat',[],[],'version="0.5.2.1"')
+    writeFileSync(join(store.config.mods,'mediachat-0.5.2.1.jar'),bytes)
+    const expected={name:'MediaChat.jar',sha256:sha(bytes,'sha256')}
+    const legacy=await call('GET','/api/pack') as OptionalManifest
+    expect(legacy.mods.map(({name,sha256})=>({name,sha256}))).toEqual([expected])
+    const standalone=await call('GET','/api/pack/mediachat') as OptionalManifest
+    expect(standalone.version).toBe('0.5.2.1')
+    expect(standalone.mods.map(({name,sha256})=>({name,sha256}))).toEqual([expected])
+    const download=()=>call('GET','/api/pack/files/:digest',request(),{digest:expected.sha256}) as Promise<Response>
+    expect(new Uint8Array(await (await download()).arrayBuffer())).toEqual(bytes)
+
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    await release('0.5.2.1')
+    const published=await optionalManifest()
+    expect(published.mods.map(({name,sha256})=>({name,sha256}))).toEqual([expected])
+    const saved=store.one<{manifest:string}>('SELECT manifest FROM pack_releases WHERE version=?','0.5.2.1')!
+    expect(JSON.parse(saved.manifest)[0].path).toBe('mods/MediaChat.jar')
+    expect(new Uint8Array(await (await download()).arrayBuffer())).toEqual(bytes)
+  })
+
+  it('rejects duplicate MediaChat server jars and protects versioned draft paths',async()=>{
+    writeFileSync(join(store.config.mods,'mediachat-0.5.2.1.jar'),'duplicate')
+    await problem(()=>call('GET','/api/pack'),503)
+    await problem(()=>call('GET','/api/pack/mediachat'),503)
+
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    await problem(()=>release('0.5.2.1'),503)
+    await problem(()=>addItem('mods/mediachat-0.5.2.1.jar','replacement'),403)
+    await problem(()=>adminJson('/api/pack/admin/item',{
+      url:'https://cdn.modrinth.com/data/project/versions/version/MediaChat-0.5.2.1.jar',
+    }),403)
+  })
+
+  it('keeps the protected jar when older published packs contain a versioned duplicate',async()=>{
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    await addItem('mods/Old.jar','other jar')
+    await release('old')
+    const saved=store.one<{manifest:string}>('SELECT manifest FROM pack_releases WHERE version=?','old')!
+    const [media,other]=JSON.parse(saved.manifest)
+    const alias={...other,path:'mods/mediachat-0.5.2.1.jar',name:'mediachat-0.5.2.1.jar',filename:'mediachat-0.5.2.1.jar'}
+    store.run('UPDATE pack_releases SET manifest=? WHERE version=?',JSON.stringify([media,alias]),'old')
+
+    expect((await optionalManifest()).mods.map(({name,sha256})=>({name,sha256}))).toEqual([
+      {name:'MediaChat.jar',sha256:sha('fixture jar','sha256')},
+    ])
+    await problem(()=>call('GET','/api/pack/files/:digest',request(),{digest:alias.sha256}),404)
+  })
+
   it('updates the separate MediaChat mod while the published build keeps its original files',async()=>{
     store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
     await release('1.0')
     const snapshot=await optionalManifest()
     const latest=neoJar('mediachat',[],[],'version="2.0"')
-    writeFileSync(join(store.config.mods,'mediachat.jar'),latest)
+    writeFileSync(join(store.config.mods,'MediaChat.jar'),latest)
     writeFileSync(join(store.config.mods,'Unpublished.jar'),'other mod')
     const path='/api/pack/mediachat'
     const manifest=await call('GET',path) as OptionalManifest
@@ -623,7 +673,8 @@ describe('pack routes',()=>{
     }
     writeFileSync(stateFile,JSON.stringify(seeded))
 
-    mockFetch(async()=>{
+    mockFetch(async input=>{
+      if(String(input)!=='https://cdn.modrinth.com/data/p/versions/v2/Mod.jar')return new Response('{}')
       const repl=new FormData()
       repl.set('file',new File(['replaced-mod'],'Mod.jar'))
       repl.set('path','mods/Mod.jar')

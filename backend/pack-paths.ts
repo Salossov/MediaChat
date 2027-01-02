@@ -4,6 +4,8 @@ export type PackKind='mod'|'config'|'resourcepack'|'shader'
 
 export const PACK_APPROVED_ROOTS=['mods','config','defaultconfigs','kubejs','tacz','resourcepacks','shaderpacks'] as const
 export const PACK_MAX_PATH_LENGTH=240
+export const MEDIA_CHAT_JAR_NAME='MediaChat.jar'
+export const MEDIA_CHAT_JAR_PATH='mods/'+MEDIA_CHAT_JAR_NAME
 
 const SAFE_COMPONENT=/^[\p{L}\p{Nd}_+.,()\[\]!@ -]+$/u
 const WINDOWS_RESERVED=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i
@@ -20,7 +22,7 @@ export function normalizePackPath(value:string):string{
 }
 
 export function isMediaChatJarPath(path:string):boolean{
-  return normalizePackPath(path).toLowerCase()==='mods/mediachat.jar'
+  return /^mods\/mediachat(?:-\d+\.\d+\.\d+\.\d+)?\.jar$/i.test(normalizePackPath(path))
 }
 
 export function isApprovedPackPrefix(path:string):boolean{

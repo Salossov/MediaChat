@@ -9,6 +9,8 @@ TEMPLATES = ROOT / "ops" / "server"
 
 
 def write_server_archive(jar: Path, destination: Path, version: str, origin: str | None = None):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+([+-][A-Za-z0-9][A-Za-z0-9.+-]*)?", version):
+        raise ValueError("Invalid MediaChat version for a server JAR name")
     loader, sha256 = (TEMPLATES / "neoforge.txt").read_text(encoding="ascii").split()
     gradle = (ROOT / "build.gradle").read_text(encoding="utf-8")
     if not re.fullmatch(r"21\.1\.\d+", loader) or not re.fullmatch(r"[a-f0-9]{64}", sha256):
@@ -35,7 +37,8 @@ def write_server_archive(jar: Path, destination: Path, version: str, origin: str
             info.external_attr = (0o100755 if name.endswith(".sh") else 0o100644) << 16
             archive.writestr(info, content, ZIP_DEFLATED)
         archive.write(ROOT / "LICENSE", "LICENSE")
-        archive.write(jar, "mods/MediaChat.jar")
+        archive.write(ROOT / "update-mod.ps1", "update-mod.ps1")
+        archive.write(jar, f"mods/mediachat-{version}.jar")
 
 
 if __name__ == "__main__":

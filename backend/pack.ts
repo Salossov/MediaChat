@@ -1,10 +1,11 @@
 import {createHash} from 'node:crypto'
-import {createReadStream,existsSync,mkdirSync,readdirSync,statSync} from 'node:fs'
+import {createReadStream,mkdirSync,readdirSync,statSync} from 'node:fs'
 import {join} from 'node:path'
-import {check,hash,root,session,Store,type Routes,type Session} from './core'
+import {check,hash,session,Store,type Routes,type Session} from './core'
 import {HEARTBEAT_MS,MAX_CLIENTS_PER_USER,MAX_STREAM_QUEUE,MAX_TOTAL_CLIENTS} from './events'
 import {stream} from './files'
 import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,fetchModrinthIcon,findServerMediaChatJar,modrinthIconUrl,modrinthProjectId,packIconResponse,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
+import {isMediaChatJarPath,MEDIA_CHAT_JAR_NAME} from './pack-paths'
 import {readModPresentation,type ModPresentation} from './pack-presentation'
 
 type PackSubscriber={
@@ -116,16 +117,15 @@ export function pack(s:Store,route:Routes){
     return entry.value
   }
   async function manifest(){
-    const paths=new Map<string,string>()
-    const bundled=join(root,'build','libs','mediachat.jar')
-    if(existsSync(bundled))paths.set('MediaChat.jar',bundled)
-    for(const entry of readdirSync(mods,{withFileTypes:true})){
-      if(entry.isFile()&&/\.jar$/i.test(entry.name)){
-        if(entry.name.toLowerCase()==='mediachat.jar')paths.delete('MediaChat.jar')
+    const entries=readdirSync(mods,{withFileTypes:true})
+    const media=findServerMediaChatJar(s,entries)
+    check(media,'Сначала соберите JAR MediaChat.',503)
+    const paths=new Map([[MEDIA_CHAT_JAR_NAME,media]])
+    for(const entry of entries){
+      if(entry.isFile()&&/\.jar$/i.test(entry.name)&&!isMediaChatJarPath('mods/'+entry.name)){
         paths.set(entry.name,join(mods,entry.name))
       }
     }
-    check(paths.size&&[...paths.keys()].some(n=>n.toLowerCase()==='mediachat.jar'),'Сначала соберите JAR MediaChat.',503)
     check(paths.size<=2048,'В сборке больше 2048 файлов.',503)
     const result=[],names=new Set<string>()
     let total=0
@@ -157,7 +157,7 @@ export function pack(s:Store,route:Routes){
     if(!path)return null
     const {size,mtimeMs,ctimeMs}=statSync(path,{throwIfNoEntry:false})??{}
     if(!size||size>512*1024*1024)return null
-    return describeJar('MediaChat.jar',path,size,[mtimeMs,ctimeMs,size].join('/'))
+    return describeJar(MEDIA_CHAT_JAR_NAME,path,size,[mtimeMs,ctimeMs,size].join('/'))
   }
   route('GET','/api/pack/mediachat',async req=>{
     const active=session(s,req,'desktop')

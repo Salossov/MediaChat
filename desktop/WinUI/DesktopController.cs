@@ -323,8 +323,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public bool CanConfigureOptional => CanInstall && !selectedGameRunning;
     public bool CanToggleAutomatic => IsAuthenticated && IsReady;
     public bool CanToggleAutomaticMediaChat => IsAuthenticated && IsReady;
-    public bool CanUpdateApp => ServerReady && IsReady;
-    public bool CanToggleAutomaticApp => ServerReady && IsReady && selfUpdater.HasTrustedKeys;
+    public bool CanUpdateApp => IsReady;
+    public bool CanToggleAutomaticApp => IsReady && selfUpdater.HasTrustedKeys;
     public bool Automatic => preferences.AutomaticPackUpdates ?? (session?.Folder == null || session.Automatic);
     public string AutomaticLabel => T("Автоматически обновлять сборку", "Automatically update modpack");
     public bool AutomaticMediaChat => preferences.AutomaticMediaChatUpdates ?? true;
@@ -369,13 +369,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
         get
         {
             var version = typeof(DesktopController).Assembly.GetName().Version;
-            var mode = selfUpdater.HasTrustedKeys
-                ? (AutomaticAppUpdates
-                    ? T("подписанные обновления устанавливаются автоматически", "signed updates install automatically")
-                    : T("доступны подписанные обновления", "signed updates are available"))
-                : T("обновления отключены (нет доверенного ключа)", "updates disabled (no trusted key)");
-            var available = HasAppUpdate ? T($" Доступна версия {availableAppVersion}.", $" Version {availableAppVersion} is available.") : "";
-            return T($"Версия приложения {version} ({mode}).", $"App version {version} ({mode}).") + available + (updateNotice == null ? "" : " " + updateNotice);
+            var available = HasAppUpdate ? T($" · Доступна версия {availableAppVersion}", $" · Version {availableAppVersion} available") : "";
+            return T($"Версия приложения {version}", $"App version {version}") + available + (updateNotice == null ? "" : "\n" + updateNotice);
         }
     }
     internal SelfUpdateStatus? LastSelfUpdateStatus { get; private set; }
@@ -448,7 +443,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         Changed(nameof(LoaderNoticeTitle));
         Changed(nameof(LoaderNoticeMessage));
         Changed(nameof(LoaderNoticeSeverity));
-        var shouldCheck = !exiting && ServerReady && selfUpdater.HasTrustedKeys;
+        var shouldCheck = !exiting && selfUpdater.HasTrustedKeys;
         if (shouldCheck && !timer.IsRunning) timer.Start();
         if (!shouldCheck) timer.Stop();
         var watchGame = !exiting && IsAuthenticated &&
@@ -483,7 +478,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         });
         installer = new Installer(storage, api);
         metricsClient = new MetricsClient(api.Origin);
-        selfUpdater = new SelfUpdateManager(api.Origin, storage.UpdaterRoot,
+        selfUpdater = SelfUpdateManager.ForLauncher(origin == null ? null : api.Origin, storage.UpdaterRoot,
             typeof(DesktopController).Assembly.GetName().Version, sharedCache: WindowsBackgroundService.CacheDirectory);
     }
 
@@ -539,7 +534,11 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             if (CanApplyOrigin && !ServerReady) await VerifyOriginAsync(Origin, remember: false);
         }
-        if (!ServerReady && IsReady) await DiscoverLaunchersAsync();
+        if (!ServerReady && IsReady)
+        {
+            await DiscoverLaunchersAsync();
+            await CheckScheduledUpdatesAsync();
+        }
     }
 
     private async Task<bool> HasSavedSessionAsync()
@@ -2217,7 +2216,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
             { return T("Мод MediaChat недоступен на сервере.", "MediaChat mod is not available on the server."); }
             if (pack.mods.Length == 0) return T("Мод MediaChat недоступен на сервере.", "MediaChat mod is not available on the server.");
             UpdateRecommendedNeoForge(pack);
-            var relative = Installer.RelativePath(pack.mods[0], true);
+            var relative = "mods/" + Installer.MediaChatFileName(pack.mods[0].version ?? pack.version);
             var details = new StackPanel { Spacing = 6 };
             details.Children.Add(DialogText(T($"Версия {pack.version}", $"Version {pack.version}")));
             var profile = EqualPath(SelectedProfile?.Folder, folder)
@@ -2239,8 +2238,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             details.Children.Add(DialogText(T("Папка инстанса", "Instance folder")));
             details.Children.Add(new LocationLink { Location = folder });
             details.Children.Add(DialogText(T(
-                "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. Будет изменен только файл mods/MediaChat.jar; остальные моды, конфиги и пользовательские файлы не затрагиваются.",
-                "Close the game. Mods run code when Minecraft starts. Continue only if you trust the server. Only mods/MediaChat.jar will be modified; other mods, configs, and user files are untouched.")));
+                "Закройте игру. Моды выполняют код при запуске Minecraft. Продолжайте, только если доверяете серверу. Изменится только мод MediaChat.",
+                "Close the game. Mods run code when Minecraft starts. Continue only if you trust the server. Only the MediaChat mod will change.")));
             var title = mediaChatInstalled
                 ? T("Обновление мода MediaChat", "Update MediaChat mod")
                 : T("Установка мода MediaChat", "Install MediaChat mod");
@@ -2674,8 +2673,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
 
     private async Task CheckScheduledUpdatesAsync(bool originSwitch = false)
     {
-        if (checkingUpdates || exiting || IsBusy || switchingOrigin && !originSwitch ||
-            !ServerReady || !selfUpdater.HasTrustedKeys) return;
+        if (checkingUpdates || exiting || IsBusy || switchingOrigin && !originSwitch || !selfUpdater.HasTrustedKeys) return;
         checkingUpdates = true;
         try
         {
@@ -2692,7 +2690,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
     {
         var updater = selfUpdater;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(originLifetime.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        timeout.CancelAfter(TimeSpan.FromSeconds(16));
         try
         {
             var (envelope, _) = await updater.FetchAndVerifyAsync(timeout.Token);
