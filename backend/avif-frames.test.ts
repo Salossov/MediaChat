@@ -13,11 +13,10 @@ import {source} from './fixtures/animated-avif'
 const ffmpeg=Bun.which('ffmpeg')
 const missingTools=!ffmpeg||!Bun.which('ffprobe')
 
-async function generateAvif(output:string,size:number,fps:number,frames:number){
-  const result=Bun.spawnSync([ffmpeg!,'-v','error','-f','lavfi','-i',`color=red:s=${size}x${size}:r=${fps}`,
-    '-frames:v',String(frames),'-c:v','libaom-av1','-cpu-used','8','-threads','2','-crf','40',output])
-  if(result.exitCode!==0)throw new Error(new TextDecoder().decode(result.stderr))
-  return Bun.file(output).bytes()
+// The runtime FFmpeg only decodes AVIF. These square samples were prepared with
+// ffmpeg -f lavfi -i color=red:s=SIZExSIZE:r=FPS -frames:v FRAMES -c:v libaom-av1 -cpu-used 8 -threads 2 -crf 40 red-SIZE-FPS-FRAMES.avif
+function redAvif(size:number,fps:number,frames:number){
+  return Bun.file(new URL(`./fixtures/red-${size}-${fps}-${frames}.avif`,import.meta.url)).bytes()
 }
 
 describe('avifFrames',()=>{
@@ -53,44 +52,34 @@ describe('avifFrames',()=>{
   },20_000)
 
   it.skipIf(missingTools)('packs a 512px sticker with 1800 frames at 60 fps for 30 seconds',async()=>{
-    const dir=mkdtempSync(join(tmpdir(),'mediachat-avif-long-'))
-    try{
-      const input=await generateAvif(join(dir,'long.avif'),512,60,STICKER_MAX_FRAMES)
-      const packed=await avifFrames(input,'sticker')
-      expect(packed).not.toBeNull()
-      const data=packed!,frames=data.readUInt16BE(10)
-      const size=stickerFrameSize(512,512,frames)
-      expect(data.subarray(0,4).toString()).toBe('MCAN')
-      expect(frames).toBe(STICKER_MAX_FRAMES)
-      expect(data.readUInt16BE(4)).toBe(size.width)
-      expect(data.readUInt16BE(6)).toBe(size.height)
-      let duration=0
-      for(let index=0;index<frames;index++)duration+=data.readUInt16BE(12+index*2)
-      expect(duration).toBe(30_000)
-    }finally{
-      rmSync(dir,{recursive:true,force:true})
-    }
+    const input=await redAvif(512,60,STICKER_MAX_FRAMES)
+    const packed=await avifFrames(input,'sticker')
+    expect(packed).not.toBeNull()
+    const data=packed!,frames=data.readUInt16BE(10)
+    const size=stickerFrameSize(512,512,frames)
+    expect(data.subarray(0,4).toString()).toBe('MCAN')
+    expect(frames).toBe(STICKER_MAX_FRAMES)
+    expect(data.readUInt16BE(4)).toBe(size.width)
+    expect(data.readUInt16BE(6)).toBe(size.height)
+    let duration=0
+    for(let index=0;index<frames;index++)duration+=data.readUInt16BE(12+index*2)
+    expect(duration).toBe(30_000)
   },60_000)
 
   it.skipIf(missingTools)('rejects stickers beyond playback or source dimensions and retains the emoji frame limit',async()=>{
-    const dir=mkdtempSync(join(tmpdir(),'mediachat-avif-limits-'))
-    try{
-      const cases=[
-        {name:'frame-count',size:16,fps:60,frames:STICKER_MAX_FRAMES+1},
-        {name:'duration',size:16,fps:1,frames:31},
-        {name:'frame-rate',size:16,fps:61,frames:2},
-        {name:'width-and-height',size:514,fps:1,frames:2},
-      ]
-      for(const {name,size,fps,frames} of cases){
-        const input=await generateAvif(join(dir,`${name}.avif`),size,fps,frames)
-        expect(await avifFrames(input,'sticker'),name).toBeNull()
-      }
-      const input=await generateAvif(join(dir,'emoji.avif'),16,6,121)
-      expect(await avifFrames(input,'sticker')).not.toBeNull()
-      expect(await avifFrames(input,'emoji')).toBeNull()
-    }finally{
-      rmSync(dir,{recursive:true,force:true})
+    const cases=[
+      {name:'frame-count',size:16,fps:60,frames:STICKER_MAX_FRAMES+1},
+      {name:'duration',size:16,fps:1,frames:31},
+      {name:'frame-rate',size:16,fps:61,frames:2},
+      {name:'width-and-height',size:514,fps:1,frames:2},
+    ]
+    for(const {name,size,fps,frames} of cases){
+      const input=await redAvif(size,fps,frames)
+      expect(await avifFrames(input,'sticker'),name).toBeNull()
     }
+    const input=await redAvif(16,6,121)
+    expect(await avifFrames(input,'sticker')).not.toBeNull()
+    expect(await avifFrames(input,'emoji')).toBeNull()
   },30_000)
 
   it.skipIf(missingTools)('merges matching auxiliary alpha into MCAN and refuses corrupt or unmatched alpha',async()=>{
@@ -163,33 +152,28 @@ describe('avifFrames',()=>{
 
 describe('animated AVIF sticker pages',()=>{
   it.skipIf(missingTools)('streams full-resolution pages with exact cumulative packet timing',async()=>{
-    const dir=mkdtempSync(join(tmpdir(),'mediachat-avif-pages-'))
-    try{
-      const input=await generateAvif(join(dir,'pages.avif'),512,60,17)
-      let first=0,elapsed=0
-      expect(await generateStickerPages(input,'image/avif',async page=>{
-        const count=Math.min(8,17-first),columns=page.readUInt16BE(8)
-        expect(page.subarray(0,4).toString()).toBe('MCP1')
-        expect([page.readUInt16BE(4),page.readUInt16BE(6),page.readUInt16BE(10),page.readUInt16BE(12),page.readUInt16BE(14)])
-          .toEqual([512,512,count,first,17])
-        const atlas=await sharp(page.subarray(16+count*2)).raw().toBuffer({resolveWithObject:true})
-        expect(atlas.info).toMatchObject({width:512*columns,height:512*Math.ceil(count/columns),channels:4})
-        expect(atlas.data[0]).toBeGreaterThan(240)
-        expect(atlas.data[3]).toBe(255)
-        for(let index=0;index<count;index++){
-          elapsed+=page.readUInt16BE(16+index*2)
-          expect(elapsed).toBe(Math.round((first+index+1)*1000/60))
-        }
-        first+=count
-      })).toBe(true)
-      expect(first).toBe(17)
+    const input=await redAvif(512,60,17)
+    let first=0,elapsed=0
+    expect(await generateStickerPages(input,'image/avif',async page=>{
+      const count=Math.min(8,17-first),columns=page.readUInt16BE(8)
+      expect(page.subarray(0,4).toString()).toBe('MCP1')
+      expect([page.readUInt16BE(4),page.readUInt16BE(6),page.readUInt16BE(10),page.readUInt16BE(12),page.readUInt16BE(14)])
+        .toEqual([512,512,count,first,17])
+      const atlas=await sharp(page.subarray(16+count*2)).raw().toBuffer({resolveWithObject:true})
+      expect(atlas.info).toMatchObject({width:512*columns,height:512*Math.ceil(count/columns),channels:4})
+      expect(atlas.data[0]).toBeGreaterThan(240)
+      expect(atlas.data[3]).toBe(255)
+      for(let index=0;index<count;index++){
+        elapsed+=page.readUInt16BE(16+index*2)
+        expect(elapsed).toBe(Math.round((first+index+1)*1000/60))
+      }
+      first+=count
+    })).toBe(true)
+    expect(first).toBe(17)
 
-      let emitted=0
-      expect(await generateStickerPages(input,'image/avif',async()=>{emitted++;throw new Error('Disconnected')})).toBe(false)
-      expect(emitted).toBe(1)
-    }finally{
-      rmSync(dir,{recursive:true,force:true})
-    }
+    let emitted=0
+    expect(await generateStickerPages(input,'image/avif',async()=>{emitted++;throw new Error('Disconnected')})).toBe(false)
+    expect(emitted).toBe(1)
   },20_000)
 
   it.skipIf(missingTools)('merges AVIF auxiliary alpha and rejects mismatched timing before emitting',async()=>{
