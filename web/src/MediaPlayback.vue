@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { AudioLines, Expand, Minimize, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-vue-next'
 import { playbackTime } from './mediaViewer'
+import { vPlayerVolume } from './playerVolume'
 import { useSite } from './store'
 
 const props = defineProps<{ src: string; video: boolean; name: string; poster?: string }>()
@@ -88,14 +89,14 @@ function keyboard(event: KeyboardEvent) {
   <div ref="panel" class="media-playback" :class="video ? 'is-video' : 'is-audio'"
     tabindex="0" role="group" :aria-label="name" @keydown="keyboard">
     <div v-if="video" class="media-screen">
-      <video ref="media" :src="src" :poster="poster" playsinline preload="metadata"
+      <video v-player-volume ref="media" :src="src" :poster="poster" playsinline preload="metadata"
         @click="togglePlayback" @loadedmetadata="sync" @durationchange="sync" @timeupdate="sync" @play="sync" @pause="sync" @ended="sync" @volumechange="sync" @error="emit('failure')" />
       <button v-if="!playing" type="button" class="media-center-play" :aria-label="t('Воспроизвести', 'Play')" @click="togglePlayback">
         <Play :size="26" fill="currentColor" />
       </button>
     </div>
     <div v-else class="audio-screen" aria-hidden="true"><AudioLines :size="56" :stroke-width="1.3" /></div>
-    <audio v-if="!video" ref="media" :src="src" preload="metadata"
+    <audio v-if="!video" v-player-volume ref="media" :src="src" preload="metadata"
       @loadedmetadata="sync" @durationchange="sync" @timeupdate="sync" @play="sync" @pause="sync" @ended="sync" @volumechange="sync" @error="emit('failure')" />
 
     <div class="media-controls">

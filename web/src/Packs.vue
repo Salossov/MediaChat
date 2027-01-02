@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { EMOTE_LIMITS } from './mediaDimensions'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   ArrowDown,
@@ -156,10 +157,10 @@ const selectedFileUrl = computed(() => selectedFile.value ? siteUrl(selectedFile
 const kindLabel = computed(() => active.value?.kind === 'emoji' ? 'Эмодзи' : 'Стикеры')
 const sizeHint = computed(() => kind.value === 'emoji'
   ? 'PNG, APNG, WebP или AVIF до 16 МиБ, размер до 128×128 px.'
-  : 'PNG, APNG, WebP или AVIF до 16 МиБ, размер до 512×512 px.')
+  : 'PNG, APNG, WebP или AVIF до 64 МиБ после сжатия, до 512×512 px, 30 с и 60 кадр/с.')
 const driveAccept = computed(() => ({
   mimes: ['image/png', 'image/apng', 'image/webp', 'image/avif'],
-  maxBytes: 16 * 1024 ** 2,
+  maxBytes: EMOTE_LIMITS[kind.value].maxMiB * 1024 ** 2,
   hint: sizeHint.value
 }))
 

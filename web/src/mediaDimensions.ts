@@ -2,12 +2,10 @@ export type EmoteKind = 'sticker' | 'emoji'
 export type AspectPreset = 'source' | '16:9' | '1:1' | '4:3' | '16:10'
 
 export const ASPECT_PRESETS: readonly AspectPreset[] = ['source', '16:9', '1:1', '4:3', '16:10']
-export const MAX_ANIM_FRAMES = 120
-export const MAX_PIXELS = 16_777_216
 
-export const EMOTE_LIMITS: Record<EmoteKind, { min: number, max: number, defaultSize: number, presets: readonly number[] }> = {
-  sticker: { min: 1, max: 512, defaultSize: 256, presets: [128, 256, 512] },
-  emoji: { min: 1, max: 128, defaultSize: 96, presets: [64, 96, 128] },
+export const EMOTE_LIMITS: Record<EmoteKind, { min: number, max: number, defaultSize: number, presets: readonly number[], seconds: number, fps: number, maxMiB: number }> = {
+  sticker: { min: 1, max: 512, defaultSize: 256, presets: [128, 256, 512], seconds: 30, fps: 60, maxMiB: 64 },
+  emoji: { min: 1, max: 128, defaultSize: 96, presets: [64, 96, 128], seconds: 5, fps: 24, maxMiB: 16 },
 }
 
 export function clampInt(value: number, min: number, max: number): number {
@@ -151,11 +149,9 @@ export function validateDimensions(
   if (width > max || height > max) {
     return { valid: false, error: `Для ${label} допустим размер до ${max} × ${max} px.` }
   }
-  if (frameCount > MAX_ANIM_FRAMES) {
-    return { valid: false, error: `Слишком много кадров (${frameCount}). Максимум для наборов — ${MAX_ANIM_FRAMES}.` }
-  }
-  if (frameCount * width * height > MAX_PIXELS) {
-    return { valid: false, error: 'Уменьшите размер, частоту или длительность. Превышен лимит 16 Мп на все кадры.' }
+  const maxFrames = EMOTE_LIMITS[kind].seconds * EMOTE_LIMITS[kind].fps
+  if (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > maxFrames) {
+    return { valid: false, error: `Для ${label} допустимо от 1 до ${maxFrames} кадров.` }
   }
   return { valid: true }
 }

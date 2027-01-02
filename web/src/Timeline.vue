@@ -4,6 +4,7 @@ import { Play, Pause, ChevronLeft, ChevronRight, ArrowLeftToLine, ArrowRightToLi
 import type { ThumbData } from './media'
 
 const props = defineProps<{
+  maxClip: number
   duration: number
   start: number
   seconds: number
@@ -34,7 +35,6 @@ const trackRef = ref<HTMLElement>()
 const stripCanvas = ref<HTMLCanvasElement>()
 const drawnCount = ref(0)
 
-const MAX_CLIP = 5
 const MIN_CLIP = 0.1
 
 const round2 = (v: number) => Math.round(v * 100) / 100
@@ -42,10 +42,10 @@ const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v
 
 const end = computed(() => round2(clamp(props.start + props.seconds, props.start, props.duration)))
 const maxStart = computed(() => Math.max(0, Math.floor((props.duration - MIN_CLIP) * 100) / 100))
-const minAnimatedStart = computed(() => Math.max(0, round2(end.value - MAX_CLIP)))
+const minAnimatedStart = computed(() => Math.max(0, round2(end.value - props.maxClip)))
 const maxAnimatedStart = computed(() => Math.min(maxStart.value, Math.max(0, round2(end.value - MIN_CLIP))))
 const minEnd = computed(() => round2(Math.min(props.duration, props.start + MIN_CLIP)))
-const maxEnd = computed(() => round2(Math.min(props.duration, props.start + MAX_CLIP)))
+const maxEnd = computed(() => round2(Math.min(props.duration, props.start + props.maxClip)))
 const stepSize = computed(() => {
   const base = props.animated ? props.fps : Math.min(60, Math.max(6, props.sourceFps || 24))
   return Math.max(0.01, Math.round((1 / base) * 1000) / 1000)
@@ -162,16 +162,16 @@ function applyDrag(clientX: number, final: boolean) {
       return
     }
     const maxAllowedStart = Math.max(0, round2(fixedEnd - MIN_CLIP))
-    const minAllowedStart = Math.max(0, round2(fixedEnd - MAX_CLIP))
+    const minAllowedStart = Math.max(0, round2(fixedEnd - props.maxClip))
     const s = round2(clamp(raw, minAllowedStart, Math.min(maxStart.value, maxAllowedStart)))
-    const len = round2(clamp(fixedEnd - s, MIN_CLIP, Math.min(MAX_CLIP, props.duration - s)))
+    const len = round2(clamp(fixedEnd - s, MIN_CLIP, Math.min(props.maxClip, props.duration - s)))
     emit('trimChange', s, len, s, final)
     return
   }
   if (dragMode === 'end') {
     const raw = timeFromClientX(clientX)
     const e = round2(clamp(raw, minEnd.value, maxEnd.value))
-    const len = round2(clamp(e - props.start, MIN_CLIP, Math.min(MAX_CLIP, props.duration - props.start)))
+    const len = round2(clamp(e - props.start, MIN_CLIP, Math.min(props.maxClip, props.duration - props.start)))
     emit('trimChange', props.start, len, round2(props.start + len), final)
     return
   }
@@ -232,7 +232,7 @@ function onStartKey(e: KeyboardEvent) {
   }
   const fixed = end.value
   const s = round2(clamp(next, minAnimatedStart.value, maxAnimatedStart.value))
-  const len = round2(clamp(fixed - s, MIN_CLIP, Math.min(MAX_CLIP, props.duration - s)))
+  const len = round2(clamp(fixed - s, MIN_CLIP, Math.min(props.maxClip, props.duration - s)))
   emit('trimChange', s, len, s, true)
 }
 
@@ -247,7 +247,7 @@ function onEndKey(e: KeyboardEvent) {
   else return
   e.preventDefault()
   const eVal = round2(clamp(next, minEnd.value, maxEnd.value))
-  const len = round2(clamp(eVal - props.start, MIN_CLIP, Math.min(MAX_CLIP, props.duration - props.start)))
+  const len = round2(clamp(eVal - props.start, MIN_CLIP, Math.min(props.maxClip, props.duration - props.start)))
   emit('trimChange', props.start, len, round2(props.start + len), true)
 }
 
@@ -459,6 +459,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <small v-if="truncated" class="tl-note">Доступны первые 300 кадров или 30 секунд анимации.</small>
+    <small v-if="truncated" class="tl-note">Доступны первые 1800 кадров или 30 секунд анимации.</small>
   </section>
 </template>

@@ -26,6 +26,7 @@ public final class ChatImageCacheTest {
         testCacheControlParsing();
         testByteCacheLruAndBounds();
         testNoStoreNeverPersisted();
+        testStickerPartsSurviveRestart();
         testOriginAndSessionIsolation();
         testDiskEvictionAndByteBound();
         testCorruptionDetectionAndPurge();
@@ -139,6 +140,35 @@ public final class ChatImageCacheTest {
             assertFalse(cache.store("https://a.example", "tokA", "media:1", "frames=0", payload, headers, 2_000L),
                     "subsequent no-store purges");
             assertEquals(0, cache.stats().entries(), "prior entry removed on no-store");
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    private static void testStickerPartsSurviveRestart() throws Exception {
+        Path dir = Files.createTempDirectory("mediachat-sticker-cache-");
+        try {
+            String origin = "https://one.example", token = "test-session", key = "pack:id:revision";
+            var headers = new ChatMediaDiskCache.ResponseHeaders(
+                    "\"sticker-v1-file-source\"", null, "private, max-age=300, must-revalidate",
+                    "application/octet-stream", "X-MediaChat-Frames");
+            ChatMediaDiskCache cache = new ChatMediaDiskCache(dir);
+            byte[] original = new byte[5 * 1024 * 1024];
+            String variant = "frames=original&stickerPart=source";
+            long now = System.currentTimeMillis();
+            assertTrue(cache.store(origin, token, key, variant, original, headers, now), "large sticker stored");
+            assertTrue(cache.store(origin, token, key, "frames=1&stickerPart=8", new byte[]{8}, headers, now),
+                    "page stored separately");
+            cache = new ChatMediaDiskCache(dir);
+            cache.initializeAndSweepStaleAuth(origin, token);
+            assertEquals(original.length, cache.lookup(origin, token, key, variant, now + 1000).bytes().length,
+                    "same-session restart reuses the original");
+            assertEquals(1, cache.lookup(origin, token, key, "frames=1&stickerPart=8", now + 1000).bytes().length,
+                    "page remains isolated");
+            assertEquals(ChatMediaDiskCache.LookupStatus.MISS, cache.lookup(origin, token, "pack:id:new", variant, now + 1000).status(),
+                    "new revision misses");
+            assertEquals(ChatMediaDiskCache.LookupStatus.REVALIDATE, cache.lookup(origin, token, key, variant, now + 301000).status(),
+                    "stale sticker needs an authenticated conditional GET");
         } finally {
             deleteTree(dir);
         }

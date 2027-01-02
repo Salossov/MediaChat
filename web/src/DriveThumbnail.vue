@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed,ref,watch} from 'vue'
+import {computed,ref,watch,onMounted,onUnmounted} from 'vue'
 import {File as FileIcon,Film,Folder,Image as ImageIcon,Music} from 'lucide-vue-next'
 import {siteUrl} from './api'
 
@@ -10,10 +10,17 @@ const props=withDefaults(defineProps<{
   active?:boolean
 }>(),{size:21})
 const source=computed(()=>props.url?siteUrl(props.url):undefined)
+const revision=ref(0)
+function refreshPreview(event:Event){
+  if((event as CustomEvent<string>).detail===source.value)revision.value++
+}
+onMounted(()=>window.addEventListener('mediachat-preview',refreshPreview))
+onUnmounted(()=>window.removeEventListener('mediachat-preview',refreshPreview))
 const poster=computed(()=>{
   if(!source.value||!['image','video'].includes(props.kind))return
   const url=new URL(source.value)
   url.searchParams.set('preview','1')
+  if(revision.value)url.searchParams.set('revision',String(revision.value))
   return url.href
 })
 const icons={folder:Folder,image:ImageIcon,video:Film,audio:Music}

@@ -36,9 +36,9 @@ import java.util.regex.Pattern;
  */
 final class ChatMediaDiskCache {
     static final int FORMAT_VERSION = 1;
-    static final long DEFAULT_MAX_DISK_BYTES = 64L * 1024 * 1024;
+    static final long DEFAULT_MAX_DISK_BYTES = 512L * 1024 * 1024;
     static final int DEFAULT_MAX_ENTRIES = 512;
-    static final int DEFAULT_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+    static final int DEFAULT_MAX_ENTRY_BYTES = 10 * 1024 * 1024;
     static final long DEFAULT_MAX_TTL_MS = 7L * 24 * 60 * 60 * 1000;
 
     private static final int MAX_META_BYTES = 16 * 1024;

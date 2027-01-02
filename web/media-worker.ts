@@ -1,5 +1,6 @@
 type MediaInfo = import('./src/media').Media
 type Conversion = import('./src/media').Options
+type EstimateRequest = Extract<import('./src/media').Request,{estimate:Conversion}>
 type Packet = import('./src/media').Request | import('./src/render').RenderRequest
 type Bytes = Uint8Array<ArrayBuffer>
 type FFmpeg = {
@@ -8,6 +9,11 @@ type FFmpeg = {
     unlink(path:string):void
     writeFile(path:string,bytes:Bytes):void
     readFile(path:string):Bytes
+    filesystems:{WORKERFS:unknown}
+    mkdir(path:string):void
+    rmdir(path:string):void
+    mount(type:unknown,options:{blobs:{name:string,data:Blob}[]},mountpoint:string):void
+    unmount(path:string):void
   }
   setThreads(n:number):void
   reset():void
@@ -20,13 +26,21 @@ declare const ffData:string,avData:string
 declare function createFFmpegCore(config:{mainScriptUrlOrBlob:string}):Promise<FFmpeg>
 declare function Module(config:{wasmBinary:Bytes,locateFile:(name:string)=>string}):Promise<AvifEncoder>
 
-const MAX_PLAY_FRAMES = 60
+const MiB = 1024 * 1024
+const MAX_STICKER_SECONDS = 30
+const MAX_STICKER_FPS = 60
+const MAX_STICKER_FRAMES = MAX_STICKER_SECONDS * MAX_STICKER_FPS
+const MAX_OUTPUT_BYTES = 64 * MiB
+const OUTPUT_LIMIT_ERROR = 'Размер сжатого файла превышает 64 МиБ. Снизьте качество, размер, частоту или длительность.'
+const MAX_BATCH_BYTES = 16 * MiB
+const MAX_PLAY_FRAMES = 240
 const MAX_PLAY_BYTES = 12 * 1024 * 1024
 
 let ff:FFmpeg, avif:AvifEncoder, source:ImageDecoder|ImageBitmap|undefined, info:MediaInfo|undefined
 let busy = false
 let pendingFile:File|undefined
 let pendingEncode:Conversion|undefined
+let pendingEstimate:EstimateRequest|undefined
 let pendingPreview:{previewAt:number,reqId?:number}|undefined
 let pendingPlay:{start:number,seconds:number,fps:number,token:number}|undefined
 let pendingStrip:{count:number,width:number,height:number,token:number,resumeFrom?:number}|undefined
@@ -43,7 +57,6 @@ const unpack = async (encoded:string) => {
 }
 async function engine(){
   if(!ff) {
-    say('Запуск локального кодека')
     const wasmURL=URL.createObjectURL(new Blob([await unpack(ffData)],{type:'application/wasm'}))
     try { ff=await createFFmpegCore({mainScriptUrlOrBlob:'#'+btoa(JSON.stringify({wasmURL}))}) }
     finally { URL.revokeObjectURL(wasmURL) }
@@ -60,6 +73,7 @@ function closeSource(){
     source=undefined
   }
   info=undefined
+  remove('input')
 }
 async function run(args:string[],output:string,probe=false,keepOutput=false){
   await engine()
@@ -126,8 +140,7 @@ function videoTransform(w:number,h:number,tw:number,th:number,fill:boolean,tf:Tr
   const {zoom,panX,panY,rotation,flip}=tf
   const factor=(fill?Math.max(tw/w,th/h):Math.min(tw/w,th/h))*zoom
   const swap=rotation===90||rotation===270
-  const dw0=Math.round(w*factor),dh0=Math.round(h*factor)
-  if(dw0<=0||dh0<=0)return null
+  const dw0=Math.max(1,Math.round(w*factor)),dh0=Math.max(1,Math.round(h*factor))
   const rw=swap?h:w,rh=swap?w:h
   const dw=swap?dh0:dw0,dh=swap?dw0:dh0
   const left=tw*(0.5+panX)-dw/2,top=th*(0.5+panY)-dh/2
@@ -188,7 +201,7 @@ async function inspect(file:File):Promise<MediaInfo>{
   const mime=magic.startsWith('\x89PNG')?'image/png':magic.startsWith('RIFF')&&magic.slice(8,12)==='WEBP'?'image/webp':
     magic.slice(4,8)==='ftyp'&&/avi[fs]/.test(magic)?'image/avif':
     header[0]===255&&header[1]===216?'image/jpeg':''
-  const bytes=new Uint8Array(await file.arrayBuffer())
+  if(file.size>64*MiB)throw Error('Выберите файл до 64 МиБ.')
   if(mime){
     if(!self.ImageDecoder || !await ImageDecoder.isTypeSupported(mime)){
       if(mime!=='image/jpeg')throw Error('Для этого изображения нужен браузер с ImageDecoder. Откройте сайт в актуальном Chrome или Edge.')
@@ -196,30 +209,36 @@ async function inspect(file:File):Promise<MediaInfo>{
       checkSize(source.width,source.height)
       return {width:source.width,height:source.height,duration:0}
     }
-    source=new ImageDecoder({type:mime,data:bytes})
+    source=new ImageDecoder({type:mime,data:new Uint8Array(await file.arrayBuffer())})
     await source.tracks.ready
     const {image}=await source.decode({frameIndex:0})
     const {displayWidth:width,displayHeight:height}=image
-    checkSize(width,height)
+    const firstDuration=(image.duration||100000)/1e6
     image.close()
+    checkSize(width,height)
     const count=source.tracks.selectedTrack!.frameCount
     const ends:number[]=[]
+    let truncated=false
     if(count>1){
       let time=0
-      for(let i=0;i<Math.min(count,300)&&time<30;i++){
-        const {image}=await source.decode({frameIndex:i})
-        time+=(image.duration||100000)/1e6
-        image.close()
-        ends.push(time)
+      for(let i=0;i<Math.min(count,MAX_STICKER_FRAMES)&&time<MAX_STICKER_SECONDS;i++){
+        if(i>0){
+          const {image}=await source.decode({frameIndex:i})
+          const duration=(image.duration||100000)/1e6
+          time=image.timestamp>0?image.timestamp/1e6+duration:time+duration
+          image.close()
+        }else time=firstDuration
+        ends.push(Math.min(time,MAX_STICKER_SECONDS))
       }
+      truncated=ends.length<count||time>MAX_STICKER_SECONDS+0.000001
     }
-    const duration=ends.at(-1)||0
+    const duration=Math.round((ends.at(-1)||0)*1000)/1000
     const sourceFps=duration>0&&ends.length>1?Math.max(1,Math.min(60,Math.round((ends.length/duration)*100)/100)):undefined
-    return {width,height,duration,ends,truncated:count>1&&ends.length<count,sourceFps}
+    return {width,height,duration,ends,truncated,sourceFps}
   }
   if(!/\.(mp4|mkv|avi)$/i.test(file.name))throw Error('Выберите PNG, JPEG, WebP, AVIF или видео MP4, MKV, AVI.')
   await engine()
-  ff.FS.writeFile('input',bytes)
+  ff.FS.writeFile('input',new Uint8Array(await file.arrayBuffer()))
   const json=await run(['-protocol_whitelist','file','-select_streams','v:0','-show_entries',
     'stream=codec_name,width,height,duration,avg_frame_rate,r_frame_rate:format=format_name,duration','-of','json','-o','meta.json','input'],'meta.json',true)
   const {streams,format}=JSON.parse(new TextDecoder().decode(json))
@@ -235,97 +254,383 @@ function clampPreviewStart(start:number){
   const safeMax=info.duration>0.06?info.duration-0.04:0
   return Math.max(0,Math.min(safeMax,start))
 }
-async function frames(options:Omit<Conversion,'quality'|'format'|'seconds'|'fps'> & {seconds?:number,fps?:number}){
+type FrameOptions=Pick<Conversion,'size'|'width'|'height'|'fill'|'start'|'animated'|'zoom'|'panX'|'panY'|'rotation'|'flip'|'kind'>
+  & Partial<Pick<Conversion,'seconds'|'fps'>>
+function framePlan(options:FrameOptions){
   if(!info)throw Error('Исходник не загружен.')
-  const {size:n,width,height,fill,start,seconds=0,fps=1,animated}=options
+  const {size:n,width,height,start,seconds=0,fps=1,animated}=options
   const tw=Math.round(width||n),th=Math.round(height||n)
-  if(!Number.isInteger(tw)||!Number.isInteger(th)||tw<1||th<1||tw>512||th>512)
-    throw Error('Укажите размеры от 1 до 512 пикселей.')
-  const tf=normalizeTransform(options)
+  const emoji=options.kind==='emoji'
+  const maxSide=emoji?128:512
+  const maxSeconds=emoji?5:MAX_STICKER_SECONDS
+  const maxFps=emoji?24:MAX_STICKER_FPS
+  const maxFrames=emoji?120:MAX_STICKER_FRAMES
+  if(!Number.isInteger(tw)||!Number.isInteger(th)||tw<1||th<1||tw>maxSide||th>maxSide)
+    throw Error('Укажите размеры от 1 до '+maxSide+' пикселей.')
+  if(!Number.isFinite(start)||start<0)throw Error('Укажите время начала фрагмента.')
+  if(animated&&(!Number.isFinite(seconds)||seconds<=0||seconds>maxSeconds||!Number.isInteger(fps)||fps<1||fps>maxFps))
+    throw Error('Длительность анимации до '+maxSeconds+' с, частота от 1 до '+maxFps+' к/с.')
   const count=animated?Math.max(1,Math.round(seconds*fps)):1
-  if(animated&&count>120)throw Error('Слишком много кадров. Максимум для наборов — 120.')
-  if(count*tw*th*4>64*1024*1024)throw Error('Слишком много кадров. Уменьшите размер, длительность или частоту.')
-  if(info.video){
-    const prefix=animated?'fps='+fps+',':''
-    if(tf.identity){
-      const resize=fill?'scale='+tw+':'+th+':force_original_aspect_ratio=increase,crop='+tw+':'+th:
+  if(count>maxFrames)throw Error('Слишком много кадров. Максимум '+maxFrames+'.')
+  return {tw,th,count,fps:animated?fps:1,start}
+}
+type FramePlan=ReturnType<typeof framePlan>
+type EstimateRange={first:number,length:number}
+function frameAt(ends:number[]|undefined,time:number){
+  if(!ends?.length)return 0
+  let low=0,high=ends.length-1
+  while(low<high){
+    const middle=(low+high)>>>1
+    if(ends[middle]>time+1e-9)high=middle
+    else low=middle+1
+  }
+  return low
+}
+async function* frameBatches(options:FrameOptions,plan:FramePlan,sample?:EstimateRange){
+  const media=info
+  if(!media)throw Error('Исходник не загружен.')
+  const {tw,th,fps,start}=plan
+  const {fill,animated}=options
+  const {first,length}=sample??{first:0,length:plan.count}
+  const tf=normalizeTransform(options)
+  const stride=tw*th*4
+  const batchSize=Math.min(120,Math.floor(MAX_BATCH_BYTES/stride))
+  const checkEstimate=()=>{
+    if(sample&&(pendingFile||pendingEncode||pendingPreview||pendingPlay||pendingEstimate))
+      throw Error('Расчет размера прерван.')
+  }
+  checkEstimate()
+  if(media.video){
+    const scale=fill?Math.max(tw/media.width,th/media.height):Math.min(tw/media.width,th/media.height)
+    const scaledSide=Math.max(media.width,media.height)*scale
+    const resize=tf.identity&&scaledSide<=8192&&Math.min(media.width,media.height)*scale>=1
+      ?fill?'scale='+tw+':'+th+':force_original_aspect_ratio=increase,crop='+tw+':'+th+',format=rgba':
         'scale='+tw+':'+th+':force_original_aspect_ratio=decrease,format=rgba,pad='+tw+':'+th+':(ow-iw)/2:(oh-ih)/2:color=black@0'
-      return run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
-        '-vf',prefix+resize+',format=rgba','-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
+      :videoTransform(media.width,media.height,tw,th,fill,tf)
+    for(let offset=first;offset<first+length;offset+=batchSize){
+      checkEstimate()
+      const count=Math.min(batchSize,first+length-offset)
+      const warmup=animated?Math.min(offset,Math.ceil(fps/4)):0
+      const time=start+(offset-warmup)/fps
+      const prefix=animated?'fps='+fps+':start_time=0:eof_action=pass,':''
+      const trim=warmup?'trim=start_frame='+warmup+',':''
+      const filter=prefix+trim+(resize||'scale=1:1,format=gray')
+      const raw=await run(['-protocol_whitelist','file','-threads','1','-ss',String(time),'-i','input','-map','0:v:0','-an','-sn',
+        '-vf',filter,'-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
+      yield resize?raw:new Uint8Array(raw.length*stride)
+      if(raw.length<(resize?stride:1)*count)break
     }
-    const vf=videoTransform(info.width,info.height,tw,th,fill,tf)
-    if(!vf){
-      const probe=await run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
-        '-vf',prefix+'scale=1:1,format=gray','-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
-      return new Uint8Array(probe.length*tw*th*4)
-    }
-    return run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
-      '-vf',prefix+vf,'-frames:v',String(count),'-threads','1','-f','rawvideo','frames'],'frames')
+    return
   }
   const src=source
   if(!src)throw Error('Исходник не загружен.')
   const ctx=new OffscreenCanvas(tw,th).getContext('2d',{willReadFrequently:true})!
-  const data=new Uint8Array(count*tw*th*4)
   let last=-1
-  for(let i=0;i<count;i++){
-    const frame=info.ends?.length?info.ends.findIndex(t=>t>start+i/fps):0
-    const idx=frame<0?info.ends!.length-1:frame
-    if(last!==idx){
-      const image:VideoFrame|ImageBitmap='decode' in src?(await src.decode({frameIndex:idx})).image:src
-      paint(ctx,image,fill,tf)
-      if(image!==src)image.close()
-      last=idx
+  let pixels:Uint8ClampedArray|undefined
+  for(let offset=first;offset<first+length;offset+=batchSize){
+    checkEstimate()
+    const count=Math.min(batchSize,first+length-offset)
+    const data=new Uint8Array(count*stride)
+    for(let i=0;i<count;i++){
+      // Границы кадров APNG и WebP округлены до миллисекунд.
+      const idx=frameAt(media.ends,start+(offset+i)/fps+(animated?0.0005:0))
+      if(last!==idx||!pixels){
+        const image:VideoFrame|ImageBitmap='decode' in src?(await src.decode({frameIndex:idx})).image:src
+        try{paint(ctx,image,fill,tf)}
+        finally{if(image!==src)image.close()}
+        pixels=ctx.getImageData(0,0,tw,th).data
+        last=idx
+      }
+      data.set(pixels,i*stride)
     }
-    data.set(ctx.getImageData(0,0,tw,th).data,i*tw*th*4)
+    yield data
   }
-  return data
 }
-async function encodeAV1(data:Bytes,tw:number,th:number,fps:number,quality:number){
+async function frames(options:FrameOptions){
+  const batch=await frameBatches(options,framePlan(options)).next()
+  if(!batch.value)throw Error('В этом фрагменте нет доступных кадров.')
+  return batch.value
+}
+function outputLimit(size:number){
+  if(size>MAX_OUTPUT_BYTES)throw Error(OUTPUT_LIMIT_ERROR)
+}
+function imageChunks(bytes:Bytes,container:'PNG'|'WEBP'){
+  const png=container==='PNG'
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  const chunks:{type:string,data:Bytes,whole:Bytes}[]=[]
+  for(let offset=png?8:12;offset+8<=bytes.length;){
+    const typeOffset=offset+(png?4:0)
+    const type=String.fromCharCode(...bytes.subarray(typeOffset,typeOffset+4))
+    const size=view.getUint32(offset+(png?0:4),!png)
+    const end=offset+8+size+(png?4:size%2)
+    if(end>bytes.length)throw Error('Повреждены данные '+container+'.')
+    chunks.push({type,data:bytes.subarray(offset+8,offset+8+size),whole:bytes.subarray(offset,end)})
+    offset=end
+  }
+  return chunks
+}
+const crcTable=Uint32Array.from({length:256},(_,value)=>{
+  for(let i=0;i<8;i++)value=value&1?(value>>>1)^0xedb88320:value>>>1
+  return value
+})
+function pngChunk(type:string,data:Bytes,sequence?:number){
+  const prefix=sequence===undefined?0:4
+  const chunk=new Uint8Array(12+prefix+data.length)
+  const view=new DataView(chunk.buffer)
+  view.setUint32(0,prefix+data.length)
+  for(let i=0;i<4;i++)chunk[4+i]=type.charCodeAt(i)
+  if(sequence!==undefined)view.setUint32(8,sequence)
+  chunk.set(data,8+prefix)
+  let crc=0xffffffff
+  for(let i=4;i<chunk.length-4;i++)crc=(crc>>>8)^crcTable[(crc^chunk[i])&255]
+  view.setUint32(chunk.length-4,crc^0xffffffff)
+  return chunk
+}
+function animatedPng(tw:number,th:number,fps:number){
+  const parts:Bytes[]=[]
+  const control=new Uint8Array(8)
+  let count=0,sequence=0,size=0
+  const append=(part:Bytes)=>{
+    size+=part.byteLength
+    outputLimit(size)
+    parts.push(part)
+  }
+  const appendFrame=(data:Bytes)=>{
+    const frame=data.slice()
+    const view=new DataView(frame.buffer)
+    view.setUint32(0,sequence++)
+    view.setUint16(20,Math.round((count+1)*1000/fps)-Math.round(count*1000/fps))
+    view.setUint16(22,1000)
+    if(firstInBatch)frame[25]=0
+    count++
+    append(pngChunk('fcTL',frame))
+  }
+  let firstInBatch=false
+  return {
+    add(bytes:Bytes){
+      firstInBatch=true
+      const startCount=count
+      for(const {type,data,whole} of imageChunks(bytes,'PNG')){
+        if(type==='IHDR'&&startCount===0){
+          append(bytes.subarray(0,8))
+          append(whole)
+          append(pngChunk('acTL',control))
+        }else if(type==='fcTL')appendFrame(data)
+        else if(type==='IDAT'){
+          if(firstInBatch&&count===startCount){
+            const frame=new Uint8Array(26)
+            const view=new DataView(frame.buffer)
+            view.setUint32(4,tw)
+            view.setUint32(8,th)
+            appendFrame(frame)
+          }
+          append(startCount===0?whole:pngChunk('fdAT',data,sequence++))
+          firstInBatch=false
+        }else if(type==='fdAT')append(pngChunk('fdAT',data.subarray(4),sequence++))
+        else if(startCount===0&&count===0&&type!=='acTL'&&type!=='IEND')append(whole)
+      }
+    },
+    finish(){
+      new DataView(control.buffer).setUint32(0,count)
+      parts[2]=pngChunk('acTL',control)
+      append(pngChunk('IEND',new Uint8Array(0)))
+      return new Blob(parts,{type:'image/apng'})
+    }
+  }
+}
+function write24(bytes:Bytes,offset:number,value:number){
+  bytes[offset]=value
+  bytes[offset+1]=value>>>8
+  bytes[offset+2]=value>>>16
+}
+function read24(bytes:Bytes,offset:number){
+  return bytes[offset]|(bytes[offset+1]<<8)|(bytes[offset+2]<<16)
+}
+function webpHeader(type:string,size:number){
+  const header=new Uint8Array(8)
+  for(let i=0;i<4;i++)header[i]=type.charCodeAt(i)
+  new DataView(header.buffer).setUint32(4,size,true)
+  return header
+}
+function animatedWebp(tw:number,th:number,fps:number){
+  const parts:Bytes[]=[]
+  let size=44,offset=0,alpha=false
+  const at=(frame:number)=>Math.round(frame*1000/fps)
+  const append=(...chunks:Bytes[])=>{
+    for(const chunk of chunks){
+      size+=chunk.byteLength
+      outputLimit(size)
+      parts.push(chunk)
+    }
+  }
+  function stillChunks(bytes:Bytes){
+    const chunks=imageChunks(bytes,'WEBP').filter(({type})=>type==='VP8 '||type==='VP8L'||type==='ALPH')
+    alpha||=chunks.some(({type,data})=>type==='ALPH'||(type==='VP8L'&&(data[4]&16)!==0))
+    return chunks.map(({whole})=>whole)
+  }
+  function appendStill(chunks:Bytes[],duration:number,dispose=0){
+    const header=new Uint8Array(16)
+    write24(header,6,tw-1);write24(header,9,th-1);write24(header,12,duration)
+    header[15]=2|dispose
+    append(webpHeader('ANMF',16+chunks.reduce((total,part)=>total+part.length,0)),header,...chunks)
+  }
+  return {
+    async add(bytes:Bytes,count:number,firstFrame:()=>Promise<Bytes>){
+      const chunks=imageChunks(bytes,'WEBP')
+      alpha||=chunks.some(({type,data})=>type==='VP8X'&&(data[0]&16)!==0)
+      const frames=chunks.filter(({type})=>type==='ANMF')
+      if(!frames.length){
+        appendStill(stillChunks(bytes),at(offset+count)-at(offset))
+      }else{
+        let time=0,consumed=0
+        for(let i=0;i<frames.length;i++){
+          const {data,whole}=frames[i]
+          time+=read24(data,12)
+          const next=i===frames.length-1?count:Math.min(count-frames.length+i+1,Math.max(consumed+1,Math.round(time*fps/1000)))
+          const duration=at(offset+next)-at(offset+consumed)
+          if(i===0&&(read24(data,0)||read24(data,3)||read24(data,6)!==tw-1||read24(data,9)!==th-1)){
+            appendStill(stillChunks(await firstFrame()),duration,data[15]&1)
+          }else{
+            write24(data,12,duration)
+            if(i===0)data[15]|=2
+            append(whole)
+          }
+          consumed=next
+        }
+      }
+      offset+=count
+    },
+    finish(){
+      const canvas=new Uint8Array(10)
+      canvas[0]=2|(alpha?16:0)
+      write24(canvas,4,tw-1);write24(canvas,7,th-1)
+      return new Blob([webpHeader('RIFF',size-8),new Uint8Array([87,69,66,80]),
+        webpHeader('VP8X',10),canvas,webpHeader('ANIM',6),new Uint8Array(6),...parts],{type:'image/webp'})
+    }
+  }
+}
+function ivfStream(tw:number,th:number,fps:number){
+  const ivf=new Uint8Array(32)
+  ivf.set([68,75,73,70,0,0,32,0,65,86,48,49])
+  const header=new DataView(ivf.buffer)
+  header.setUint16(12,tw,true); header.setUint16(14,th,true)
+  header.setUint32(16,fps,true); header.setUint32(20,1,true)
+  const chunks:Bytes[]=[ivf]
+  let count=0
+  return {
+    add(frame:number,payload:Bytes){
+      const packet=new Uint8Array(12)
+      const view=new DataView(packet.buffer)
+      view.setUint32(0,payload.length,true)
+      view.setUint32(4,frame,true)
+      chunks.push(packet,payload)
+      count++
+    },
+    finish(){
+      header.setUint32(24,count,true)
+      return new Blob(chunks)
+    }
+  }
+}
+async function encodeAlphaFrame(mask:Bytes,tw:number,th:number){
+  // В mdat монохромного AVIF хранится один кадр AV1.
+  const bytes=await encodeAvifImage(mask,tw,th,100,-1,10,0)
+  const view=new DataView(bytes.buffer)
+  for(let offset=0;offset+8<=bytes.length;){
+    const size=view.getUint32(offset)
+    if(size<8||offset+size>bytes.length)break
+    if(view.getUint32(offset+4)===0x6d646174)return bytes.subarray(offset+8,offset+size)
+    offset+=size
+  }
+  throw Error('Не удалось записать альфа-канал AVIF.')
+}
+async function encodeAV1(batches:AsyncIterable<Bytes>,tw:number,th:number,fps:number,quality:number){
   const config:VideoEncoderConfig={codec:'av01.0.04M.08',width:tw,height:th,framerate:fps,hardwareAcceleration:'prefer-software',
     bitrate:Math.max(80000,Math.round(tw*th*fps*(0.1+quality*quality/6800)))}
   if(!self.VideoEncoder||!(await VideoEncoder.isConfigSupported(config)).supported){
     if(tw%2||th%2)throw Error('AV1-анимация требует четных ширины и высоты в этом браузере. Выберите WebP/APNG или четные размеры.')
     throw Error('В браузере нет кодека AV1 для анимации. Выберите WebP или APNG.')
   }
-  const ivf=new Uint8Array(32)
-  ivf.set([68,75,73,70,0,0,32,0,65,86,48,49])
-  const header=new DataView(ivf.buffer)
-  header.setUint16(12,tw,true); header.setUint16(14,th,true)
-  header.setUint32(16,fps,true); header.setUint32(20,1,true)
-  const chunks=[ivf]
-  let failure:DOMException|undefined
-  const encoder=new VideoEncoder({error:e=>failure=e,output:chunk=>{
-    const packet=new Uint8Array(12+chunk.byteLength)
-    const view=new DataView(packet.buffer)
-    view.setUint32(0,chunk.byteLength,true)
-    view.setUint32(4,Math.round(chunk.timestamp*fps/1e6),true)
-    chunk.copyTo(packet.subarray(12)); chunks.push(packet)
+  const color=ivfStream(tw,th,fps)
+  let alpha:ReturnType<typeof ivfStream>|undefined
+  let failure:Error|undefined
+  let resume:(()=>void)|undefined
+  let size=32,count=0
+  const encoder=new VideoEncoder({error:e=>{failure=e;resume?.()},output:chunk=>{
+    if(failure)return
+    size+=12+chunk.byteLength
+    if(size>MAX_OUTPUT_BYTES){
+      failure=Error(OUTPUT_LIMIT_ERROR)
+      return
+    }
+    const packet=new Uint8Array(chunk.byteLength)
+    chunk.copyTo(packet)
+    color.add(Math.round(chunk.timestamp*fps/1e6),packet)
   }})
+  encoder.ondequeue=()=>{resume?.();resume=undefined}
   try{
     encoder.configure(config)
     const stride=tw*th*4
-    for(let i=0;i<data.length/stride;i++){
+    let mask:Bytes|undefined
+    let alphaSample:Bytes|undefined
+    for await(const data of batches)for(let i=0;i<data.length/stride;i++){
       const buf=data.subarray(i*stride,(i+1)*stride)
-      for(let j=0;j<stride;j+=4){
-        const alpha=buf[j+3]/255
-        if(alpha<1){
-          for(let k=0;k<3;k++)buf[j+k]=Math.round(buf[j+k]*alpha+[24,24,40][k]*(1-alpha))
-          buf[j+3]=255
+      if(!mask){
+        for(let j=3;j<stride;j+=4){
+          if(buf[j]===255)continue
+          mask=new Uint8Array(stride).fill(255)
+          alpha=ivfStream(tw,th,fps)
+          size+=32
+          if(count){
+            const opaque=await encodeAlphaFrame(mask,tw,th)
+            for(let k=0;k<count;k++)alpha.add(k,opaque)
+            size+=count*(12+opaque.length)
+          }
+          break
         }
       }
-      const frame=new VideoFrame(buf,{format:'RGBA',codedWidth:tw,codedHeight:th,timestamp:Math.round(i*1e6/fps)})
-      encoder.encode(frame,{keyFrame:i===0})
-      frame.close()
-      if(encoder.encodeQueueSize>5)await encoder.flush()
+      if(mask&&alpha){
+        let changed=false
+        for(let j=0;j<stride;j+=4){
+          const value=buf[j+3]
+          if(mask[j]!==value){
+            mask[j]=mask[j+1]=mask[j+2]=value
+            changed=true
+          }
+        }
+        if(changed||!alphaSample)alphaSample=await encodeAlphaFrame(mask,tw,th)
+        size+=12+alphaSample.length
+        outputLimit(size)
+        alpha.add(count,alphaSample)
+      }
+      const frame=new VideoFrame(buf,{format:'RGBX',codedWidth:tw,codedHeight:th,timestamp:Math.round(count*1e6/fps)})
+      try{encoder.encode(frame,{keyFrame:count===0})}
+      finally{frame.close()}
+      count++
+      if(encoder.encodeQueueSize>5)await new Promise<void>(resolve=>{resume=resolve})
       if(failure)throw failure
     }
     await encoder.flush()
     if(failure)throw failure
   }finally{if(encoder.state!=='closed')encoder.close()}
-  header.setUint32(24,chunks.length-1,true)
   await engine()
-  ff.FS.writeFile('av1.ivf',new Uint8Array(await new Blob(chunks).arrayBuffer()))
-  return run(['-i','av1.ivf','-c:v','copy','-f','avif','out.avif'],'out.avif')
+  const blobs=[{name:'color.ivf',data:color.finish()}]
+  if(alpha)blobs.push({name:'alpha.ivf',data:alpha.finish()})
+  const dir='/sticker-av1'
+  ff.FS.mkdir(dir)
+  try{
+    ff.FS.mount(ff.FS.filesystems.WORKERFS,{blobs},dir)
+    try{
+      const inputs=['-i',dir+'/color.ivf']
+      const maps=['-map','0:v']
+      if(alpha){
+        inputs.push('-i',dir+'/alpha.ivf')
+        maps.push('-map','1:v')
+      }
+      const bytes=await run([...inputs,...maps,'-c:v','copy','-f','avif','out.avif'],'out.avif')
+      return {blob:new Blob([bytes],{type:'image/avif'}),count}
+    }finally{ff.FS.unmount(dir)}
+  }finally{ff.FS.rmdir(dir);remove('out.avif')}
 }
 function numberArg(value:number,min:number,max:number,fallback:number){
   return Number.isFinite(value)?Math.min(max,Math.max(min,value)):fallback
@@ -622,39 +927,76 @@ async function handleProxy(file:File){
     '-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-ar','48000','-movflags','+faststart','-f','mp4','proxy.mp4'],'proxy.mp4')
   postMessage({result:new Blob([bytes],{type:'video/mp4'}),ext:'mp4',count:1})
 }
-async function handleEncode(options:Conversion){
-  const {size:n,width,height,fps,quality,format}=options
-  const tw=Math.round(width||n),th=Math.round(height||n)
-  if(!Number.isInteger(tw)||!Number.isInteger(th)||tw<1||th<1||tw>512||th>512)
-    throw Error('Укажите размеры от 1 до 512 пикселей.')
-  say('Подготовка кадров')
-  const rgba=await frames(options)
-  const count=rgba.length/(4*tw*th)
-  const anim=count>1
-  const ext=format==='png'&&anim?'apng':format
-  say('Кодирование '+ext.toUpperCase())
-  let bytes
-  if(format==='avif'){
-    if(anim)bytes=await encodeAV1(rgba,tw,th,fps,quality)
-    else{
-      avif??=await Module({wasmBinary:await unpack(avData),locateFile:name=>name})
-      const output=avif.encode(rgba,tw,th,{quality,qualityAlpha:-1,denoiseLevel:0,tileColsLog2:0,tileRowsLog2:0,
-        speed:7,subsample:1,chromaDeltaQ:false,sharpness:0,tune:0,enableSharpYUV:false,bitDepth:8})
-      if(!output)throw Error('Не удалось записать AVIF.')
-      bytes=new Uint8Array(output)
+async function encodeAvifImage(rgba:Bytes,tw:number,th:number,quality:number,qualityAlpha=-1,speed=7,subsample=1){
+  avif??=await Module({wasmBinary:await unpack(avData),locateFile:name=>name})
+  const output=avif.encode(rgba,tw,th,{quality,qualityAlpha,denoiseLevel:0,tileColsLog2:0,tileRowsLog2:0,
+    speed,subsample,chromaDeltaQ:false,sharpness:0,tune:0,enableSharpYUV:false,bitDepth:8})
+  if(!output)throw Error('Не удалось записать AVIF.')
+  return new Uint8Array(output)
+}
+async function encodeRasterBatch(rgba:Bytes,tw:number,th:number,fps:number,quality:number,ext:'apng'|'webp',animated:boolean){
+  await engine()
+  ff.FS.writeFile('sticker.rgba',rgba)
+  try{
+    const opts=ext==='apng'?['-c:v','apng','-pix_fmt','rgba','-plays','0','-f','apng']:
+      ['-c:v',animated?'libwebp_anim':'libwebp','-quality',String(quality),'-loop','0','-f','webp']
+    return await run(['-f','rawvideo','-pix_fmt','rgba','-s',tw+'x'+th,'-r',String(fps),'-i','sticker.rgba',
+      ...opts,'-threads','1','sticker-image'],'sticker-image')
+  }finally{remove('sticker.rgba');remove('sticker-image')}
+}
+async function encodeConversion(options:Conversion,plan:FramePlan,sample?:EstimateRange){
+  const {tw,th,fps}=plan
+  const {format}=options
+  const quality=numberArg(options.quality,0,100,82)
+  const animated=(sample?.length??plan.count)>1
+  const ext=format==='png'&&animated?'apng':format
+  const batches=frameBatches(options,plan,sample)
+  if(ext==='avif'&&animated)return {...await encodeAV1(batches,tw,th,fps,quality),ext}
+  if(ext==='apng'||(ext==='webp'&&animated)){
+    const png=ext==='apng'?animatedPng(tw,th,fps):undefined
+    const webp=ext==='webp'?animatedWebp(tw,th,fps):undefined
+    let count=0
+    const stride=tw*th*4
+    for await(const rgba of batches){
+      const batchCount=rgba.length/stride
+      const bytes=await encodeRasterBatch(rgba,tw,th,fps,quality,ext,batchCount>1)
+      if(png)png.add(bytes)
+      if(webp)await webp.add(bytes,batchCount,()=>encodeRasterBatch(rgba.subarray(0,stride),tw,th,fps,quality,'webp',false))
+      count+=batchCount
+      await tick()
     }
-  }else if(ext==='png'){
-    const ctx=new OffscreenCanvas(tw,th).getContext('2d')!
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),tw,th),0,0)
-    bytes=new Uint8Array(await (await ctx.canvas.convertToBlob()).arrayBuffer())
-  }else{
-    await engine()
-    ff.FS.writeFile('raw',rgba)
-    const opts=ext==='apng'?['-c:v','apng','-plays','0','-f','apng']:
-      ['-c:v',anim?'libwebp_anim':'libwebp','-quality',String(quality),'-loop','0','-f','webp']
-    bytes=await run(['-f','rawvideo','-pix_fmt','rgba','-s',tw+'x'+th,'-r',String(fps),'-i','raw',...opts,'out'],'out')
+    return {blob:png?png.finish():webp!.finish(),ext,count}
   }
-  postMessage({result:new Blob([bytes],{type:'image/'+ext}),ext,count})
+  const frame=await batches.next()
+  if(!frame.value)throw Error('В этом фрагменте нет доступных кадров.')
+  const rgba=frame.value
+  let blob:Blob
+  if(ext==='avif')blob=new Blob([await encodeAvifImage(rgba,tw,th,quality)],{type:'image/avif'})
+  else if(ext==='png'){
+    const ctx=new OffscreenCanvas(tw,th).getContext('2d')!
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer,rgba.byteOffset,rgba.byteLength),tw,th),0,0)
+    blob=await ctx.canvas.convertToBlob()
+  }else blob=new Blob([await encodeRasterBatch(rgba,tw,th,fps,quality,'webp',false)],{type:'image/webp'})
+  return {blob,ext,count:1}
+}
+async function handleEncode(options:Conversion){
+  const plan=framePlan(options)
+  const ext=options.format==='png'&&plan.count>1?'apng':options.format
+  say('Кодирование '+ext.toUpperCase())
+  const {blob,ext:encodedExt,count}=await encodeConversion(options,plan)
+  outputLimit(blob.size)
+  postMessage({result:blob,ext:encodedExt,count})
+}
+async function handleEstimate(job:EstimateRequest){
+  let estimatedBytes=0
+  try{
+    const plan=framePlan(job.estimate)
+    const length=Math.min(plan.count,Math.max(2,Math.round(plan.fps*0.75)))
+    const first=Math.floor((plan.count-length)/2)
+    const {blob,count}=await encodeConversion(job.estimate,plan,{first,length})
+    estimatedBytes=Math.ceil(blob.size*plan.count/count)
+  }catch{}
+  postMessage({estimatedBytes,estimateId:job.estimateId})
 }
 async function handleFile(file:File){
   try{
@@ -663,6 +1005,7 @@ async function handleFile(file:File){
     const preview=await createImageBitmap(new ImageData(new Uint8ClampedArray(rgba.buffer),384,384))
     postMessage({info,preview},[preview])
   }catch(error){
+    closeSource()
     postMessage({failure:error instanceof Error?error.message:'Не удалось обработать файл.'})
   }
 }
@@ -706,7 +1049,7 @@ async function handleFilmstrip(job:{count:number,width:number,height:number,toke
       }
       for(let i=startIndex;i<count;i++){
         if(job.token!==stripToken)return
-        if(pendingFile||pendingEncode||pendingPreview||pendingPlay){
+        if(pendingFile||pendingEncode||pendingPreview||pendingPlay||pendingEstimate){
           pendingStrip={...job,resumeFrom:i}
           return
         }
@@ -733,13 +1076,12 @@ async function handleFilmstrip(job:{count:number,width:number,height:number,toke
     let lastIdx=-1
     for(let i=startIndex;i<count;i++){
       if(job.token!==stripToken)return
-      if(pendingFile||pendingEncode||pendingPreview||pendingPlay){
+      if(pendingFile||pendingEncode||pendingPreview||pendingPlay||pendingEstimate){
         pendingStrip={...job,resumeFrom:i}
         return
       }
       const t=count>1?(i/(count-1))*Math.max(0,info.duration-0.001):0
-      const found=info.ends.findIndex(end=>end>t)
-      const idx=found<0?info.ends.length-1:found
+      const idx=frameAt(info.ends,t)
       if(lastIdx!==idx){
         const image:VideoFrame|ImageBitmap='decode' in src?(await src.decode({frameIndex:idx})).image:src
         drawCover(ctx,image,tw,th)
@@ -761,8 +1103,8 @@ async function handleFilmstrip(job:{count:number,width:number,height:number,toke
 async function handlePlay(job:{start:number,seconds:number,fps:number,token:number}){
   if(!info||!info.duration||job.token!==playToken)return
   try{
-    const seconds=Math.max(0.1,Math.min(5,job.seconds))
-    const rawCount=Math.max(1,Math.round(seconds*job.fps))
+    const seconds=numberArg(job.seconds,0.1,MAX_STICKER_SECONDS,0.1)
+    const rawCount=Math.max(1,Math.round(seconds*numberArg(job.fps,1,MAX_STICKER_FPS,1)))
     const frameCount=Math.min(MAX_PLAY_FRAMES,rawCount)
     const effFps=Math.max(1,frameCount/seconds)
     const aspect=info.width/info.height
@@ -780,7 +1122,7 @@ async function handlePlay(job:{start:number,seconds:number,fps:number,token:numb
     const stride=pw*ph*4
     if(info.video){
       const start=clampPreviewStart(job.start)
-      const vf='fps='+effFps.toFixed(3)+',scale='+pw+':'+ph+',format=rgba'
+      const vf='fps='+effFps+':start_time=0:eof_action=pass,scale='+pw+':'+ph+',format=rgba'
       const raw=await run(['-protocol_whitelist','file','-threads','1','-ss',String(start),'-i','input','-map','0:v:0','-an','-sn',
         '-vf',vf,'-frames:v',String(frameCount),'-threads','1','-f','rawvideo','play'],'play')
       const got=Math.floor(raw.length/stride)
@@ -802,8 +1144,7 @@ async function handlePlay(job:{start:number,seconds:number,fps:number,token:numb
       if(job.token!==playToken)return
       if(pendingFile||pendingEncode||pendingPreview)return
       const time=job.start+i/effFps
-      const found=info.ends.findIndex(end=>end>time)
-      const idx=found<0?info.ends.length-1:found
+      const idx=frameAt(info.ends,time)
       if(lastIdx!==idx){
         const image:VideoFrame|ImageBitmap='decode' in src?(await src.decode({frameIndex:idx})).image:src
         ctx.clearRect(0,0,pw,ph)
@@ -828,10 +1169,10 @@ async function drain(){
   if(busy)return
   busy=true
   try{
-    while(pendingFile||pendingEncode||pendingPreview||pendingPlay||pendingStrip){
+    while(pendingFile||pendingEncode||pendingPreview||pendingPlay||pendingEstimate||pendingStrip){
       if(pendingFile){
         const file=pendingFile; pendingFile=undefined
-        pendingEncode=pendingPreview=pendingPlay=pendingStrip=undefined
+        pendingEncode=pendingPreview=pendingPlay=pendingStrip=pendingEstimate=undefined
         await handleFile(file)
       }else if(pendingEncode){
         const job=pendingEncode; pendingEncode=undefined
@@ -843,13 +1184,16 @@ async function drain(){
       }else if(pendingPlay){
         const job=pendingPlay; pendingPlay=undefined
         await handlePlay(job)
+      }else if(pendingEstimate){
+        const job=pendingEstimate; pendingEstimate=undefined
+        await handleEstimate(job)
       }else if(pendingStrip){
         const job=pendingStrip; pendingStrip=undefined
         await handleFilmstrip(job)
       }
     }
   }finally{
-    for(const name of ['raw','av1.ivf','out','out.avif','frames','meta.json','strip','thumb','play'])remove(name)
+    for(const name of ['frames','meta.json','strip','thumb','play'])remove(name)
     busy=false
   }
 }
@@ -875,6 +1219,8 @@ onmessage=({data}:MessageEvent<Packet>)=>{
   }else if('cancelPlay' in data){
     playToken++
     pendingPlay=undefined
+  }else if('estimate' in data){
+    pendingEstimate=data
   }else{
     playToken++
     pendingPlay=undefined

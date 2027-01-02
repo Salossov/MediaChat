@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ExternalLink, ImageOff, Sparkles } from 'lucide-vue-next'
 import { webUrl } from './api'
+import { vPlayerVolume } from './playerVolume'
 import { useSite } from './store'
 import {
   chatImageUrl,
@@ -107,6 +108,7 @@ function openImage() {
   </button>
   <div v-else-if="imageUrl && !broken && isVideo" class="messenger-attach-image-btn">
     <video
+      v-player-volume
       :src="imageUrl"
       :aria-label="imageName"
       controls

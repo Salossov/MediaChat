@@ -2,6 +2,7 @@
 .drive-rail{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:14px;padding:14px;border-right:1px solid var(--line);background:var(--well);position:sticky;top:15px}
 .drive-admin-toggle{min-height:40px;gap:8px;border:1px solid var(--line);border-radius:8px;background:var(--control-bg);color:var(--text);font-size:14px}
 .drive-admin-toggle:hover{background:var(--control-hover)}
+.drive-preview-report{color:var(--dim);padding:0 6px;line-height:1.45;grid-column:1/-1}
 .drive-admin-toggle[aria-pressed=true]{color:var(--workspace-accent-text);background:var(--active);border-color:var(--active-line)}
 .drive-admin .drive-places{display:grid;gap:3px;max-height:calc(100dvh - 110px);overflow-y:auto;scrollbar-width:thin}
 .drive-admin .drive-admin-row{width:100%;min-width:0;min-height:42px;justify-content:flex-start;gap:10px;padding:9px 10px;text-align:left}

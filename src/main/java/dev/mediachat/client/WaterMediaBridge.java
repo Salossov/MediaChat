@@ -381,6 +381,7 @@ public final class WaterMediaBridge {
 
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
+        ChatImageCache.releaseIdleStickers();
         Credential active = credential;
         long now = System.currentTimeMillis();
         if (now >= retryAfter && ((active == null && retryAfter > 0)

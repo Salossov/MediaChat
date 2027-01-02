@@ -39,7 +39,7 @@ const kind = ref<EmoteKind>('sticker')
 const limits = computed(() => EMOTE_LIMITS[kind.value])
 const sizes = computed(() => limits.value.presets)
 const original = { zoom: 1, rotation: 0, flip: false, panX: 0, panY: 0, fill: false }
-const opts = reactive<Required<Options>>({
+const opts = reactive<Required<Omit<Options, 'kind'>>>({
   ...original,
   size: 256,
   width: 256,
@@ -96,8 +96,11 @@ const driveBusy = ref(false)
 const driveError = ref('')
 let sourceOutsidePress = false
 let packOutsidePress = false
+const estimatedBytes = ref<number>()
+let estimateId = 0
+const exceedsPackLimit = computed(() => (result.value?.blob.size ?? 0) > limits.value.maxMiB * 1024 ** 2)
 const canAddToPack = computed(() =>
-  site.online && !!site.user && site.can('packs.view') && site.can('files.upload')
+  !exceedsPackLimit.value && site.online && !!site.user && site.can('packs.view') && site.can('files.upload')
 )
 function isPackEditable(pack: Pack) {
   if (typeof pack.canEdit === 'boolean') return pack.canEdit
@@ -123,7 +126,7 @@ const stripBusy = ref(false)
 const locked = computed(() => !!status.value || saving.value)
 const duration = computed(() => info.value?.duration || 0)
 const maxStart = computed(() => Math.max(0, Math.floor((duration.value - .1) * 100) / 100))
-const maxLength = computed(() => Math.max(.1, Math.min(5, Math.floor((duration.value - opts.start) * 100) / 100)))
+const maxLength = computed(() => Math.max(.1, Math.min(limits.value.seconds, Math.floor((duration.value - opts.start) * 100) / 100)))
 const animated = computed(() => opts.animated && duration.value > 0)
 const count = computed(() => animated.value ? Math.max(1, Math.round(opts.fps * opts.seconds)) : 1)
 const dimCheck = computed(() => validateDimensions(opts.width, opts.height, kind.value, count.value))
@@ -404,7 +407,22 @@ watch([opts, kind], () => {
   paint()
 }, { flush: 'post' })
 
+function conversionOptions(): Options {
+  return { ...opts, kind: kind.value, animated: animated.value }
+}
+
+watch([opts, kind, info, result, locked, playLoading, playing], (_, __, onCleanup) => {
+  const id = ++estimateId
+  estimatedBytes.value = undefined
+  if (!info.value || result.value || locked.value || tooBig.value || playLoading.value || playing.value) return
+  const timer = setTimeout(() => {
+    worker?.postMessage({ estimate: conversionOptions(), estimateId: id } satisfies Request)
+  }, 650)
+  onCleanup(() => clearTimeout(timer))
+}, { flush: 'post' })
+
 watch(kind, (nextKind) => {
+  opts.fps = Math.min(opts.fps, limits.value.fps)
   const next = resolveKindSwitch(opts.width, opts.height, nextKind, sizeCustomized.value)
   const label = nextKind === 'emoji' ? 'эмодзи' : 'стикера'
   const notice = next.clamped
@@ -533,8 +551,8 @@ function markIn() {
   }
   const currentEnd = opts.start + opts.seconds
   const nextLen = currentEnd > s + 0.1
-    ? Math.min(5, round2(currentEnd - s))
-    : Math.min(5, round2(Math.max(0.1, duration.value - s)))
+    ? Math.min(limits.value.seconds, round2(currentEnd - s))
+    : Math.min(limits.value.seconds, round2(Math.max(0.1, duration.value - s)))
   opts.start = s
   opts.seconds = Math.min(nextLen, maxLength.value)
   requestScrub(s, true)
@@ -766,6 +784,10 @@ async function load(source?: File) {
   finally { URL.revokeObjectURL(url) }
   worker.onerror = () => { reset(); error.value = 'Обработчик остановлен. Попробуйте меньший файл.' }
   worker.onmessage = ({ data }: MessageEvent<Reply>) => {
+    if (data.estimateId !== undefined) {
+      if (data.estimateId === estimateId) estimatedBytes.value = data.estimatedBytes || undefined
+      return
+    }
     if (data.thumb) {
       if (data.token === stripToken) {
         timelineRef.value?.drawThumb(data.thumb)
@@ -872,7 +894,7 @@ function convert() {
   clear()
   error.value = ''
   status.value = 'Подготовка'
-  worker.postMessage({ ...opts, animated: animated.value } satisfies Request)
+  worker.postMessage(conversionOptions() satisfies Request)
 }
 
 async function saveCopy() {
@@ -956,6 +978,7 @@ async function saveCopy() {
       :start="opts.start"
       :seconds="opts.seconds"
       :fps="opts.fps"
+      :max-clip="limits.seconds"
       :source-fps="info.sourceFps"
       :animated="animated"
       :playhead="playhead"
@@ -1074,9 +1097,8 @@ async function saveCopy() {
             </label>
             <label class="setrow">
               <strong>Частота</strong>
-              <span class="range"><input v-model.number="opts.fps" aria-label="Частота" type="range" min="6" max="24">{{ opts.fps }} к/с</span>
+              <span class="range"><input v-model.number="opts.fps" aria-label="Частота" type="range" min="6" :max="limits.fps">{{ opts.fps }} к/с</span>
             </label>
-            <small v-if="opts.format === 'avif'">Анимированный AVIF заменяет прозрачность темным фоном. WebP и APNG сохранят прозрачность.</small>
           </template>
         </div>
       </section>
@@ -1100,6 +1122,11 @@ async function saveCopy() {
       </section>
 
       <small v-if="tooBig" class="error">{{ dimCheck.error }}</small>
+      <small v-else-if="info" :class="exceedsPackLimit ? 'error' : 'work-hint'" aria-live="polite">
+        <template v-if="result">После сжатия {{ bytes(result.blob.size) }} · </template>
+        <template v-else-if="estimatedBytes">После сжатия примерно {{ bytes(estimatedBytes) }} · </template>
+        Лимит набора {{ limits.maxMiB }} МиБ на файл
+      </small>
       <div v-if="result" class="exported">
         <button v-if="canAddToPack" type="button" class="primary" data-action="add-to-pack" :disabled="saving || packAdding" @click="openPackPicker">
           <PackagePlus :size="18" />{{ addedPack ? 'Добавить в другой набор' : 'Добавить в набор' }}

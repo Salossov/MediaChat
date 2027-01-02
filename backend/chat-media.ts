@@ -3,10 +3,12 @@ import {existsSync,mkdirSync,readdirSync,renameSync,statSync,unlinkSync,writeFil
 import {join,resolve} from 'node:path'
 import sharp from 'sharp'
 import {packFrames} from './pack-frames'
+import {STICKER_MAX_BYTES} from './sticker-limits'
+import {stickerPage} from './sticker-page-cache'
 import {avifFrames} from './avif-frames'
-import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,inspectAvifContainer,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
+import {AVIF_VIDEO_VARIANT_VERSION,MAX_AVIF_VIDEO_OUTPUT_BYTES,hasIsoBmffAlphaMarker,inspectAvifContainer,transcodeAvifToWebmVideo,type AvifVideoResult} from './avif-video'
 import {check,json,now,ok,permit,Problem,Store,str,uuid,type Routes,type User} from './core'
-import {PACK_BUDGET_LIMIT,canEditPack,canExceedPackBudget,packUsedPoints,performPackItemAction,validatePackFile} from './pack-items'
+import {PACK_BUDGET_LIMIT,canEditPack,canExceedPackBudget,packUsedPoints,performPackItemAction,validatePackFile,isAnimatedBlobSync} from './pack-items'
 import {
   DEFAULT_CHAT_MEDIA_MAX_BYTES,
   MAX_CHAT_IMAGE_OUTPUT_BYTES,
@@ -70,7 +72,7 @@ export type ChatMediaDeps={
 
 export const MAX_CHAT_IMAGE_BYTES=DEFAULT_CHAT_MEDIA_MAX_BYTES
 export {DEFAULT_CHAT_MEDIA_MAX_BYTES,MAX_CHAT_IMAGE_OUTPUT_BYTES}
-export const MAX_PACK_SOURCE_BYTES=16*1024*1024
+export const MAX_PACK_SOURCE_BYTES=STICKER_MAX_BYTES
 export const MAX_CHAT_IMAGE_DIM=2048
 export const MAX_CHAT_INPUT_DIM=4096
 export const MAX_CHAT_INPUT_PIXELS=16_777_216
@@ -367,7 +369,7 @@ async function prepareFrames(source:string,target:string,kind:'sticker'|'emoji',
       const offset=12+frames.readUInt16BE(10)*2
       const poster=await sharp(frames.subarray(offset))
         .extract({left:0,top:0,width:frames.readUInt16BE(4),height:frames.readUInt16BE(6)}).png().toBuffer()
-      writeAtomic(target.slice(0,-'.v1.mcan'.length),poster)
+      writeAtomic(target.slice(0,-'.v2.mcan'.length),poster)
     }
     if(frames||!avif)writeAtomic(target,frames??Buffer.alloc(0))
   })()
@@ -377,7 +379,7 @@ async function prepareFrames(source:string,target:string,kind:'sticker'|'emoji',
 
 export async function preparePackAnimation(s:Store,fileId:string,kind:'sticker'|'emoji',mime:string){
   const maxDim=kind==='emoji'?128:256
-  const atlas=join(packCacheDir(s),fileId+'-'+maxDim+'.png.v1.mcan')
+  const atlas=join(packCacheDir(s),fileId+'-'+maxDim+'.png.v2.mcan')
   if(!existsSync(atlas)){
     let conversion=converting.get(atlas)
     if(!conversion){
@@ -669,6 +671,45 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
       headers.set('Vary','X-MediaChat-Frames')
       return headers
     }
+    const part=new URL(req.url).searchParams.get('stickerPart')
+    if(part!==null&&(framesMode==='1'||framesMode==='original')&&row.packKind==='sticker'){
+      const requestSource=part==='source'||part==='raster'
+      check(requestSource||/^(0|[1-9]\d{0,3})$/.test(part)&&Number(part)<1800)
+      const etag='"sticker-v1-'+row.fileId+'-'+part+'"'
+      const headers=withVary(privateImageHeaders('application/octet-stream','sticker.bin',0))
+      headers.set('Cache-Control','private, max-age=300, must-revalidate')
+      headers.set('ETag',etag)
+      if(req.headers.get('if-none-match')===etag){
+        headers.delete('Content-Length')
+        return new Response(null,{status:304,headers})
+      }
+      const file=Bun.file(source)
+      check(file.size>0&&file.size<=MAX_PACK_SOURCE_BYTES,'Файл элемента слишком большой.',413)
+      let body:Blob|Uint8Array<ArrayBuffer>
+      if(!isAnimatedBlobSync(source,row.fileMime)){
+        check(requestSource||part==='0','Часть анимации не найдена.',404)
+        body=new Uint8Array(await sharp(source,{limitInputPixels:512*512}).png().toBuffer())
+        headers.set('Content-Type','image/png')
+      }else if(requestSource&&(part==='source'||row.fileMime!=='image/avif')&&file.size<=10*1024**2-4096){
+        const original=await file.bytes()
+        if(row.fileMime==='image/avif'&&hasIsoBmffAlphaMarker(original)){
+          // The local AV1 decoder supports one color stream only.
+          body=await stickerPage(source,row.fileMime,0)
+        }else{
+          // The small timing table avoids codec-specific rounding drift on the client.
+          const atlas=Bun.file(await preparePackAnimation(s,row.fileId,'sticker',row.fileMime))
+          const head=await atlas.slice(0,12+1800*2).bytes()
+          check(head.length>=16,'Не удалось прочитать стикер.',422)
+          const count=Buffer.from(head).readUInt16BE(10)
+          check(count>=2&&count<=1800&&head.length>=12+count*2,'Неверное число кадров.',422)
+          body=new Blob(['MCS1',head.subarray(10,12+count*2),original])
+        }
+      }else{
+        body=await stickerPage(source,row.fileMime,requestSource?0:Number(part))
+      }
+      headers.set('Content-Length',String(body instanceof Blob?body.size:body.byteLength))
+      return new Response(body,{headers})
+    }
     if(framesMode==='video'){
       const {path:videoFile,result}=await preparePackVideo(s,row.fileId,row.packKind)
       if(result.status==='refused'){
@@ -691,6 +732,20 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
       const baseName=row.itemName.replace(/\.[a-z0-9]{1,8}$/i,'')||'item'
       const headers=withVary(privateImageHeaders('video/webm',baseName.slice(0,115)+'.webm',stat.size))
       return new Response(Bun.file(videoFile),{status:200,headers})
+    }
+    // The game can decode a compact MCAN response even when WaterMedia asks for
+    // the original. Avoid handing large animations to its in-memory decoder.
+    if(framesMode==='1'||(framesMode==='original'&&row.packKind==='sticker'&&isAnimatedBlobSync(source,row.fileMime))){
+      const atlas=await preparePackAnimation(s,row.fileId,row.packKind,row.fileMime)
+      const size=statSync(atlas,{throwIfNoEntry:false})?.size
+      if(size){
+        const useAtlas=framesMode==='1'||Bun.file(source).size>9*1024*1024||
+          Buffer.from(await Bun.file(atlas).slice(0,12).arrayBuffer()).readUInt16BE(10)>MAX_CHAT_INPUT_PIXELS/(512*512)
+        if(useAtlas){
+          const headers=withVary(privateImageHeaders('application/octet-stream','animation.mcan',size))
+          return new Response(Bun.file(atlas),{headers})
+        }
+      }
     }
     if(framesMode==='original'){
       const sourceStat=statSync(source,{throwIfNoEntry:false})
@@ -724,14 +779,6 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
     }
     const maxDim=row.packKind==='emoji'?128:256
     const cacheFile=join(packCacheDir(s),row.fileId+'-'+maxDim+'.png')
-    if(framesMode==='1'){
-      const atlas=await preparePackAnimation(s,row.fileId,row.packKind,row.fileMime)
-      const size=statSync(atlas,{throwIfNoEntry:false})?.size
-      if(size){
-        const headers=withVary(privateImageHeaders('application/octet-stream','animation.mcan',size))
-        return new Response(Bun.file(atlas),{headers})
-      }
-    }
     if(!existsSync(cacheFile)){
       try{
         const input=Bun.file(source)

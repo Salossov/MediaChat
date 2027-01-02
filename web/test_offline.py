@@ -84,7 +84,7 @@ def test_site(page, folder):
         for fmt in ('WebP','APNG','AVIF'):
             button(fmt)
             size = convert()
-            assert size == [128,128,10,900000,255 if fmt=='AVIF' else 0], (extension,fmt,size)
+            assert size == [128,128,10,900000,0], (extension,fmt,size)
             if extension == 'mp4':
                 with page.expect_download() as save:
                     page.locator('.savefile').click()
@@ -103,21 +103,40 @@ def test_site(page, folder):
     for path in folder.glob('clip-sticker.*'):
         load(path)
         assert page.get_by_role('switch').is_checked()
+    long_clip = folder / 'long.mp4'
+    run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=size=128x128:rate=60:duration=30',
+         '-c:v','libx264',str(long_clip)],check=True)
+    load(long_clip)
+    slider('Длительность',30)
+    slider('Частота',60)
+    button('AVIF')
+    page.get_by_text('После сжатия примерно', exact=False).wait_for()
+    assert convert()[:3] == [128,128,1800]
+    print('30-second sticker, estimated size and 60 fps export passed')
     action('profile')
     action('wardrobe')
     for slot in ('skin','cape','wings'):
         action('part-'+slot)
+        # A fresh offline profile can have no texture selected.
+        if not page.get_by_role('button',name='Скачать PNG',exact=True).count():
+            path = folder / (slot + '.png')
+            size = '64x64' if slot == 'skin' else '64x32'
+            run(['ffmpeg','-v','error','-f','lavfi','-i','color=blue:size='+size,
+                 '-frames:v','1',str(path)],check=True)
+            page.get_by_label('Загрузить PNG').set_input_files(path)
+            page.get_by_role('button',name='Скачать PNG',exact=True).wait_for()
+        previous = page.locator('.gallery button').count()
         with page.expect_download() as save:
             button('Скачать PNG')
         page.set_input_files('input[type=file]', save.value.path())
-        page.wait_for_function("()=>document.querySelectorAll('.gallery button').length===5")
+        page.locator('.gallery button').nth(previous).wait_for()
         page.set_input_files('input[type=file]', root / 'assets' / 'cabin.png')
         page.get_by_text('Нужен PNG', exact=False).wait_for()
         assert page.locator('.gallery button').last.get_attribute('aria-pressed') == 'true'
     action('save')
     for width in (320,390,768,1024,1440):
         page.set_viewport_size({'width':width,'height':820})
-        for name in ('converter','profile','details','wardrobe','security'):
+        for name in ('converter','profile','overview','wardrobe','security'):
             if name=='profile' and width<=660:
                 page.get_by_role('button',name='Меню редактора').click()
             action(name)

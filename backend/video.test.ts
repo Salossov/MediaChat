@@ -2,6 +2,7 @@ import {afterAll,beforeAll,expect,test} from 'bun:test'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
+import sharp from 'sharp'
 import {createService} from './service'
 import {secret} from './core'
 
@@ -58,6 +59,17 @@ test.skipIf(!mediaToolsAvailable)('shared MP4 links support media playback, seek
   expect(uploaded.status).toBe(200)
   const file=await uploaded.json() as {id:string;mime:string}
   expect(file.mime).toBe('video/mp4')
+
+  const previewUrl=origin+'/api/content/'+file.id+'?preview=1'
+  expect((await fetch(previewUrl,{headers:{Cookie:cookie}})).status).toBe(404)
+  const thumbnail=await sharp({create:{width:160,height:90,channels:3,background:'blue'}}).png().toBuffer()
+  const saved=await fetch(origin+'/api/files/'+file.id+'/preview',{method:'POST',
+    headers:{Cookie:cookie,'Content-Type':'image/png'},body:thumbnail})
+  expect(saved.status).toBe(200)
+  expect(await saved.json()).toEqual({ok:true})
+  const preview=await fetch(previewUrl,{headers:{Cookie:cookie}})
+  expect(preview.headers.get('content-type')).toBe('image/webp')
+  expect(await sharp(Buffer.from(await preview.arrayBuffer())).metadata()).toMatchObject({width:160,height:90})
 
   const shared=await api('/api/files/'+file.id+'/share',cookie,{enabled:true})
   const shareUrl=(JSON.parse(shared.body) as {shareUrl:string}).shareUrl

@@ -1,3 +1,5 @@
+import { canPreview, renderDrivePreview } from './drivePreview'
+
 export type SavedLook = Record<'skin' | 'cape' | 'wings', string | null> & { thin: boolean }
 export type ChatNameStyle = 'minecraft' | 'display'
 
@@ -165,10 +167,34 @@ export async function editorFile(item: FileItem, options?: EditorFileOptions) {
   return new File([await (await request(url)).blob()], item.name, {type:item.mime})
 }
 
+export async function generateDrivePreview(item: FileItem, signal: AbortSignal, local?: File) {
+  signal.throwIfAborted()
+  const source = siteUrl(item.url)
+  if (!source || !isEditorContentPath(new URL(source).pathname) || !canPreview(item)) return false
+  const url = local ? URL.createObjectURL(local) : source
+  try {
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(45_000)])
+    const body = await renderDrivePreview(item, url, !!local, timeout)
+    if (!body) return false
+    await request('/api/files/' + encodeURIComponent(item.id) + '/preview', { method: 'POST', body, signal: timeout })
+    window.dispatchEvent(new CustomEvent('mediachat-preview', { detail: source }))
+    return true
+  } finally {
+    if (local) URL.revokeObjectURL(url)
+  }
+}
+
+let previewQueue = Promise.resolve()
+export function queueDrivePreview(item: FileItem, file: File, signal = new AbortController().signal) {
+  if (!canPreview(item) || typeof document === 'undefined') return
+  // Thumbnail errors must never trigger retries of a completed file upload.
+  previewQueue = previewQueue.then(async () => { await generateDrivePreview(item, signal, file) }).catch(() => {})
+}
+
 export async function uploadFile(file: File, folderId?: string|null, sharedDrive=false): Promise<FileItem> {
   const extension = file.name.split('.').at(-1)?.toLowerCase()
   const imageTypes: Record<string, string> = { png: 'image/png', apng: 'image/apng', webp: 'image/webp', avif: 'image/avif' }
-  return (await request(sharedDrive?'/api/shared-drive/files':'/api/files', {
+  const item: FileItem = await (await request(sharedDrive?'/api/shared-drive/files':'/api/files', {
     method: 'POST', body: file,
     headers: {
       'Content-Type': file.type || (extension && imageTypes[extension]) || 'application/octet-stream',
@@ -176,4 +202,6 @@ export async function uploadFile(file: File, folderId?: string|null, sharedDrive
       ...(folderId ? {'X-Folder-Id':folderId} : {})
     }
   })).json()
+  queueDrivePreview(item, file)
+  return item
 }

@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref } from 'vue'
 import { Pause, Play, RotateCcw, ZoomIn, ZoomOut } from 'lucide-vue-next'
 import { imageDecoderMime, MAX_ANIMATION_PREVIEW, readPreviewBytes, type MediaViewerItem } from './mediaViewer'
 import { useSite } from './store'
+import { EMOTE_LIMITS } from './mediaDimensions'
 
 const props = defineProps<{ src: string; item: MediaViewerItem; sticker?: boolean }>()
 const emit = defineEmits<{ failure: [] }>()
@@ -115,13 +116,14 @@ async function loaded(event: Event) {
   width.value = image.naturalWidth
   height.value = image.naturalHeight
   const mime = imageDecoderMime(props.item)
-  if (!mime || typeof ImageDecoder === 'undefined' || (props.item.size ?? 0) > MAX_ANIMATION_PREVIEW
+  const byteLimit = props.sticker ? EMOTE_LIMITS.sticker.maxMiB * 1024 ** 2 : MAX_ANIMATION_PREVIEW
+  if (!mime || typeof ImageDecoder === 'undefined' || (props.item.size ?? 0) > byteLimit
       || width.value * height.value > 16_777_216) return
   try {
     if (!await ImageDecoder.isTypeSupported(mime) || request.signal.aborted) return
     const response = await fetch(props.src, { mode: 'same-origin', signal: request.signal })
     if (!response.ok) return
-    const { bytes, truncated } = await readPreviewBytes(response, MAX_ANIMATION_PREVIEW)
+    const { bytes, truncated } = await readPreviewBytes(response, byteLimit)
     if (truncated || request.signal.aborted) return
     const scale = Math.min(1, 1280 / Math.max(width.value, height.value))
     decoder = new ImageDecoder({ type: mime, data: bytes, preferAnimation: true,

@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { ApiError, errorText } from './api'
+import { ApiError, errorText, queueDrivePreview } from './api'
 import { cancelDiskUpload, diskUploadKey, uploadToDisk, type UploadProgress } from './disk-upload'
 import { useSite } from './store'
 import type { Locale } from './preferences'
@@ -327,7 +327,7 @@ export const useDiskTransfers = defineStore('disk-transfers', () => {
     }
 
     try {
-      await uploadToDisk(item.file, {
+      const uploaded = await uploadToDisk(item.file, {
         userId: item.userId,
         folderId: item.folderId,
         shared: item.shared,
@@ -337,6 +337,7 @@ export const useDiskTransfers = defineStore('disk-transfers', () => {
       })
       if (!isSessionValid(epoch, userId) || controller.signal.aborted) return
 
+      queueDrivePreview(uploaded, item.file, sessionController.signal)
       item.status = 'completed'
       item.confirmed = item.size
       item.sent = item.size

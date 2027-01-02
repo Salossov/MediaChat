@@ -1,6 +1,7 @@
 import {closeSync,openSync,readSync,statSync} from 'node:fs'
 import {join} from 'node:path'
 import sharp from 'sharp'
+import {STICKER_MAX_BYTES} from './sticker-limits'
 import {inspectAvifContainer} from './avif-video'
 import {check,permit,str,uuid,type Store,type User} from './core'
 
@@ -14,7 +15,7 @@ export type PackItemAction='move'|'copy'|'delete'|'hide'|'show'|'up'|'down'
 
 const PNG_SIGNATURE=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])
 const MAX_CHUNKS=4096
-const MAX_SOURCE_BYTES=16_777_216
+const MAX_EMOJI_BYTES=16_777_216
 const MAX_INPUT_PIXELS=16_777_216
 const VALID_ACTIONS=new Set<PackItemAction>(['move','copy','delete','hide','show','up','down'])
 
@@ -46,7 +47,7 @@ export function isAnimatedBlobSync(path:string,mime:string):boolean{
         if(readExactly(fd,chunkHeader,pos)<8)break
         const len=chunkHeader.readUInt32BE(0)
         const type=chunkHeader.toString('ascii',4,8)
-        if(len>MAX_SOURCE_BYTES)return false
+        if(len>STICKER_MAX_BYTES)return false
         if(type==='acTL'){
           if(len<4)return false
           const framesBuf=Buffer.alloc(4)
@@ -66,7 +67,7 @@ export function isAnimatedBlobSync(path:string,mime:string):boolean{
         if(readExactly(fd,chunkHeader,pos)<8)break
         const len=chunkHeader.readUInt32LE(4)
         const type=chunkHeader.toString('ascii',0,4)
-        if(len>MAX_SOURCE_BYTES)return false
+        if(len>STICKER_MAX_BYTES)return false
         if(type==='ANIM')return true
         if(type==='ANMF'){
           anmf++
@@ -106,15 +107,15 @@ export async function validatePackFile(
   kind:'emoji'|'sticker',
   prepareAnimation:(s:Store,fileId:string,kind:'sticker'|'emoji',mime:string)=>Promise<string>
 ){
-  check(file.size<=MAX_SOURCE_BYTES&&/^image\/(png|apng|webp|avif)$/.test(file.mime),'Поддерживаются PNG, APNG, WebP и AVIF до 16 МиБ.')
+  const maxBytes=kind==='sticker'?STICKER_MAX_BYTES:MAX_EMOJI_BYTES
+  check(file.size<=maxBytes&&/^image\/(png|apng|webp|avif)$/.test(file.mime),
+    `Поддерживаются PNG, APNG, WebP и AVIF до ${maxBytes/1024/1024} МиБ после сжатия.`)
   const path=blobPath(s,file.id)
-  const header=Buffer.from(await Bun.file(path).slice(0,64).arrayBuffer())
-  const avifSequence=file.mime==='image/avif'&&header.includes('avis')
-  if(avifSequence||file.mime==='image/apng'){
+  if(file.mime==='image/apng'||isAnimatedBlobSync(path,file.mime)){
     const atlas=await prepareAnimation(s,file.id,kind,file.mime)
-    check(statSync(atlas,{throwIfNoEntry:false})?.size, avifSequence
-      ?'Не удалось прочитать AVIF. Проверьте размер, число кадров и наличие FFmpeg и FFprobe на сервере.'
-      :'Не удалось прочитать APNG. Проверьте размер и число кадров.',422)
+    const limits=kind==='sticker'?'до 512×512 px, 30 с и 60 кадр/с':'до 128×128 px и 120 кадров'
+    const hint=file.mime==='image/avif'?' Для AVIF на сервере нужны FFmpeg и FFprobe.':''
+    check(statSync(atlas,{throwIfNoEntry:false})?.size,`Не удалось прочитать анимацию. Допустимо ${limits}.${hint}`,422)
   }else await validatePackImage(path,kind)
 }
 

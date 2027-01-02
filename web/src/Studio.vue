@@ -19,6 +19,7 @@ import {
   type VideoContainer,
 } from './videoExport'
 import MovieMonitor from './MovieMonitor.vue'
+import {vPlayerVolume} from './playerVolume'
 import CutTracks from './CutTracks.vue'
 import Converter from './Converter.vue'
 import FrameTools from './FrameTools.vue'
@@ -504,7 +505,7 @@ const adjustments={brightness:'Яркость',contrast:'Контраст',satur
         <p v-if="error" role="alert" class="error">{{error}}</p>
         <template v-if="busy"><span role="status">{{busy}}</span><button v-if="!rendered" @click="controller.abort()">Остановить экспорт</button></template>
         <template v-else-if="rendered">
-          <video :src="download" controls playsinline preload="metadata"/>
+          <video v-player-volume :src="download" controls playsinline preload="metadata"/>
           <a class="cut-export" :href="download" :download="rendered.name"><Download/>Скачать {{exportSpec.label}} · {{(rendered.size/1048576).toFixed(2)}} МиБ</a>
           <button v-if="site.can('files.upload')" :disabled="!!saved" @click="saveCopy"><CloudUpload/>{{saved?'Копия сохранена':'Сохранить копию на диске'}}</button>
           <button @click="sticker(rendered)"><Sticker/>Открыть в редакторе стикеров</button>

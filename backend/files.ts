@@ -5,7 +5,7 @@ import {createHash,randomBytes,randomInt} from 'node:crypto'
 import sharp from 'sharp'
 import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,validParent,type Routes,type User} from './core'
 import {drive,driveAccess,uploadFolder} from './drive'
-import {drivePreview} from './drive-previews'
+import {drivePreview,drivePreviewSourceMime,readDrivePreview,saveDrivePreview} from './drive-previews'
 import {invalidateWaterMediaPlaylists,waterMediaPlaylistLinkActive} from './watermedia-playlists'
 import {diskUploads} from './disk-uploads'
 import {publishLookEvent} from './events'
@@ -729,7 +729,7 @@ export function media(s:Store,route:Routes){
     route(method,'/api/shared-drive/files/:id',(req,{id})=>{
       actor(s,req)
       const row=sharedFile(s,id)
-      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(req,blob(s,id),row)
+      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(s,req,blob(s,id),row,true)
       return stream(req,blob(s,id),row.name,row.mime)
     })
     route(method,'/shared-drive/f/:key/:name',(req,{key,name})=>{
@@ -742,7 +742,7 @@ export function media(s:Store,route:Routes){
       const row=oneFile(s,id)
       check(!row.trashedAt,'Файл недоступен.',404)
       if(me.id!==row.ownerId&&!driveAccess(s,me,row)){permit(me,'files.manage');s.audit(me.id,'file.read',id)}
-      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(req,blob(s,id),row)
+      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(s,req,blob(s,id),row)
       return stream(req,blob(s,id),row.name,row.mime)
     })
     route(method,'/f/:key/:name',(req,{key,name})=>{
@@ -753,6 +753,32 @@ export function media(s:Store,route:Routes){
       return response
     })
   }
+  route('POST','/api/files/:id/preview',async(req,{id})=>{
+    const authorize=()=>{
+      const me=actor(s,req)
+      const personal=s.one<FileRow>(filesQuery+' WHERE f.id=?',id)
+      const row=personal??sharedFile(s,id)
+      check(!personal?.trashedAt,'Файл недоступен.',404)
+      const manages=me.permissions.includes('files.manage')
+      if(!manages){
+        check(me.id===row.ownerId,'Недостаточно прав для этого действия.',403)
+        permit(me,'files.upload')
+      }
+      return {row,shared:!personal,managerId:manages?me.id:null}
+    }
+    const {row}=authorize()
+    const path=blob(s,row.id)
+    check(statSync(path,{throwIfNoEntry:false})?.isFile(),'Содержимое недоступно.',404)
+    const mime=await drivePreviewSourceMime(path,row)
+    check(/^(image|video)\//.test(mime),'Миниатюры доступны для изображений и видео.',415)
+    const bytes=await readDrivePreview(req)
+    return s.atomic(()=>{
+      const {shared,managerId}=authorize()
+      saveDrivePreview(s,id,bytes,shared)
+      if(managerId)s.audit(managerId,'file.preview',id)
+      return ok
+    })
+  })
   route('POST','/api/files/:id/share',async(req,{id})=>{
     const {enabled,revokePlaylists}=await json(req)
     check(typeof enabled==='boolean')

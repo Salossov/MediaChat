@@ -25,6 +25,24 @@ async function problem(run:()=>unknown,status:number){
   try{await run();throw new Error('Expected request to fail')}
   catch(error){expect(error).toBeInstanceOf(Problem);expect((error as Problem).status).toBe(status)}
 }
+function postPreview(id:string,user:keyof typeof tokens|null,body:BodyInit,mime='image/png',headers:Record<string,string>={}){
+  return call('POST','/api/files/:id/preview',new Request('http://localhost/api/files/'+id+'/preview',{
+    method:'POST',headers:{...(user?{cookie:'mc_session='+tokens[user]}:{}),'content-type':mime,...headers},body
+  }),{id})
+}
+function getPreview(id:string,user:keyof typeof tokens,shared=false,method='GET'){
+  const route=shared?'/api/shared-drive/files/':'/api/content/'
+  return call(method,route+':id',new Request('http://localhost'+route+id+'?preview=1',{
+    method,headers:{cookie:'mc_session='+tokens[user]}
+  }),{id}) as Promise<Response>
+}
+async function uploadMedia(name:string,bytes:Buffer,shared=false){
+  const path=shared?'/api/shared-drive/files':'/api/files'
+  return await call('POST',path,new Request('http://localhost'+path,{method:'POST',
+    headers:{cookie:'mc_session='+tokens.owner,'content-length':String(bytes.length),'x-file-name':name},
+    body:new Uint8Array(bytes)
+  })) as {id:string}
+}
 beforeEach(()=>{
   directory=mkdtempSync(join(tmpdir(),'mediachat-drive-test-'))
   store=new Store({dir:join(directory,'db'),origin:'http://localhost',serverKey:'test',mods:directory,exe:join(directory,'unused.exe')})
@@ -98,6 +116,97 @@ describe('drive routes',()=>{
     expect((await preview('viewer')).status).toBe(200)
     await call('POST','/api/drive/action',request('owner',{action:'trash',ids:[id]}))
     await problem(()=>preview('owner'),404)
+  })
+
+  it('stores browser previews across restarts, serves replacements to authorized readers and purges them with the source',async()=>{
+    const surface={width:12,height:8,channels:3,background:'red'} as const
+    const original=await sharp({create:surface}).png().toBuffer()
+    const {id}=await uploadMedia('image.png',original)
+    const fallback=await getPreview(id,'owner')
+    const png=await sharp({create:{...surface,background:'blue'}}).png().toBuffer()
+    await problem(()=>postPreview(id,null,png),401)
+    store.run("DELETE FROM membership WHERE userId='owner' AND roleId='everyone'")
+    await problem(()=>postPreview(id,'owner',png),403)
+    store.run("INSERT INTO membership(userId,roleId) VALUES('owner','everyone'),('viewer','everyone')")
+    await call('POST','/api/drive/access',request('owner',{id,name:'Viewer',role:'editor'}))
+    await problem(()=>postPreview(id,'viewer',png),403)
+    expect(await postPreview(id,'owner',png)).toEqual({ok:true})
+    const first=await getPreview(id,'viewer')
+    expect(first.headers.get('content-type')).toBe('image/webp')
+    expect(first.headers.get('cache-control')).toBe('private, no-store')
+    expect(first.headers.get('x-content-type-options')).toBe('nosniff')
+    const firstBytes=Buffer.from(await first.arrayBuffer())
+    expect(firstBytes).not.toEqual(Buffer.from(await fallback.arrayBuffer()))
+
+    store.db.close()
+    store=new Store(store.config)
+    handlers.clear()
+    media(store,((method,path,handler)=>handlers.set(method+' '+path,handler)) as Routes)
+    expect(Buffer.from(await (await getPreview(id,'owner')).arrayBuffer())).toEqual(firstBytes)
+    await problem(()=>getPreview(id,'editor'),403)
+    store.run("INSERT INTO roles(id,name,color,position,allow,deny,system) VALUES('preview-manager','Preview manager','#000000',10,?,'[]',0)",'["files.manage"]')
+    store.run("INSERT INTO membership(userId,roleId) VALUES('editor','preview-manager')")
+    expect(store.user('editor').permissions).toEqual(['files.manage'])
+    const replacement=await sharp({create:{...surface,width:16,background:'green'}}).jpeg({progressive:true}).toBuffer()
+    expect(await postPreview(id,'editor',replacement,'image/jpeg')).toEqual({ok:true})
+    const fresh=await getPreview(id,'viewer')
+    const freshBytes=Buffer.from(await fresh.arrayBuffer())
+    expect(await sharp(freshBytes).metadata()).toMatchObject({width:16,height:8,format:'webp'})
+    expect(freshBytes).not.toEqual(firstBytes)
+    const head=await getPreview(id,'viewer',false,'HEAD')
+    expect(head.headers.get('content-length')).toBe(String(freshBytes.byteLength))
+    expect(await head.text()).toBe('')
+
+    await call('POST','/api/drive/action',request('owner',{action:'trash',ids:[id]}))
+    await problem(()=>postPreview(id,'editor',png),404)
+    await problem(()=>getPreview(id,'owner'),404)
+    await call('POST','/api/drive/action',request('owner',{action:'purge',ids:[id]}))
+    expect(store.one('SELECT 1 FROM drive_previews WHERE fileId=?',id)).toBeNull()
+  })
+
+  it('serves browser previews for common Drive videos and deletes the preview with the video',async()=>{
+    const {id}=await uploadMedia('video.mp4',Buffer.from('000000106674797069736f6d00000000','hex'),true)
+    expect((await getPreview(id,'viewer',true)).status).toBe(404)
+    const webp=await sharp({create:{width:8,height:8,channels:4,background:'#ff001080'}}).webp().toBuffer()
+    await problem(()=>postPreview(id,'viewer',webp,'image/webp'),403)
+    expect(await postPreview(id,'owner',webp,'image/webp')).toEqual({ok:true})
+    const preview=await getPreview(id,'viewer',true)
+    expect(preview.status).toBe(200)
+    expect(await sharp(Buffer.from(await preview.arrayBuffer())).metadata()).toMatchObject({width:8,height:8,format:'webp',hasAlpha:true})
+    await problem(()=>call('GET','/api/shared-drive/files/:id',new Request('http://localhost/api/shared-drive/files/'+id+'?preview=1'),{id}),401)
+    await call('POST','/api/shared-drive/files/:id/delete',request('owner'),{id})
+    expect(store.one('SELECT 1 FROM shared_drive_previews WHERE fileId=?',id)).toBeNull()
+    await problem(()=>postPreview(id,'owner',webp,'image/webp'),404)
+  })
+
+  it('rejects invalid, oversized and animated uploads without replacing the saved preview',async()=>{
+    const png=await sharp({create:{width:8,height:8,channels:3,background:'red'}}).png().toBuffer()
+    const {id}=await uploadMedia('image.png',png)
+    const {id:textId}=await uploadMedia('document.txt',Buffer.from('text'))
+    await problem(()=>postPreview(textId,'owner',png),415)
+    expect(await postPreview(id,'owner',png)).toEqual({ok:true})
+    const before=Buffer.from(await (await getPreview(id,'owner')).arrayBuffer())
+    const wide=await sharp({create:{width:321,height:8,channels:3,background:'red'}}).png().toBuffer()
+    const animated=await sharp(Buffer.from([255,0,0,0,0,255]),{raw:{width:1,height:2,channels:3,pageHeight:1}})
+      .webp({delay:[100,100]}).toBuffer()
+    expect((await sharp(animated).metadata()).pages).toBe(2)
+    const animatedPng=Buffer.concat([png.subarray(0,33),Buffer.from('000000086163544c0000000200000000f38d9370','hex'),png.subarray(33)])
+    const largeBody=new ReadableStream<Uint8Array>({
+      start(controller){
+        controller.enqueue(new Uint8Array(512*1024))
+        controller.enqueue(new Uint8Array(1))
+        controller.close()
+      }
+    })
+    await problem(()=>postPreview(id,'owner',largeBody),413)
+    await problem(()=>postPreview(id,'owner',png,'image/png',{'content-length':String(512*1024+1)}),413)
+    await problem(()=>postPreview(id,'owner',png,'image/gif'),415)
+    await problem(()=>postPreview(id,'owner',png,'image/jpeg'),400)
+    await problem(()=>postPreview(id,'owner',png.subarray(0,-8)),400)
+    await problem(()=>postPreview(id,'owner',wide),400)
+    await problem(()=>postPreview(id,'owner',animated,'image/webp'),400)
+    await problem(()=>postPreview(id,'owner',animatedPng),400)
+    expect(Buffer.from(await (await getPreview(id,'owner')).arrayBuffer())).toEqual(before)
   })
 
   it('keeps the common disk separate and creates public links only on request',async()=>{

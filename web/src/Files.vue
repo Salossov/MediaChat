@@ -2,7 +2,7 @@
 import {computed,ref,nextTick,onMounted,onUnmounted,watch} from 'vue'
 import {HardDrive,Users,Clock3,Star,Trash2,FolderPlus,FolderOpen,FolderUp,FilePlus,Plus,Upload,Search,LayoutGrid,List,ListVideo,Link2,Download,Copy,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Cloud,Shield,Eye,Ellipsis,Sticker,MessageCircle} from 'lucide-vue-next'
 import {useSite} from './store'
-import {editorFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,type FileItem} from './api'
+import {editorFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,generateDrivePreview,type FileItem} from './api'
 import {createClientId,messengerApi} from './messengerApi'
 import {isStickerImageSource,prepareStickerSource} from './stickerSource'
 import {useDiskTransfers} from './disk-transfer'
@@ -14,6 +14,8 @@ import DriveFileName from './DriveFileName.vue'
 import MediaViewerDialog from './MediaViewerDialog.vue'
 import WaterMediaPlaylists from './WaterMediaPlaylists.vue'
 import {viewerKind} from './mediaViewer'
+import {ImagePlus} from 'lucide-vue-next'
+import {canPreview} from './drivePreview'
 import type {ChatNameStyle} from './api'
 import type {RoleGradientStop} from './roleGradient'
 import './workspace-surfaces.css'
@@ -649,6 +651,38 @@ watch(busy,isBusy=>{
   deferredRefresh=false
   void refresh().catch(()=>{})
 })
+const previewBatch=ref<AbortController>()
+const previewReport=ref('')
+const previewTargets=computed(()=>(ids.value.length?chosen.value:visible.value)
+  .filter(isFile).filter(item=>!item.trashedAt&&canPreview(item)))
+function cancelPreviews(){
+  previewBatch.value?.abort()
+  previewBatch.value=undefined
+  previewReport.value=''
+}
+watch([target,scope,folder,canManage,()=>site.user?.id],cancelPreviews)
+onUnmounted(cancelPreviews)
+async function generatePreviews(){
+  if(!canManage.value||previewBatch.value||inTrash.value)return
+  const files=previewTargets.value
+  const controller=new AbortController()
+  previewBatch.value=controller
+  let done=0,failed=0
+  for(const item of files){
+    if(controller.signal.aborted)break
+    previewReport.value=`Превью · ${done+failed} из ${files.length}`
+    try{
+      if(await generateDrivePreview(item,controller.signal))done++
+      else failed++
+    }catch{
+      if(!controller.signal.aborted)failed++
+    }
+  }
+  if(previewBatch.value!==controller)return
+  previewBatch.value=undefined
+  previewReport.value=(controller.signal.aborted?'Остановлено. ':'')+`Готово превью · ${done} из ${files.length}`+
+    (failed?`. Не удалось обработать · ${failed}`:'')
+}
 function refreshPlaylistLinks(){
   if(busy.value){deferredRefresh=true;return}
   void run(()=>refresh())
@@ -779,6 +813,14 @@ function drop(e:DragEvent,i?:Item){
       <button v-if="canManage" class="drive-admin-toggle" :aria-pressed="admin" @click="adminTargetId=admin?null:''">
         <Shield :size="17"/>{{admin?'Выйти из режима':'Админ-режим'}}
       </button>
+      <button v-if="canManage&&!inTrash" type="button" class="drive-admin-toggle"
+        :disabled="!previewBatch&&!previewTargets.length"
+        :title="ids.length?'Обработать выбранные изображения и видео':'Обработать видимые изображения и видео, включая длинные ролики'"
+        @click="previewBatch?previewBatch.abort():generatePreviews()">
+        <X v-if="previewBatch" :size="17"/><ImagePlus v-else :size="17"/>
+        {{previewBatch?'Остановить':ids.length?'Превью выбранных':'Сгенерировать превью'}}
+      </button>
+      <small v-if="previewReport" class="drive-preview-report" role="status">{{previewReport}}</small>
       <div v-if="!admin" class="drive-places">
         <button v-for="([label,glyph],key) in sections" :key="key" :aria-pressed="scope===key" :data-drive="key" @click="go(key)">
           <component :is="glyph" :size="18"/>{{label}}

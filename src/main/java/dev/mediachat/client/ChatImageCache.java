@@ -73,11 +73,20 @@ final class ChatImageCache {
     private record Failure(State state, long retryAfterMs) {}
     private record InFlightTask(long generation, boolean localDecode) {}
     private record ImageData(NativeImage image, int frameWidth, int frameHeight,
-                             int columns, int[] durationsMs) {}
+                             int columns, int[] durationsMs, StickerPlayback stream) {
+        ImageData(NativeImage image, int frameWidth, int frameHeight, int columns, int[] durationsMs) {
+            this(image, frameWidth, frameHeight, columns, durationsMs, null);
+        }
+        void discard() {
+            image.close();
+            if (stream != null) stream.close();
+        }
+    }
     private record ResolvedLookup(ChatMediaDiskCache.LookupResult lookup, String framesMode, String variant) {}
 
     private static final int MAX_RESOLVED_VARIANTS = 256;
     private static final LinkedHashMap<String, Entry> READY = new LinkedHashMap<>(32, 0.75f, true);
+    private static final Map<String, StickerPlayback> PLAYING = new java.util.HashMap<>();
     private static final LinkedHashMap<String, String> RESOLVED_VARIANTS = new LinkedHashMap<>(64, 0.75f, true);
     private static long readyBytes;
     private static final ChatMediaByteCache ENCODED = new ChatMediaByteCache(
@@ -139,6 +148,8 @@ final class ChatImageCache {
 
         Entry cached = READY.get(key);
         if (cached != null) {
+            StickerPlayback playback = PLAYING.get(key);
+            if (playback != null) playback.draw(System.nanoTime());
             readyHits++;
             return cached;
         }
@@ -169,7 +180,8 @@ final class ChatImageCache {
                         ? resolvedMode
                         : (useWaterMedia ? ChatNetwork.FRAMES_MODE_ORIGINAL : ChatNetwork.FRAMES_MODE_MCAN))
                 : null;
-        String variant = animatedRequested ? ("frames=" + framesMode) : "frames=0";
+        String part = useVideoDecoder ? "source" : useWaterMedia ? "raster" : "0";
+        String variant = animatedRequested ? ("frames=" + framesMode + "&stickerPart=" + part) : "frames=0";
 
         // Tier 2: in-memory compressed bytes (survives GPU texture eviction within the session).
         ChatMediaByteCache.Entry memoryEncoded = ENCODED.get(key);
@@ -179,11 +191,11 @@ final class ChatImageCache {
             encodedHits++;
             CompletableFuture.supplyAsync(
                     () -> decodeImage(sessionOrigin, sessionToken, sessionGeneration, key,
-                            memoryEncoded.bytes(), animatedRequested, useWaterMedia),
+                            relativePath, memoryEncoded.bytes(), animatedRequested, useWaterMedia),
                     CACHE_EXECUTOR
             ).whenComplete((imageData, error) -> {
                 if (error != null || imageData == null) {
-                    if (imageData != null) imageData.image().close();
+                    if (imageData != null) imageData.discard();
                     finishInFlight(key, sessionGeneration);
                     handleCorruptOrFailure(sessionOrigin, sessionToken, sessionGeneration, key, variant, error, true);
                     return;
@@ -216,7 +228,7 @@ final class ChatImageCache {
             String activeVariant = resolved.variant();
             if (lookup.status() == ChatMediaDiskCache.LookupStatus.HIT_FRESH) {
                 return decodeFromDisk(sessionOrigin, sessionToken, sessionGeneration,
-                        key, activeVariant, lookup.bytes(), animatedRequested, useWaterMedia, true)
+                        key, relativePath, activeVariant, lookup.bytes(), animatedRequested, useWaterMedia, true)
                         .whenComplete((img, err) -> {
                             if (err == null && img != null && animatedRequested
                                     && !ChatNetwork.FRAMES_MODE_ORIGINAL.equals(activeFramesMode)) {
@@ -229,8 +241,10 @@ final class ChatImageCache {
                     ? lookup.etag() : null;
             String ifModifiedSince = lookup.status() == ChatMediaDiskCache.LookupStatus.REVALIDATE
                     ? lookup.lastModified() : null;
+            String path = animatedRequested && !ChatNetwork.FRAMES_MODE_VIDEO.equals(activeFramesMode)
+                    ? partPath(relativePath, part) : relativePath;
             CompletableFuture<ChatNetwork.ImageFetchResult> fetchFuture = ChatNetwork.fetchImage(
-                    relativePath, sessionOrigin, sessionToken, ifNoneMatch, ifModifiedSince, activeFramesMode);
+                    path, sessionOrigin, sessionToken, ifNoneMatch, ifModifiedSince, activeFramesMode);
             if (ChatNetwork.FRAMES_MODE_VIDEO.equals(activeFramesMode)) {
                 return handleVideoFetch(fetchFuture, lookup, relativePath, sessionOrigin, sessionToken,
                         sessionGeneration, key, activeVariant, true);
@@ -252,7 +266,7 @@ final class ChatImageCache {
                             ImageData decoded;
                             try {
                                 decoded = decodeImage(sessionOrigin, sessionToken, sessionGeneration, key,
-                                        payload, animatedRequested, useWaterMedia);
+                                        relativePath, payload, animatedRequested, useWaterMedia);
                             } catch (RuntimeException error) {
                                 if (disk != null) disk.remove(sessionOrigin, sessionToken, key, activeVariant);
                                 throw error;
@@ -267,7 +281,7 @@ final class ChatImageCache {
                         }
                         payload = response.bytes();
                         if (ChatNetwork.FRAMES_MODE_ORIGINAL.equals(activeFramesMode)
-                                && !AnimatedMedia.isMcan(payload)) {
+                                && !AnimatedMedia.isMcan(payload) && !StickerPlayback.supports(payload)) {
                             ImageData wmDecoded = tryWaterMediaDecode(
                                     sessionOrigin, sessionToken, sessionGeneration, key, payload);
                             if (wmDecoded != null) {
@@ -297,7 +311,7 @@ final class ChatImageCache {
                                     sessionGeneration, key, true);
                         }
                         ImageData decoded = decodeImage(sessionOrigin, sessionToken, sessionGeneration, key,
-                                payload, animatedRequested, useWaterMedia);
+                                relativePath, payload, animatedRequested, useWaterMedia);
                         if (disk != null) {
                             disk.store(sessionOrigin, sessionToken, key, activeVariant, payload, headers, nowMs);
                         }
@@ -308,7 +322,7 @@ final class ChatImageCache {
                     }, CACHE_EXECUTOR);
         }).whenComplete((imageData, error) -> {
             if (error != null || imageData == null) {
-                if (imageData != null) imageData.image().close();
+                if (imageData != null) imageData.discard();
                 finishInFlight(key, sessionGeneration);
                 if (error != null) {
                     handleCorruptOrFailure(sessionOrigin, sessionToken, sessionGeneration, key, variant, error, false);
@@ -318,6 +332,56 @@ final class ChatImageCache {
             scheduleRegister(sessionOrigin, sessionToken, sessionGeneration, key, imageData);
         });
         return null;
+    }
+
+    private static String partPath(String path, String part) {
+        return path + (path.contains("?") ? "&" : "?") + "stickerPart=" + part;
+    }
+
+    // Called only on a worker. Keys include the pack revision/message context and
+    // disk lookups additionally partition by authenticated server and session.
+    private static byte[] loadPage(String origin, String token, long generation, String key,
+                                   String relativePath, int first) {
+        if (!isSessionCurrent(origin, token, generation)) throw new IllegalStateException("Session expired");
+        String variant = "frames=1&stickerPart=" + first;
+        ChatMediaDiskCache disk = ensureDiskCache(origin, token);
+        var cached = disk == null ? ChatMediaDiskCache.LookupResult.MISS
+                : disk.lookup(origin, token, key, variant, System.currentTimeMillis());
+        if (cached.status() == ChatMediaDiskCache.LookupStatus.HIT_FRESH) {
+            recordDiskFreshHit(origin, token, generation);
+            return cached.bytes();
+        }
+        var response = ChatNetwork.fetchImage(partPath(relativePath, Integer.toString(first)),
+                origin, token, cached.etag(), cached.lastModified(), ChatNetwork.FRAMES_MODE_MCAN).join();
+        if (!isSessionCurrent(origin, token, generation)) throw new IllegalStateException("Session expired");
+        var headers = new ChatMediaDiskCache.ResponseHeaders(response.etag(), response.lastModified(),
+                response.cacheControl(), response.contentType(), response.vary());
+        if (response.notModified() && cached.bytes() != null) {
+            if (disk != null) disk.recordNotModified(origin, token, key, variant, headers, System.currentTimeMillis());
+            recordDiskRevalidateHit(origin, token, generation);
+            return cached.bytes();
+        }
+        byte[] bytes = response.bytes();
+        if (!AnimatedMedia.isPage(bytes)) throw new IllegalStateException("Invalid sticker response");
+        if (disk != null) disk.store(origin, token, key, variant, bytes, headers, System.currentTimeMillis());
+        recordNetworkDownload(origin, token, generation);
+        return bytes;
+    }
+
+    static synchronized void releaseIdleStickers() {
+        long now = System.nanoTime();
+        var iterator = PLAYING.entrySet().iterator();
+        while (iterator.hasNext()) {
+            var pair = iterator.next();
+            if (!pair.getValue().idle(now)) continue;
+            pair.getValue().close();
+            Entry entry = READY.remove(pair.getKey());
+            if (entry != null) {
+                readyBytes -= (long) entry.width() * entry.height() * 4L;
+                Minecraft.getInstance().getTextureManager().release(entry.texture());
+            }
+            iterator.remove();
+        }
     }
 
     static synchronized State state(String key) {
@@ -532,7 +596,7 @@ final class ChatImageCache {
                     }
                     byte[] fallbackBytes = fallbackResp.bytes();
                     ImageData decoded = decodeImage(sessionOrigin, sessionToken, sessionGeneration,
-                            key, fallbackBytes, true, false);
+                            key, relativePath, fallbackBytes, true, false);
                     ChatMediaDiskCache disk = diskCache;
                     if (disk != null) {
                         ChatMediaDiskCache.ResponseHeaders fbHeaders =
@@ -596,14 +660,14 @@ final class ChatImageCache {
 
     private static CompletableFuture<ImageData> decodeFromDisk(String sessionOrigin, String sessionToken,
                                                                long sessionGeneration, String key,
-                                                               String variant, byte[] bytes,
+                                                               String relativePath, String variant, byte[] bytes,
                                                                boolean animatedRequested,
                                                                boolean useWaterMedia, boolean fresh) {
         return CompletableFuture.supplyAsync(() -> {
             if (!isSessionCurrent(sessionOrigin, sessionToken, sessionGeneration)) return null;
             try {
                 ImageData decoded = decodeImage(sessionOrigin, sessionToken, sessionGeneration, key,
-                        bytes, animatedRequested, useWaterMedia);
+                        relativePath, bytes, animatedRequested, useWaterMedia);
                 if (fresh) recordDiskFreshHit(sessionOrigin, sessionToken, sessionGeneration);
                 storeEncodedIfCurrent(sessionOrigin, sessionToken, sessionGeneration,
                         key, bytes, animatedRequested);
@@ -617,8 +681,14 @@ final class ChatImageCache {
     }
 
     private static ImageData decodeImage(String sessionOrigin, String sessionToken, long sessionGeneration,
-                                         String key, byte[] bytes, boolean animatedRequested,
+                                         String key, String relativePath, byte[] bytes, boolean animatedRequested,
                                          boolean useWaterMedia) {
+        if (animatedRequested && StickerPlayback.supports(bytes)) {
+            StickerPlayback stream = new StickerPlayback(first -> loadPage(sessionOrigin, sessionToken,
+                    sessionGeneration, key, relativePath, first));
+            NativeImage first = stream.start(bytes);
+            return new ImageData(first, first.getWidth(), first.getHeight(), 1, null, stream);
+        }
         if (animatedRequested && WaterMediaBridge.isWebm(bytes)) {
             ImageData videoDecoded = tryWaterMediaVideoDecode(sessionOrigin, sessionToken, sessionGeneration, key, bytes);
             if (videoDecoded != null) {
@@ -702,9 +772,10 @@ final class ChatImageCache {
     }
 
     private static NativeImage toNativeImage(WaterMediaBridge.DecodedImage decoded) {
-        int width = decoded.width();
-        int height = decoded.height();
-        byte[] rgba = decoded.rgbaPixels();
+        return rgbaImage(decoded.width(), decoded.height(), decoded.rgbaPixels());
+    }
+
+    static NativeImage rgbaImage(int width, int height, byte[] rgba) {
         long byteCount = (long) width * height * 4L;
         if (width <= 0 || height <= 0 || rgba == null || byteCount <= 0L
                 || byteCount > MAX_CACHE_BYTES || rgba.length < byteCount) {
@@ -739,7 +810,7 @@ final class ChatImageCache {
                                          long sessionGeneration, String key, ImageData imageData) {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft == null) {
-            imageData.image().close();
+            imageData.discard();
             finishInFlight(key, sessionGeneration);
             return;
         }
@@ -751,7 +822,7 @@ final class ChatImageCache {
         NativeImage image = data.image();
         finishInFlight(key, sessionGeneration);
         if (!isSessionCurrentLocked(sessionOrigin, sessionToken, sessionGeneration)) {
-            image.close();
+            data.discard();
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();
@@ -759,7 +830,7 @@ final class ChatImageCache {
         int height = image.getHeight();
         long entryBytes = (long) width * height * 4L;
         if (width <= 0 || height <= 0 || entryBytes > MAX_CACHE_BYTES) {
-            image.close();
+            data.discard();
             FAILURES.put(key, new Failure(State.FAILED, System.currentTimeMillis() + RETRY_COOLDOWN_MS));
             return;
         }
@@ -767,7 +838,7 @@ final class ChatImageCache {
         try {
             texture = new DynamicTexture(image);
         } catch (RuntimeException error) {
-            image.close();
+            data.discard();
             FAILURES.put(key, new Failure(State.FAILED, System.currentTimeMillis() + RETRY_COOLDOWN_MS));
             return;
         }
@@ -777,6 +848,12 @@ final class ChatImageCache {
         Entry entry = new Entry(id, width, height, data.frameWidth(), data.frameHeight(),
                 data.columns(), data.durationsMs(), data.durationsMs() != null ? System.nanoTime() : 0L);
         Entry previous = READY.put(key, entry);
+        StickerPlayback old = PLAYING.remove(key);
+        if (old != null) old.close();
+        if (data.stream() != null) {
+            PLAYING.put(key, data.stream());
+            data.stream().attach(texture);
+        }
         if (previous != null) {
             readyBytes -= (long) previous.width() * previous.height() * 4L;
             minecraft.getTextureManager().release(previous.texture());
@@ -833,7 +910,7 @@ final class ChatImageCache {
                                                            long sessionGeneration, String key,
                                                            byte[] bytes, boolean animatedRequested) {
         if (isSessionCurrentLocked(sessionOrigin, sessionToken, sessionGeneration)) {
-            ENCODED.put(key, bytes, animatedRequested);
+            if (!StickerPlayback.supports(bytes)) ENCODED.put(key, bytes, animatedRequested);
         }
     }
 
@@ -919,7 +996,10 @@ final class ChatImageCache {
     private static void evictIfNeeded(Minecraft minecraft) {
         Iterator<Map.Entry<String, Entry>> iterator = READY.entrySet().iterator();
         while ((READY.size() > MAX_ENTRIES || readyBytes > MAX_CACHE_BYTES) && iterator.hasNext()) {
-            Entry removed = iterator.next().getValue();
+            var oldest = iterator.next();
+            Entry removed = oldest.getValue();
+            StickerPlayback stream = PLAYING.remove(oldest.getKey());
+            if (stream != null) stream.close();
             iterator.remove();
             readyBytes -= (long) removed.width() * removed.height() * 4L;
             readyEvictions++;
@@ -936,6 +1016,8 @@ final class ChatImageCache {
         for (Entry entry : READY.values()) {
             if (minecraft != null) minecraft.getTextureManager().release(entry.texture());
         }
+        PLAYING.values().forEach(StickerPlayback::close);
+        PLAYING.clear();
         READY.clear();
         readyBytes = 0L;
         ENCODED.clear();

@@ -20,10 +20,12 @@ describe('mediaDimensions', () => {
     expect(validateDimensions(513, 256, 'sticker', 1).valid).toBe(false)
   })
 
-  it('rejects >120 frames, pixel budget overflow, zero, and non-integers', () => {
+  it('limits frame counts by kind independently of uncompressed pixel count', () => {
     expect(validateDimensions(100, 100, 'sticker', 120).valid).toBe(true)
-    expect(validateDimensions(100, 100, 'sticker', 121).valid).toBe(false)
-    expect(validateDimensions(512, 512, 'sticker', 65).valid).toBe(false)
+    expect(validateDimensions(128, 128, 'emoji', 121).valid).toBe(false)
+    expect(validateDimensions(512, 512, 'sticker', 1800).valid).toBe(true)
+    expect(validateDimensions(512, 512, 'sticker', 1801).valid).toBe(false)
+    expect(validateDimensions(512, 512, 'sticker', 0).valid).toBe(false)
     expect(validateDimensions(0, 64, 'emoji', 1).valid).toBe(false)
     expect(validateDimensions(64.5, 64, 'emoji', 1).valid).toBe(false)
   })
