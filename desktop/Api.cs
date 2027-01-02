@@ -20,12 +20,19 @@ public sealed class Account
     public string handle { get; set; }
     public string minecraftName { get; set; }
     public string chatNameStyle { get; set; }
+    public AccountNameColor[] nameColors { get; set; }
     public string avatarUrl { get; set; }
     public AccountLook look { get; set; }
     public AccountLook effectiveLook { get; set; }
 }
 
 public sealed class AccountLook { public string skin { get; set; } }
+
+public sealed class AccountNameColor
+{
+    public string color { get; set; }
+    public int position { get; set; }
+}
 
 public sealed class ChatNamePreference { public string nameStyle { get; set; } }
 

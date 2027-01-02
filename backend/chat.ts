@@ -69,6 +69,12 @@ const channelId=(raw:unknown)=>str(raw,100)
 const clientId=(raw:unknown)=>str(raw,80)
 const localChannelId=(serverId:string)=>'server:'+serverId
 const NATIVE_MESSAGE_PREFIX='minecraft:'
+const GLOBAL_CHANNEL='global'
+const mergedChannels='SELECT channelId FROM chat_server_merges'
+const mergedScope=`(SELECT 'global' UNION ALL ${mergedChannels})`
+const messageScope=(id:string)=>id===GLOBAL_CHANNEL
+  ?{where:`m.channelId IN ${mergedScope}`,params:[] as string[]}
+  :{where:'m.channelId=?',params:[id]}
 const decodeParam=(raw:string)=>{
   try{return str(decodeURIComponent(raw),100)}
   catch{return str(raw,100)}
@@ -109,12 +115,21 @@ export function chat(s:Store,route:Routes){
     s.run('INSERT INTO chat_channels(id,kind,title,createdAt) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING',id,kind,title,now())
   }
 
-  const messageView=({hasAvatar,avatarRevision,hasSkin,skinRevision,profileId,senderHandle,senderChatNameStyle,senderPalette,replyTargetId,...message}:ChatMessageRow,joined?:string|null)=>{
+  const serverMerge=(id:string)=>id.startsWith('server:')
+    ?s.one<{serverName:string,mergedAt:string}>('SELECT serverName,mergedAt FROM chat_server_merges WHERE channelId=?',id)
+    :null
+  const visibleChannel=(id:string)=>serverMerge(id)?GLOBAL_CHANNEL:id
+
+  const messageView=({hasAvatar,avatarRevision,hasSkin,skinRevision,profileId,senderHandle,senderChatNameStyle,senderPalette,replyTargetId,...message}:ChatMessageRow,joined?:string|null,viewId=message.channelId)=>{
+    const scope=messageScope(viewId)
     const reply=replyTargetId?s.one<{id:string,senderName:string,senderMinecraftName:string,senderChatNameStyle:string|null,text:string,createdAt:string}>(`SELECT m.id,u.name senderName,coalesce(u.minecraftName,u.name) senderMinecraftName,u.chatNameStyle senderChatNameStyle,m.text,m.createdAt
-      FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=? AND m.channelId=?`,replyTargetId,message.channelId):null
+      FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.id=? AND ${scope.where}`,replyTargetId,...scope.params):null
+    const origin=viewId===GLOBAL_CHANNEL?serverMerge(message.channelId):null
     const [color,gradientEnd,gradientStops]=senderPalette?.split('|')??[]
     return {
       ...message,
+      channelId:viewId,
+      ...(origin?{originServerChannelId:message.channelId,originServerName:origin.serverName,importedFromServer:message.createdAt<=origin.mergedAt}:{}),
       source:message.id.startsWith(NATIVE_MESSAGE_PREFIX)?'minecraft':'mediachat',
       senderChatNameStyle:normalizeChatNameStyle(senderChatNameStyle),
       senderNameColors:chatRoleColors(color,storedRoleGradient(color,gradientStops,gradientEnd)),
@@ -209,24 +224,28 @@ export function chat(s:Store,route:Routes){
     const last=s.one<{messageId:string,createdAt:string}>(
       'SELECT messageId,createdAt FROM chat_read_positions WHERE channelId=? AND userId=?',channel.id,userId)
     const joined=joinedAt(channel,userId)
-    const params=[channel.id,userId]
-    let where='channelId=? AND senderId<>?'
-    if(joined){where+=' AND createdAt>=?';params.push(joined)}
-    if(last){where+=' AND (createdAt>? OR (createdAt=? AND id>?))';params.push(last.createdAt,last.createdAt,last.messageId)}
-    const first=s.one<{id:string}>('SELECT id FROM chat_messages WHERE '+where+' ORDER BY createdAt,id LIMIT 1',...params)
-    const count=first?s.one<{cnt:number|string}>('SELECT count(*) cnt FROM chat_messages WHERE '+where,...params)?.cnt:0
-    return {lastReadId:last?.messageId??null,firstUnreadId:first?.id??null,unreadCount:Number(count??0)}
+    const scope=messageScope(channel.id)
+    const params=[...scope.params,userId]
+    let where=scope.where+' AND m.senderId<>?'
+    if(joined){where+=' AND m.createdAt>=?';params.push(joined)}
+    if(last){where+=' AND (m.createdAt>? OR (m.createdAt=? AND m.id>?))';params.push(last.createdAt,last.createdAt,last.messageId)}
+    const first=s.one<{id:string}>('SELECT m.id FROM chat_messages m WHERE '+where+' ORDER BY m.createdAt,m.id LIMIT 1',...params)
+    const count=first?s.one<{cnt:number|string}>('SELECT count(*) cnt FROM chat_messages m WHERE '+where,...params)?.cnt:0
+    const lastReadId=last&&s.one(`SELECT 1 FROM chat_messages m WHERE m.id=? AND ${scope.where}`,last.messageId,...scope.params)
+      ?last.messageId:null
+    return {lastReadId,firstUnreadId:first?.id??null,unreadCount:Number(count??0)}
   }
-  const mediaApi=chatMedia(s,route,{current,getChannel})
+  const mediaApi=chatMedia(s,route,{current,getChannel,messageScope,visibleChannel})
   function messageRows(id:string,limit:number,after?:string,userId?:string){
     const channel=s.one<Channel>('SELECT * FROM chat_channels WHERE id=?',id)
     const joined=channel?.kind==='group'&&!channel.fullHistory&&userId
       ?s.one<{joinedAt:string}>('SELECT joinedAt FROM chat_members WHERE channelId=? AND userId=?',id,userId)?.joinedAt:null
+    const scope=messageScope(id)
     return s.all<ChatMessageRow>(`SELECT ${messageFields}
-      FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.channelId=? ${after?'AND m.createdAt>?':''}
-      ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...(after?[id,after,limit]:[id,limit]))
+      FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE ${scope.where} ${after?'AND m.createdAt>?':''}
+      ORDER BY m.createdAt DESC,m.id DESC LIMIT ?`,...scope.params,...(after?[after,limit]:[limit]))
       .filter(message=>!joined||message.createdAt>=joined).reverse().map(message=>({
-        ...messageView(message,joined),reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+        ...messageView(message,joined,id),reactions:userId?s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
           sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,userId,message.id):[]
       }))
   }
@@ -242,11 +261,13 @@ export function chat(s:Store,route:Routes){
       activeLocalId=ensureServerChannel(presence.serverId,presence.serverName)
       activeLocalName=presence.serverName
     }
+    const mergedServerChannelIds=s.all<{channelId:string}>(mergedChannels+' ORDER BY channelId').map(row=>row.channelId)
+    const activeServerChatMerged=activeLocalId!==null&&mergedServerChannelIds.includes(activeLocalId)
     const serverStatus=!presence.managed?'legacy':presence.serverId!==null?'active':presence.ambiguous?'ambiguous':'absent'
     const channels=s.all<Channel>(`SELECT c.* FROM chat_channels c WHERE c.kind='global'
       OR (c.kind='server' AND c.id=?)
       OR EXISTS(SELECT 1 FROM chat_members m WHERE m.channelId=c.id AND m.userId=?) ORDER BY c.createdAt,c.id`,
-      activeLocalId??'',me.id)
+      activeServerChatMerged?'':activeLocalId??'',me.id)
       .filter(c=>c.kind!=='dm'||!blocked(s,me.id,s.one<{userId:string}>('SELECT userId FROM chat_members WHERE channelId=? AND userId<>?',c.id,me.id)?.userId||''))
     const result=channels.map(channel=>{
       const c={...channel,...readPosition(channel,me.id)}
@@ -267,7 +288,8 @@ export function chat(s:Store,route:Routes){
     })
     return {user:{id:me.id,name:me.name,minecraftName:me.minecraftName,handle:me.handle,chatNameStyle:me.chatNameStyle,
         nameColors:me.nameColors,avatarUrl:me.avatarUrl,look:{skin:me.look.skin},effectiveLook:{skin:me.effectiveLook?.skin??null}},
-      serverStatus,activeServerId:presence.managed?presence.serverId:null,chatMediaMaxBytes:getChatMediaMaxBytes(s),channels:result}
+      serverStatus,activeServerId:presence.managed?presence.serverId:null,activeServerChannelId:activeLocalId,
+      activeServerChatMerged,mergedServerChannelIds,chatMediaMaxBytes:getChatMediaMaxBytes(s),channels:result}
   }
   route('GET','/api/chat',req=>snapshot(req))
   route('POST','/api/chat/snapshot',req=>snapshot(req))
@@ -289,7 +311,8 @@ export function chat(s:Store,route:Routes){
   route('POST','/api/chat/read',async req=>{
     const me=current(req),body=await json(req),id=channelId(body.channelId)
     const channel=getChannel(me.id,id)
-    const message=s.one<{id:string,createdAt:string}>('SELECT id,createdAt FROM chat_messages WHERE id=? AND channelId=?',str(body.messageId,80),id)
+    const scope=messageScope(id)
+    const message=s.one<{id:string,createdAt:string}>(`SELECT m.id,m.createdAt FROM chat_messages m WHERE m.id=? AND ${scope.where}`,str(body.messageId,80),...scope.params)
     const joined=joinedAt(channel,me.id)
     check(message&&(!joined||message.createdAt>=joined),'Сообщение не найдено.',404)
     const result=s.run(`INSERT INTO chat_read_positions(channelId,userId,messageId,createdAt) VALUES(?,?,?,?)
@@ -466,19 +489,20 @@ export function chat(s:Store,route:Routes){
     if(after)check(!before&&!around,'Укажите один курсор истории.')
     else check(!before||!around,'Укажите один курсор истории.')
     const anchor=before??around??after
+    const scope=messageScope(id)
     const cursor=anchor===undefined?null:s.one<{createdAt:string,id:string}>(
-      'SELECT createdAt,id FROM chat_messages WHERE id=? AND channelId=?',anchor,id)
+      `SELECT m.createdAt,m.id FROM chat_messages m WHERE m.id=? AND ${scope.where}`,anchor,...scope.params)
     const joined=joinedAt(channel,me.id)
     if(anchor!==undefined)check(cursor&&(!joined||cursor.createdAt>=joined),'Курсор истории не найден.',400)
-    const params:Array<string|number>=[id]
-    let where='WHERE m.channelId=?'
+    const params=[...scope.params]
+    let where='WHERE '+scope.where
     if(joined){where+=' AND m.createdAt>=?';params.push(joined)}
     const side=cursor?[cursor.createdAt,cursor.createdAt,cursor.id]:[]
     const fields=`SELECT ${messageFields} FROM chat_messages m JOIN users u ON u.id=m.senderId ${where}`
     const load=(filter:string,order:string,values:string[],limit:number)=>
       s.all<ChatMessageRow>(`${fields} ${filter} ORDER BY m.createdAt ${order},m.id ${order} LIMIT ?`,...params,...values,limit)
     const format=(page:ChatMessageRow[])=>page.map(message=>({
-      ...messageView(message,joined),reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
+      ...messageView(message,joined,id),reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
         sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,me.id,message.id)
     }))
     if(after){
@@ -519,6 +543,8 @@ export function chat(s:Store,route:Routes){
     check(!text.startsWith('/'),'Команды остаются в игровом чате.')
     const key=clientId(b.clientId)
     const joined=joinedAt(channel,me.id)
+    const viewId=visibleChannel(id)
+    const scope=messageScope(viewId)
     const {message,insertedChanges,notifyLabel}=s.atomic(()=>{
       const existing=s.one<ChatMessageRow>(`SELECT ${messageFields}
         FROM chat_messages m JOIN users u ON u.id=m.senderId WHERE m.senderId=? AND m.clientId=?`,me.id,key)
@@ -528,7 +554,7 @@ export function chat(s:Store,route:Routes){
       }
       const replyTo=b.replyToId==null?null:str(b.replyToId,80)
       if(replyTo){
-        const target=s.one<{createdAt:string}>('SELECT createdAt FROM chat_messages WHERE id=? AND channelId=?',replyTo,id)
+        const target=s.one<{createdAt:string}>(`SELECT m.createdAt FROM chat_messages m WHERE m.id=? AND ${scope.where}`,replyTo,...scope.params)
         check(target&&(!joined||target.createdAt>=joined),'Не найдено сообщение, на которое вы отвечаете.',404)
       }
       const resolved=mediaApi.resolveAttachment(me,id,b.media,text)
@@ -543,7 +569,7 @@ export function chat(s:Store,route:Routes){
       return {message:saved,insertedChanges:inserted.changes,notifyLabel:resolved.label||'Вложение'}
     })
     if(insertedChanges){
-      publishChatEvent(s,id,channel.kind,'message')
+      publishChatEvent(s,viewId,viewId===GLOBAL_CHANNEL?'global':channel.kind,'message')
     }
     if(insertedChanges&&channel.kind==='dm'){
       const peer=s.one<{userId:string}>('SELECT userId FROM chat_members WHERE channelId=? AND userId<>?',id,me.id)
@@ -559,13 +585,13 @@ export function chat(s:Store,route:Routes){
         if(allowed&&channel.kind==='group'){
           allowed=Boolean(s.one('SELECT 1 FROM chat_members WHERE channelId=? AND userId=?',id,mentioned!.id))
         }
-        if(allowed&&channel.kind==='server'){
+        if(allowed&&channel.kind==='server'&&viewId!==GLOBAL_CHANNEL){
           allowed=canAccessServerChannel(s,mentioned!.id,id)
         }
-        if(allowed&&!blocked(s,me.id,mentioned!.id))notify(s,mentioned!.id,'chat.mention',me.name+' упоминает вас: '+text.slice(0,160),{channelId:id,messageId:message.id})
+        if(allowed&&!blocked(s,me.id,mentioned!.id))notify(s,mentioned!.id,'chat.mention',me.name+' упоминает вас: '+text.slice(0,160),{channelId:viewId,messageId:message.id})
       }
     }
-    return {message:messageView(message,joined)}
+    return {message:messageView(message,joined,viewId)}
   })
 
   route('POST','/api/chat/group',async(req)=>{
@@ -823,7 +849,10 @@ export function chat(s:Store,route:Routes){
         NATIVE_MESSAGE_PREFIX+uuid(),id,user.id,NATIVE_MESSAGE_PREFIX+eventId,text,stamp)
       return inserted.changes?id:null
     })
-    if(changedChannel)publishChatEvent(s,changedChannel,'server','message')
+    if(changedChannel){
+      const viewId=visibleChannel(changedChannel)
+      publishChatEvent(s,viewId,viewId===GLOBAL_CHANNEL?'global':'server','message')
+    }
     return {ok:true}
   })
 
@@ -902,13 +931,13 @@ export function chat(s:Store,route:Routes){
     check(/^:[a-z_]+:$|^sticker\/[0-9]{1,2}$/.test(emoji),'Некорректная реакция.')
     const row=s.one<{channelId:string}>('SELECT channelId FROM chat_messages WHERE id=?',messageId)
     check(row,'Сообщение не найдено.',404)
-    const channel=getChannel(me.id,row.channelId)
+    const channel=getChannel(me.id,visibleChannel(row.channelId))
     s.atomic(()=>{
       s.run('UPDATE chat_messages SET text=text WHERE id=?',messageId)
       const removed=s.run('DELETE FROM chat_reactions WHERE messageId=? AND userId=? AND emoji=?',messageId,me.id,emoji)
       if(!removed.changes)s.run('INSERT INTO chat_reactions(messageId,userId,emoji,createdAt) VALUES(?,?,?,?)',messageId,me.id,emoji,now())
     })
-    publishChatEvent(s,row.channelId,channel.kind,'reaction')
+    publishChatEvent(s,channel.id,channel.kind,'reaction')
     return {reactions:s.all<{emoji:string,count:number,me:number}>(`SELECT emoji,count(*) count,
       sum(CASE WHEN userId=? THEN 1 ELSE 0 END) me FROM chat_reactions WHERE messageId=? GROUP BY emoji`,me.id,messageId)}
   })

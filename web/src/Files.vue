@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed,ref,nextTick,onMounted,onUnmounted,watch} from 'vue'
-import {HardDrive,Users,Clock3,Star,Trash2,Folder,FolderPlus,FolderOpen,Upload,Search,LayoutGrid,List,Link2,Download,Copy,File as FileIcon,Music,Film,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Image as ImageIcon,Cloud,Shield,Eye,Ellipsis,Sticker,MessageCircle} from 'lucide-vue-next'
+import {HardDrive,Users,Clock3,Star,Trash2,FolderPlus,FolderOpen,FolderUp,FilePlus,Plus,Upload,Search,LayoutGrid,List,ListVideo,Link2,Download,Copy,PenLine,MoveRight,RefreshCw,ChevronRight,X,LoaderCircle,UserPlus,Undo2,Scissors,ArrowLeft,Cloud,Shield,Eye,Ellipsis,Sticker,MessageCircle} from 'lucide-vue-next'
 import {useSite} from './store'
 import {editorFile,errorText,get,post,siteUrl,webUrl,publishWaterMedia,type FileItem} from './api'
 import {createClientId,messengerApi} from './messengerApi'
@@ -8,19 +8,27 @@ import {isStickerImageSource,prepareStickerSource} from './stickerSource'
 import {useDiskTransfers} from './disk-transfer'
 import EntityPicker from './EntityPicker.vue'
 import PlayerAvatar from './PlayerAvatar.vue'
+import PlayerIdentity from './PlayerIdentity.vue'
+import DriveThumbnail from './DriveThumbnail.vue'
+import DriveFileName from './DriveFileName.vue'
+import MediaViewerDialog from './MediaViewerDialog.vue'
+import WaterMediaPlaylists from './WaterMediaPlaylists.vue'
+import {viewerKind} from './mediaViewer'
+import type {ChatNameStyle} from './api'
+import type {RoleGradientStop} from './roleGradient'
 import './workspace-surfaces.css'
 import './files.css'
 
 type Role='viewer'|'editor'
 type Item={id:string,name:string,parentId:string|null,ownerId:string,ownerName:string,createdAt:string,starred:boolean,trashedAt:string|null,access:Role|'owner',grants:{id:string,name:string,role:Role}[]}
 type DriveFile=FileItem&Item&{linkActive?:boolean}
-type Player={id:string,name:string,avatarUrl?:string|null,skinUrl?:string|null}
+type Player={id:string,name:string,minecraftName?:string|null,handle?:string|null,chatNameStyle?:ChatNameStyle,avatarUrl?:string|null,skinUrl?:string|null,nameColors?:readonly RoleGradientStop[]}
 type AdminFolder=Pick<Item,'id'|'name'|'parentId'|'ownerId'|'ownerName'|'createdAt'>
 type AdminDrive={user:Player,folders:AdminFolder[],files:(AdminFolder&Pick<FileItem,'url'|'mime'|'size'>&{linkActive:boolean})[]}
 type AdminFile=FileItem&{trashedAt:string|null,linkActive?:boolean}
 type Disk={files:DriveFile[],folders:Item[]}&({quota:number,used:number}|{user:Player})
 const sections={mine:['Мой диск',HardDrive],common:['Общий диск',Cloud],shared:['Доступные мне',Users],recent:['Недавние',Clock3],stars:['Избранное',Star],links:['По ссылке',Link2],trash:['Корзина',Trash2]} as const
-const titles={create:'Новая папка',rename:'Переименовать',move:'Переместить',access:'Управление доступом',trash:'В корзину',purge:'Удалить навсегда',preview:'Просмотр',quota:'Квота общего диска'}
+const titles={create:'Создать папку',text:'Создать файл',rename:'Переименовать',move:'Переместить',access:'Управление доступом',trash:'В корзину',purge:'Удалить навсегда',quota:'Квота общего диска'}
 const site=useSite()
 const transfers=useDiskTransfers()
 const selectedId=defineModel<string>('selectedId',{required:true})
@@ -35,6 +43,7 @@ const contextMenuEl=ref<HTMLElement>()
 const driveUsers=ref<Player[]>([]),usersLoading=ref(false),usersError=ref(''),retryUsers=ref(0)
 const emit=defineEmits<{edit:[file:File];sticker:[file:File]}>()
 const chatDialog=ref<HTMLDialogElement>()
+const playlistsDialog=ref<InstanceType<typeof WaterMediaPlaylists>>()
 const chatDialogFile=ref<DriveFile|null>(null)
 const chatChannels=ref<Array<{id:string;title:string;kind:string}>>([])
 const chatChannelId=ref('')
@@ -42,12 +51,18 @@ const chatLoading=ref(false),chatSending=ref(false),chatError=ref(''),chatMaxByt
 const disk=ref<Disk>(),scope=ref<keyof typeof sections>('mine'),folder=ref<string|null>(null)
 const isCommon=computed(()=>admin.value?target.value==='':scope.value==='common')
 const query=ref(''),filter=ref('all'),type=ref('all'),sort=ref('newest'),grid=ref(false)
-const busy=ref(false),error=ref(''),status=ref(''),dragging=ref(false),previewError=ref(false)
+const busy=ref(false),error=ref(''),status=ref(''),dragging=ref(false)
+const hovering=ref<string>(),previewId=ref<string>(),previewOpen=ref(false)
+const uploader=ref<Player>()
 let deferredRefresh=false
 const ids=ref<string[]>([]),dialog=ref<HTMLDialogElement>(),mode=ref<keyof typeof titles>('create')
 const entry=ref(''),role=ref<Role>('viewer'),destination=ref('root'),modalError=ref('')
+const textDraft=ref('')
+const textTooLarge=computed(()=>new TextEncoder().encode(textDraft.value).byteLength>256*1024)
 const dialogPicker=ref<InstanceType<typeof EntityPicker>>()
 const dialogInput=ref<HTMLInputElement>(),inspector=ref<HTMLElement>()
+const addOpen=ref(false),addMenu=ref<HTMLElement>(),addTrigger=ref<HTMLButtonElement>()
+const fileInput=ref<HTMLInputElement>(),folderInput=ref<HTMLInputElement>()
 const players=ref<Player[]>([])
 let generation=0
 onUnmounted(()=>{generation++;detachMenuListeners()})
@@ -62,10 +77,29 @@ const index=computed(()=>new Map(all.value.map(i=>[i.id,i])))
 const active=computed(()=>folder.value?index.value.get(folder.value):null)
 const inTrash=computed(()=>!admin.value&&scope.value==='trash')
 const canAdd=computed(()=>!!disk.value&&site.can('files.upload')&&(isCommon.value||(!admin.value&&!inTrash.value&&active.value?.access!=='viewer'&&(!!folder.value||scope.value==='mine'))))
+const canAddFolder=computed(()=>canAdd.value&&!isCommon.value)
 const onlyOwned=computed(()=>chosen.value.every(i=>i.access==='owner'))
 const personal=computed(()=>!admin.value&&!isCommon.value&&current.value?.access==='owner')
 const chosen=computed(()=>ids.value.map(id=>index.value.get(id)).filter((i):i is Item=>!!i))
+const playlistFiles=computed(()=>chosen.value.filter(i=>isFile(i)&&!i.trashedAt&&i.access==='owner'&&kind(i)==='video'))
+const playlistAction=computed(()=>site.can('files.share')&&playlistFiles.value.length>=2&&playlistFiles.value.length===chosen.value.length)
+const playlistTitle=computed(()=>playlistFiles.value.length>20?site.t('Выберите не больше 20 видео','Select up to 20 videos'):site.t('Создать плейлист','Create playlist'))
 const current=computed(()=>chosen.value.length===1?chosen.value[0]:null)
+watch(()=>current.value?.ownerId,async(id,_,onCleanup)=>{
+  uploader.value=undefined
+  if(!id)return
+  const me=site.user
+  if(me?.id===id){
+    uploader.value={...me,skinUrl:me.effectiveLook?.skin??me.look.skin}
+  }
+  if(!site.can('game.join'))return
+  let valid=true
+  onCleanup(()=>{valid=false})
+  try{
+    const player=await get<Player>('/api/chat/player?userId='+encodeURIComponent(id))
+    if(valid)uploader.value=player
+  }catch{}
+})
 const shareOptions=computed(()=>{
   const excluded=new Set([site.user?.id,...current.value?.grants.map(grant=>grant.id)??[]])
   const names=new Map<string,Pick<Player,'avatarUrl'|'skinUrl'>>()
@@ -80,6 +114,17 @@ const shareOptions=computed(()=>{
 })
 const file=computed(()=>current.value&&isFile(current.value)?current.value:null)
 const url=computed(()=>file.value&&!file.value.trashedAt&&siteUrl(file.value.url))
+const previewFile=computed(()=>{
+  const item=previewId.value?index.value.get(previewId.value):undefined
+  return item&&isFile(item)&&!item.trashedAt?item:null
+})
+const previewItem=computed(()=>{
+  const media=previewFile.value
+  if(!media)return null
+  const src=siteUrl(media.url)
+  return src?{id:media.id,name:media.name,url:src,mime:media.mime,size:media.size,detail:'Загрузил '+media.ownerName}:null
+})
+watch(previewOpen,open=>{if(!open)previewId.value=undefined})
 const link=computed(()=>file.value?.shareUrl&&webUrl(file.value.shareUrl)?.href)
 const canModerate=computed(()=>admin.value||(isCommon.value&&current.value?.ownerId===site.user?.id))
 const allStars=computed(()=>chosen.value.every(i=>i.starred))
@@ -110,7 +155,9 @@ const places=computed(()=>{
 })
 const fmt=new Intl.DateTimeFormat('ru',{day:'numeric',month:'short',year:'numeric'})
 const bytes=(n:number)=>{const unit=n>=1024**3?3:n>=1024**2?2:n>=1024?1:0;return (n/1024**unit).toLocaleString('ru',{maximumFractionDigits:1})+' '+['Б','КиБ','МиБ','ГиБ'][unit]}
-const kind=(item:Item)=>isFile(item)?item.mime.split('/')[0]:'folder'
+function kind(item:Item){
+  return isFile(item)?viewerKind(item):'folder'
+}
 const shared=(item:Item)=>!!(isFile(item)&&(item.shareUrl||item.waterUri||item.linkActive))
 const recentKey='mediachat.recent.'+site.user?.id
 function readRecent():Map<string,string>{
@@ -129,12 +176,11 @@ function itemDate(i:Item){
   if(scope.value==='recent')return opened.value.get(i.id)??i.createdAt
   return i.trashedAt||i.createdAt
 }
-const icon=(item:Item)=>({image:ImageIcon,folder:Folder,video:Film,audio:Music}[kind(item)]??FileIcon)
 const visible=computed(()=>{
   const term=query.value.trim().toLocaleLowerCase('ru')
   const rows=all.value.filter(i=>{
     if(!!i.trashedAt!==inTrash.value)return false
-    const searchable=isCommon.value?i.name+' '+i.ownerName:i.name
+    const searchable=i.name+' '+i.ownerName
     if(term&&!searchable.toLocaleLowerCase('ru').includes(term))return false
     if(type.value!=='all'&&kind(i)!==type.value)return false
     if(filter.value==='shared'&&!shared(i))return false
@@ -168,7 +214,6 @@ watch(visible,rows=>{
   if(ids.value.some(id=>!shown.has(id)))select(ids.value.filter(id=>shown.has(id)))
   if(contextMenu.value&&!shown.has(contextMenu.value.file.id))closeContextMenu()
 })
-watch(current,()=>{previewError.value=false})
 watch(entry,value=>{if(mode.value==='access'&&value.length>16)entry.value=value.slice(0,16)})
 function choose(i:Item,toggle=false){
   if(admin.value||isCommon.value)toggle=false
@@ -178,6 +223,7 @@ function choose(i:Item,toggle=false){
 }
 function go(section:keyof typeof sections,id:string|null=null){
   closeContextMenu()
+  closeAddMenu()
   scope.value=section;folder.value=id
   query.value='';filter.value=type.value='all';select([])
   if(section==='recent'){
@@ -186,8 +232,16 @@ function go(section:keyof typeof sections,id:string|null=null){
   }
 }
 function open(i:Item){
-  if(isFile(i)){if(!inTrash.value){choose(i);if(!i.trashedAt)show('preview')}}
-  else go(scope.value,i.id)
+  if(!isFile(i)){go(scope.value,i.id);return}
+  if(i.trashedAt){choose(i);return}
+  if(!admin.value&&!isCommon.value)recordOpen(i.id)
+  hovering.value=undefined
+  previewId.value=i.id
+  previewOpen.value=true
+}
+function clickItem(event:MouseEvent,item:Item){
+  if(!admin.value&&!isCommon.value&&(event.ctrlKey||event.metaKey||event.shiftKey))choose(item,true)
+  else open(item)
 }
 function selectAdminDrive(id=''){
   if(!canManage.value)return
@@ -328,9 +382,7 @@ function runPersonal(fn:Parameters<typeof run>[0]){
 }
 function previewFromMenu(item:DriveFile){
   closeContextMenu()
-  if(item.trashedAt)return
-  select([item.id])
-  show('preview')
+  open(item)
 }
 function confirmAdminAction(action:'revoke'|'delete',targetFile:DriveFile|null=file.value){
   if(!canModerate.value||busy.value||!targetFile)return
@@ -348,10 +400,12 @@ function executeAdminAction(){
   const endpoint=(isCommon.value?'/api/shared-drive/files/':'/api/files/')+encodeURIComponent(item.id)
   return run(async valid=>{
     if(action==='revoke'){
-      const updated=await post<AdminFile>(endpoint+'/share',{enabled:false})
+      const updated=await post<AdminFile>(endpoint+'/share',isCommon.value?{enabled:false}:{enabled:false,revokePlaylists:true})
       if(!valid()||!disk.value)return
       disk.value.files=disk.value.files.map(row=>row.id===item.id?{...row,shareUrl:updated.shareUrl??null,waterUri:null,linkActive:false}:row)
-      site.note('Публичная ссылка отозвана')
+      if(!isCommon.value)await refresh()
+      if(!valid())return
+      site.note(isCommon.value?'Публичная ссылка отозвана':'Публичные ссылки отозваны')
     }else{
       await post(endpoint+'/delete')
       if(!valid()||!disk.value)return
@@ -380,6 +434,8 @@ watch([target,isCommon,()=>site.user?.id],([id,common],[previous])=>{
   generation++
   deferredRefresh=false
   closeContextMenu()
+  closeAddMenu()
+  previewOpen.value=false
   const focus=id===null&&!common?selectedId.value:''
   if(id!==null||common)selectedId.value=''
   dialog.value?.close()
@@ -416,7 +472,10 @@ function show(task:typeof mode.value){
     if(!isCommon.value||!site.can('quota.manage')||!disk.value||!('quota' in disk.value))return
     entry.value=String(disk.value.quota/1024**2)
   }else{
-    if((admin.value||isCommon.value)&&task!=='preview')return
+    if(task==='text'){
+      if(!canAdd.value)return
+      textDraft.value=''
+    }else if(admin.value||isCommon.value||task==='create'&&!canAddFolder.value)return
     entry.value=task==='rename'?current.value?.name??'':''
   }
   mode.value=task
@@ -445,6 +504,17 @@ function action(op:'star'|'restore'|'trash'|'rename'|'move'|'purge'|'create',tar
 }
 function submit(){
   const op=mode.value
+  if(op==='text'){
+    if(!canAdd.value||textTooLarge.value)return
+    return run(async valid=>{
+      const created=await post<FileItem>('/api/drive/text-files',{
+        name:entry.value.trim(),content:textDraft.value,parentId:isCommon.value?null:folder.value,shared:isCommon.value
+      })
+      if(!valid())return
+      dialog.value?.close()
+      await refresh(created.id)
+    })
+  }
   if(op==='quota'){
     const quota=Math.round(Number(entry.value.replace(',','.'))*1024**2)
     return run(async valid=>{
@@ -459,7 +529,7 @@ function submit(){
     if(!places.value.some(item=>item.value===destination.value))return
     return action(op,destination.value==='root'?null:destination.value)
   }
-  if(op!=='preview')return action(op)
+  return action(op)
 }
 function grant(name:string,value:Role|null){
   return runPersonal(async valid=>{
@@ -579,13 +649,100 @@ watch(busy,isBusy=>{
   deferredRefresh=false
   void refresh().catch(()=>{})
 })
+function refreshPlaylistLinks(){
+  if(busy.value){deferredRefresh=true;return}
+  void run(()=>refresh())
+}
 function upload(incoming:File[]){
   if(!incoming.length||!canAdd.value||!site.user?.id)return
   transfers.enqueue(incoming,{folderId:folder.value,shared:isCommon.value})
 }
+function closeAddMenu(restoreFocus=false){
+  if(!addOpen.value)return
+  addOpen.value=false
+  if(restoreFocus)addTrigger.value?.focus()
+}
+function addMenuItems(){return Array.from(addMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')??[])}
+async function openAddMenu(){
+  if(!canAdd.value||busy.value)return
+  addOpen.value=true
+  await nextTick()
+  addMenuItems()[0]?.focus()
+}
+function onAddMenuKey(event:KeyboardEvent){
+  if(event.key==='Escape'){
+    event.preventDefault()
+    closeAddMenu(true)
+    return
+  }
+  const items=addMenuItems(),current=items.indexOf(document.activeElement as HTMLButtonElement)
+  if(!items.length)return
+  const next=event.key==='Home'?0:event.key==='End'?items.length-1:
+    event.key==='ArrowDown'?(current+1)%items.length:event.key==='ArrowUp'?(current-1+items.length)%items.length:-1
+  if(next<0)return
+  event.preventDefault()
+  items[next].focus()
+}
+function onAddMenuBlur(event:FocusEvent){
+  const next=event.relatedTarget
+  if(next instanceof Node&&(addMenu.value?.contains(next)||addTrigger.value?.contains(next)))return
+  closeAddMenu()
+}
+watch(addOpen,(open,_,onCleanup)=>{
+  if(!open)return
+  const closeOutside=(event:PointerEvent)=>{
+    if(!(event.target instanceof Node))return
+    if(!addMenu.value?.contains(event.target)&&!addTrigger.value?.contains(event.target))closeAddMenu()
+  }
+  window.addEventListener('pointerdown',closeOutside)
+  onCleanup(()=>window.removeEventListener('pointerdown',closeOutside))
+})
+function addChoice(choice:'upload'|'uploadFolder'|'create'|'text'){
+  closeAddMenu(true)
+  if(!canAdd.value||busy.value)return
+  if(choice==='upload')fileInput.value?.click()
+  else if(choice==='uploadFolder')folderInput.value?.click()
+  else show(choice)
+}
 function pick(e:Event){
   const el=e.target as HTMLInputElement
   upload(Array.from(el.files??[]));el.value=''
+}
+function pickFolder(event:Event){
+  const input=event.target as HTMLInputElement
+  const incoming=Array.from(input.files??[])
+  input.value=''
+  if(!incoming.length||!canAddFolder.value||!site.user?.id)return
+  const parentId=folder.value,userId=site.user.id
+  return run(async valid=>{
+    const folders:Array<{name:string,parent:number|null}>=[]
+    const byPath=new Map<string,number>(),groups=new Map<number,File[]>()
+    for(const file of incoming){
+      const segments=file.webkitRelativePath.split('/')
+      segments.pop()
+      if(!segments.length||segments.some(segment=>!segment))throw new Error('Браузер не передал структуру папки.')
+      let parent:number|null=null,path=''
+      for(const name of segments){
+        path+='/'+name
+        let current=byPath.get(path)
+        if(current===undefined){
+          current=folders.length
+          byPath.set(path,current)
+          folders.push({name,parent})
+        }
+        parent=current
+      }
+      const index=parent!
+      const files=groups.get(index)
+      if(files)files.push(file)
+      else groups.set(index,[file])
+    }
+    status.value='Создаем папки…'
+    const {folderIds}=await post<{folderIds:string[]}>('/api/drive/folder-tree',{parentId,folders})
+    if(!valid()||site.user?.id!==userId)return
+    for(const [index,files] of groups)transfers.enqueue(files,{folderId:folderIds[index],shared:false})
+    await refresh()
+  })
 }
 function startDrag(e:DragEvent,i:Item){
   if(admin.value||isCommon.value)return
@@ -603,16 +760,31 @@ function drop(e:DragEvent,i?:Item){
   <div class="drive" :class="{dragging,'drive-admin':admin||isCommon}" @dragover.prevent="dragging=canAdd&&!!$event.dataTransfer?.types.includes('Files')"
     @dragleave="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node)&& (dragging=false)" @drop.prevent="drop($event)">
     <aside class="drive-rail" aria-label="Разделы диска">
-      <label v-if="(!admin||isCommon)&&site.can('files.upload')" class="primary ts-button drive-upload" :class="{muted:!canAdd}">
-        <Upload :size="18"/>Загрузить
-        <input id="files-upload" type="file" aria-label="Загрузить файлы" multiple :disabled="!canAdd" @change="pick">
-      </label>
+      <div v-if="(!admin||isCommon)&&site.can('files.upload')" class="drive-create">
+        <button ref="addTrigger" type="button" class="primary ts-button drive-create-trigger" aria-haspopup="menu"
+          :aria-expanded="addOpen" :disabled="!canAdd||busy" @click="addOpen?closeAddMenu():openAddMenu()" @keydown.down.prevent="openAddMenu">
+          <Plus :size="20" aria-hidden="true"/>Добавить
+        </button>
+        <div v-if="addOpen" ref="addMenu" class="drive-context-menu drive-create-menu" role="menu" aria-label="Добавить на диск"
+          @keydown="onAddMenuKey" @focusout="onAddMenuBlur">
+          <button type="button" role="menuitem" tabindex="-1" @click="addChoice('upload')"><Upload :size="16" aria-hidden="true"/>Загрузить файл</button>
+          <button type="button" role="menuitem" tabindex="-1" :disabled="!canAddFolder" @click="addChoice('uploadFolder')"><FolderUp :size="16" aria-hidden="true"/>Загрузить папку</button>
+          <button type="button" role="menuitem" tabindex="-1" :disabled="!canAddFolder" @click="addChoice('create')"><FolderPlus :size="16" aria-hidden="true"/>Создать папку</button>
+          <button type="button" role="menuitem" tabindex="-1" @click="addChoice('text')"><FilePlus :size="16" aria-hidden="true"/>Создать файл</button>
+          <span v-if="isCommon" class="drive-create-note">Папки доступны на личном диске.</span>
+        </div>
+        <input id="files-upload" ref="fileInput" hidden type="file" multiple @change="pick">
+        <input ref="folderInput" hidden type="file" webkitdirectory multiple @change="pickFolder">
+      </div>
       <button v-if="canManage" class="drive-admin-toggle" :aria-pressed="admin" @click="adminTargetId=admin?null:''">
         <Shield :size="17"/>{{admin?'Выйти из режима':'Админ-режим'}}
       </button>
       <div v-if="!admin" class="drive-places">
         <button v-for="([label,glyph],key) in sections" :key="key" :aria-pressed="scope===key" :data-drive="key" @click="go(key)">
           <component :is="glyph" :size="18"/>{{label}}
+        </button>
+        <button type="button" @click="playlistsDialog?.show()">
+          <ListVideo :size="18" aria-hidden="true"/>{{site.t('Плейлисты WaterMedia','WaterMedia playlists')}}
         </button>
       </div>
       <div v-else class="drive-places drive-admin-list" role="group" aria-label="Диски">
@@ -639,7 +811,6 @@ function drop(e:DragEvent,i?:Item){
     <section class="drive-work" aria-label="Содержимое диска">
       <div class="drive-searchbar">
         <label><Search :size="19"/><input v-model="query" type="search" aria-label="Поиск файлов" :placeholder="isCommon?'Имя файла или ник владельца':folder?'Поиск в папке':'Поиск в разделе'"></label>
-        <button v-if="canAdd&&!isCommon" class="secondary" :disabled="busy" @click="show('create')"><FolderPlus :size="17"/>Новая папка</button>
         <button class="icon" aria-label="Обновить диск" title="Обновить" :disabled="busy" @click="run(()=>refresh())"><RefreshCw :size="17"/></button>
       </div>
       <div class="drive-heading">
@@ -660,6 +831,10 @@ function drop(e:DragEvent,i?:Item){
         <button class="icon" aria-label="Снять выделение" @click="select([])"><X :size="18"/></button>
         <strong>Выбрано {{ids.length}}</strong>
         <template v-if="!inTrash">
+          <button v-if="playlistAction" class="drive-playlist-action" type="button" :title="playlistTitle" :aria-label="playlistTitle"
+            :disabled="busy||playlistFiles.length>20" @click="playlistsDialog?.show(playlistFiles)">
+            <ListVideo :size="18" aria-hidden="true"/><span>{{site.t('Создать плейлист','Create playlist')}}</span>
+          </button>
           <button :disabled="busy" :title="allStars?'Убрать из избранного':'В избранное'" :aria-label="allStars?'Убрать из избранного':'В избранное'" @click="action('star')"><Star :size="17" :fill="allStars?'currentColor':'none'"/></button>
           <button v-if="current&&current.access!=='viewer'" :disabled="busy" title="Переименовать" aria-label="Переименовать" @click="show('rename')"><PenLine :size="17"/></button>
           <button v-if="personal" :disabled="busy" title="Открыть доступ" aria-label="Открыть доступ" @click="show('access')"><UserPlus :size="18"/></button>
@@ -672,7 +847,7 @@ function drop(e:DragEvent,i?:Item){
         </template>
       </div>
       <div class="drive-filters">
-        <select v-model="type" aria-label="Фильтр по типу"><option value="all">Все типы</option><option v-if="!isCommon" value="folder">Папки</option><option value="image">Изображения</option><option value="video">Видео</option><option value="audio">Аудио</option></select>
+        <select v-model="type" aria-label="Фильтр по типу"><option value="all">Все типы</option><option v-if="!isCommon" value="folder">Папки</option><option value="image">Изображения</option><option value="video">Видео</option><option value="audio">Аудио</option><option value="text">Текстовые файлы</option></select>
         <select v-if="isCommon" v-model="filter" aria-label="Фильтр по ссылке"><option value="all">Все файлы</option><option value="shared">По ссылке</option><option value="unlinked">Без ссылки</option></select>
         <select v-if="!admin&&!isCommon&&!inTrash" v-model="filter" aria-label="Фильтр по доступу"><option value="all">Любой доступ</option><option value="private">Личные</option><option value="shared">По ссылке</option></select>
         <select v-model="sort" aria-label="Сортировка файлов"><option value="newest">Сначала новые</option><option value="name">По имени</option><option value="size">По размеру</option></select>
@@ -695,17 +870,19 @@ function drop(e:DragEvent,i?:Item){
           <div class="drive-entries" :class="{tiles:grid}">
             <div v-for="i in visible" :key="i.id" class="drive-entry" :class="{picked:ids.includes(i.id)}"
               :draggable="!admin&&!isCommon&&i.access==='owner'&&!inTrash&&!busy" @dragstart="startDrag($event,i)" @dragover.prevent @drop.prevent.stop="drop($event,i)"
+              @pointerenter="$event.pointerType==='mouse'&&(hovering=i.id)" @pointerleave="hovering===i.id&&(hovering=undefined)"
               @contextmenu="onFileContextMenu($event,i)">
               <input v-if="!admin&&!isCommon" type="checkbox" :aria-label="'Выбрать '+i.name" :checked="ids.includes(i.id)" @change="choose(i,true)">
               <button class="drive-item" :data-file-id="isFile(i)?i.id:undefined" :data-folder-id="!isFile(i)?i.id:undefined"
-                :aria-pressed="ids.includes(i.id)" :title="i.name" @click="choose(i,$event.ctrlKey||$event.metaKey||$event.shiftKey)" @dblclick="open(i)"
+                :aria-label="(i.trashedAt&&isFile(i)?'Выбрать ':'Открыть ')+i.name" :title="i.name" @click="clickItem($event,i)"
                 @keydown="($event.key==='ContextMenu'||($event.shiftKey&&$event.key==='F10'))&&onFileContextMenu($event,i)"
                 @keydown.enter.prevent="open(i)" @keydown.f2.prevent="!admin&&!busy&&!inTrash&&i.access!=='viewer'&&(choose(i),show('rename'))">
-                <span class="drive-thumb" :class="kind(i)">
-                  <img v-if="!inTrash&&isFile(i)&&kind(i)==='image'" :src="siteUrl(i.url)" alt="" loading="lazy" draggable="false">
-                  <component v-else :is="icon(i)" :size="grid?42:21" :fill="isFile(i)?'none':'currentColor'" :stroke-width="1.5"/>
+                <DriveThumbnail class="drive-thumb" :kind="kind(i)" :url="!inTrash&&isFile(i)?i.url:undefined"
+                  :size="grid?42:21" :active="hovering===i.id"/>
+                <span class="drive-name">
+                  <DriveFileName :name="i.name" :file="isFile(i)"/>
+                  <small v-if="isFile(i)" :title="'Загрузил '+i.ownerName">{{i.ownerName}}</small>
                 </span>
-                <span class="drive-name"><strong>{{i.name}}</strong><small v-if="isCommon||(!admin&&i.access!=='owner')">{{i.ownerName}}</small></span>
                 <Star v-if="i.starred" class="favorite" :size="14" fill="currentColor"/><Link2 v-if="shared(i)" :size="15"/><Users v-if="i.grants.length" :size="15"/>
               </button>
               <span v-if="!grid" class="drive-date">{{fmt.format(new Date(itemDate(i)))}}</span>
@@ -718,12 +895,18 @@ function drop(e:DragEvent,i?:Item){
           <div class="spread"><h2>{{current.name}}</h2><button class="icon" aria-label="Закрыть сведения" @click="select([])"><X :size="17"/></button></div>
           <div class="drive-preview">
             <button v-if="!file" @click="open(current)"><FolderOpen :size="51"/>Открыть папку</button>
-            <button v-else-if="url&&kind(file)==='image'&&!previewError" @click="show('preview')" aria-label="Увеличить изображение"><img :src="url" :alt="file.name" @error="previewError=true"></button>
-            <video v-else-if="url&&kind(file)==='video'&&!previewError" :src="url" controls preload="metadata" @error="previewError=true"/>
-            <audio v-else-if="url&&kind(file)==='audio'&&!previewError" :src="url" controls preload="metadata" @error="previewError=true"/>
-            <span v-else>{{current.trashedAt?'Файл в корзине':'Предпросмотр недоступен'}}</span>
+            <button v-else-if="url" type="button" class="drive-preview-open" @click="open(file)">
+              <DriveThumbnail class="drive-preview-thumb" :kind="kind(file)" :url="url" :size="36"/>
+              <span><Eye :size="16" aria-hidden="true"/>Просмотр</span>
+            </button>
+            <span v-else>Предпросмотр недоступен</span>
           </div>
-          <div class="drive-meta"><span>Владелец</span><strong>{{current.ownerName}}</strong><span>Ваш доступ</span><strong>{{admin?'Администратор':{owner:'Владелец',viewer:'Просмотр',editor:'Редактор'}[current.access]}}</strong>
+          <div class="drive-meta">
+            <span>{{file?'Загрузил':'Владелец'}}</span>
+            <PlayerIdentity :name="uploader?.name??current.ownerName" :minecraft-name="uploader?.minecraftName"
+              :style="uploader?.chatNameStyle" :handle="uploader?.handle" :avatar-url="uploader?.avatarUrl"
+              :skin-url="uploader?.skinUrl" :name-colors="uploader?.nameColors" :size="24" expandable/>
+            <span>Ваш доступ</span><strong>{{admin?'Администратор':{owner:'Владелец',viewer:'Просмотр',editor:'Редактор'}[current.access]}}</strong>
             <template v-if="file"><span>Размер</span><strong>{{bytes(file.size)}}</strong></template>
           </div>
           <button v-if="allowEdit" class="primary" :disabled="busy" @click="edit"><Scissors :size="17"/>Открыть в редакторе</button>
@@ -770,7 +953,7 @@ function drop(e:DragEvent,i?:Item){
       @close="pending=undefined" @cancel="busy&&$event.preventDefault()">
       <h2 id="drive-confirm-title">{{pending?.action==='delete'?'Удалить файл навсегда?':'Отозвать ссылку?'}}</h2>
       <p id="drive-confirm-file">«{{pending?.file.name}}» · {{pending?.file.ownerName}}</p>
-      <p>{{pending?.action==='delete'?'Восстановить файл будет нельзя.':isCommon?'Публичная ссылка перестанет работать.':'Публичная ссылка и ссылка WaterMedia перестанут работать.'}}</p>
+      <p>{{pending?.action==='delete'?'Восстановить файл будет нельзя.':isCommon?'Публичная ссылка перестанет работать.':'Прямые ссылки и ссылки на плейлисты с этим видео перестанут работать.'}}</p>
       <span v-if="modalError" role="alert" class="error">{{modalError}}</span>
       <div class="actions">
         <button class="subtle" autofocus :disabled="busy" @click="adminDialog?.close()">Отмена</button>
@@ -797,17 +980,17 @@ function drop(e:DragEvent,i?:Item){
         </div>
       </template>
     </dialog>
-    <dialog ref="dialog" :class="{'drive-lightbox':mode==='preview'}" @close="mode='create'" @cancel="busy&&$event.preventDefault()" aria-labelledby="drive-dialog">
-      <div class="spread"><h2 id="drive-dialog">{{mode==='preview'?file?.name:titles[mode]}}</h2><button class="icon" aria-label="Закрыть" :disabled="busy" @click="dialog?.close()"><X :size="19"/></button></div>
-      <template v-if="mode==='preview'&&file&&url">
-        <img v-if="kind(file)==='image'" :src="url" :alt="file.name">
-        <video v-else-if="kind(file)==='video'" :src="url" controls/>
-        <audio v-else-if="kind(file)==='audio'" :src="url" controls/>
-        <a class="link" :href="url" :download="file.name"><Download :size="17"/>Скачать</a>
-      </template>
-      <form v-else-if="mode==='quota'||!admin" @submit.prevent="submit">
+    <MediaViewerDialog v-model:open="previewOpen" :item="previewItem"/>
+    <dialog ref="dialog" @close="mode='create';textDraft=''" @cancel="busy&&$event.preventDefault()" aria-labelledby="drive-dialog">
+      <div class="spread"><h2 id="drive-dialog">{{titles[mode]}}</h2><button class="icon" aria-label="Закрыть" :disabled="busy" @click="dialog?.close()"><X :size="19"/></button></div>
+      <form v-if="mode==='quota'||mode==='text'||!admin" @submit.prevent="submit">
         <label v-if="mode==='quota'">Лимит в МиБ<input ref="dialogInput" v-model="entry" inputmode="decimal" pattern="[0-9]+([.,][0-9]+)?" required></label>
         <label v-else-if="mode==='create'||mode==='rename'">Название<input ref="dialogInput" v-model="entry" required maxlength="180" placeholder="Название"></label>
+        <template v-else-if="mode==='text'">
+          <label>Имя файла<input ref="dialogInput" v-model="entry" required maxlength="180" placeholder="Заметки.txt" :disabled="busy"></label>
+          <label>Содержимое<textarea v-model="textDraft" rows="8" :disabled="busy"/></label>
+          <p v-if="textTooLarge" class="error" role="alert">Текст превышает 256 КиБ.</p>
+        </template>
         <template v-else-if="mode==='access'&&current">
           <p>{{current.name}}</p>
           <small v-if="inherited(current)">Часть прав унаследована от папки. Изменить их можно в настройках доступа к этой папке.</small>
@@ -832,9 +1015,10 @@ function drop(e:DragEvent,i?:Item){
         <template v-else><p>{{chosen.map(i=>i.name).join(', ')}}</p><p>{{mode==='trash'?'Прямые ссылки и выданные права будут отозваны. Объекты можно восстановить из корзины.':'Объекты и содержимое папок будут удалены без возможности восстановления.'}}</p></template>
         <span v-if="modalError" role="alert" class="error">{{modalError}}</span>
         <div class="actions"><button type="button" class="subtle" :disabled="busy" @click="dialog?.close()">{{mode==='access'?'Готово':'Отмена'}}</button>
-          <button v-if="mode!=='access'||site.can('files.share')" class="primary" :class="{danger:mode==='purge'}" :disabled="busy||(mode==='move'&&!destination)">{{mode==='access'?'Предоставить доступ':mode==='create'?'Создать':mode==='quota'?'Сохранить':titles[mode]}}</button>
+          <button v-if="mode!=='access'||site.can('files.share')" class="primary" :class="{danger:mode==='purge'}" :disabled="busy||(mode==='move'&&!destination)||(mode==='text'&&textTooLarge)">{{mode==='access'?'Предоставить доступ':mode==='create'||mode==='text'?'Создать':mode==='quota'?'Сохранить':titles[mode]}}</button>
         </div>
       </form>
     </dialog>
+    <WaterMediaPlaylists ref="playlistsDialog" @changed="refreshPlaylistLinks"/>
   </div>
 </template>

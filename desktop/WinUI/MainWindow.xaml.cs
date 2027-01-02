@@ -1,12 +1,15 @@
 using System;
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI.ViewManagement;
@@ -52,6 +55,7 @@ public sealed partial class MainWindow : Window
         UpdateAddressTooltip();
         UpdateAddressError();
         ConfigureWindow();
+        RefreshAccountNames();
         RefreshVisibleState();
         Closed += (_, _) =>
         {
@@ -213,6 +217,12 @@ public sealed partial class MainWindow : Window
                     Announce(AddressError);
                 }
                 break;
+            case nameof(DesktopController.AccountName):
+            case nameof(DesktopController.AccountHandle):
+            case nameof(DesktopController.AccountMinecraftName):
+            case nameof(DesktopController.AccountNameColors):
+                RefreshAccountNames();
+                break;
             case nameof(DesktopController.Status):
                 if (loginPendingHere)
                 {
@@ -251,6 +261,57 @@ public sealed partial class MainWindow : Window
                 RefreshPrimaryAction();
                 Announce(GameRunningIndicator);
                 break;
+        }
+    }
+
+    private void RefreshAccountNames()
+    {
+        var colors = Controller.AccountNameColors;
+        SetPlayerName(AccountNameText, Controller.AccountName, colors);
+        SetPlayerName(AccountHandleText, Controller.AccountHandle, colors, brightness: 0.8);
+        SetPlayerName(AccountMinecraftNameText, Controller.AccountMinecraftName, colors);
+    }
+
+    internal static void SetPlayerName(TextBlock target, string name, (uint color, int position)[] colors,
+        string prefix = "", double brightness = 1)
+    {
+        target.Inlines.Clear();
+        if (name.Length == 0 || colors.Length == 0 || new AccessibilitySettings().HighContrast)
+        {
+            target.Text = prefix + name;
+            return;
+        }
+
+        if (prefix.Length != 0) target.Inlines.Add(new Run { Text = prefix });
+        if (colors.Length == 1)
+        {
+            AddRun(name, colors[0].color, colors[0].color, 0);
+            return;
+        }
+
+        var starts = StringInfo.ParseCombiningCharacters(name);
+        var right = 1;
+        for (var i = 0; i < starts.Length; i++)
+        {
+            var percent = i * 100.0 / Math.Max(1, starts.Length - 1);
+            while (percent > colors[right].position) right++;
+            var (from, start) = colors[right - 1];
+            var (to, end) = colors[right];
+            var next = i + 1 == starts.Length ? name.Length : starts[i + 1];
+            AddRun(name[starts[i]..next], from, to, (percent - start) / (end - start));
+        }
+
+        void AddRun(string text, uint from, uint to, double ratio)
+        {
+            byte Channel(int shift)
+            {
+                var start = (int)(from >> shift & 255);
+                var end = (int)(to >> shift & 255);
+                return (byte)Math.Round((start + (end - start) * ratio) * brightness, MidpointRounding.AwayFromZero);
+            }
+
+            var color = Windows.UI.Color.FromArgb(255, Channel(16), Channel(8), Channel(0));
+            target.Inlines.Add(new Run { Text = text, Foreground = new SolidColorBrush(color) });
         }
     }
 

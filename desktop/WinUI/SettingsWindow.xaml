@@ -156,7 +156,7 @@
                                                    Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}"
                                                    AutomationProperties.Name="{x:Bind Controller.L('Аватар', 'Avatar', Controller.Language), Mode=OneWay}" />
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
-                                        <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontWeight="SemiBold"
+                                        <TextBlock x:Name="AccountNameText" FontWeight="SemiBold"
                                                    AutomationProperties.HelpText="{x:Bind Controller.L('Текущий ник', 'Current display name', Controller.Language), Mode=OneWay}" IsTextSelectionEnabled="True"
                                                    TextTrimming="CharacterEllipsis" />
                                         <TextBlock x:Name="AccountHandleText" Text="{x:Bind Controller.AccountHandle, Mode=OneWay}"

@@ -27,11 +27,12 @@ import { useSite } from './store'
 import { formatLocaleDate, intlLocale } from './preferences'
 import { ROLE_COLOR_PATTERN, sampleRoleColor, validRoleGradient, type RoleGradientStop } from './roleGradient'
 import { playerQuotaBytes, playerQuotaDraft, playerQuotaUnits, type PlayerQuotaDraft, type PlayerQuotaUnit } from './playerQuota'
-import { lookImage } from './api'
+import { lookImage, type ChatNameStyle } from './api'
 import type { Look as PlayerLook, Part } from './model'
 import AdminSkinFace from './AdminSkinFace.vue'
 import EntityPicker from './EntityPicker.vue'
 import Player from './Player.vue'
+import PlayerIdentity from './PlayerIdentity.vue'
 import ModpackAdmin from './ModpackAdmin.vue'
 import Servers from './Servers.vue'
 import Metrics from './Metrics.vue'
@@ -55,6 +56,8 @@ type User = {
   email: string
   handle?: string
   minecraftName?: string
+  chatNameStyle?: ChatNameStyle
+  nameColors?: RoleGradientStop[]
   linked?: boolean
   isOwner: boolean
   permissions: string[]
@@ -105,7 +108,8 @@ type UploadLimitsPayload = {
   sharedDrive?: { quota: number; used: number }
 }
 
-type Section = 'users' | 'roles' | 'files' | 'limits' | 'reports' | 'pack' | 'servers' | 'metrics' | 'moderation' | 'proxy'
+type Section = 'users' | 'roles' | 'files' | 'limits' | 'pack' | 'servers' | 'metrics' | 'proxy'
+type PlayerTab = 'list' | 'moderation' | 'reports'
 type NavItem = { id: Section; label: string; icon: Component; count?: number }
 type NavGroup = { label: string; items: NavItem[] }
 
@@ -127,6 +131,7 @@ const permissionLabels: Record<string, string> = {
   'packs.add': 'Добавление в наборы',
   'packs.official': 'Официальные наборы',
   'packs.manage': 'Управление наборами',
+  'packs.limit.manage': 'Изменение лимитов наборов',
   'reports.view': 'Просмотр обращений',
   'chat.send': 'Отправка сообщений в чат',
   'chat.moderate': 'Модерация чата и жалоб',
@@ -136,7 +141,7 @@ const permissionLabels: Record<string, string> = {
 
 const permissionGroups = [
   { title: 'Аккаунты и роли', items: ['roles.view', 'roles.manage', 'roles.assign', 'quota.manage', 'minecraft.permissions.manage'] },
-  { title: 'Файлы и наборы', items: ['files.upload', 'files.share', 'files.manage', 'packs.view', 'packs.create', 'packs.add', 'packs.official', 'packs.manage'] },
+  { title: 'Файлы и наборы', items: ['files.upload', 'files.share', 'files.manage', 'packs.view', 'packs.create', 'packs.add', 'packs.official', 'packs.manage', 'packs.limit.manage'] },
   { title: 'Сообщество', items: ['reports.view', 'chat.send', 'chat.moderate', 'groups.create', 'game.join'] },
 ]
 
@@ -288,6 +293,7 @@ function canEditUserRoles(target: User): boolean {
 
 function canEditUserQuota(target: User): boolean {
   if (!can('quota.manage')) return false
+  if (target.id === me.value?.id) return me.value.isOwner
   return canManageHierarchy(target)
 }
 
@@ -492,10 +498,8 @@ function userRoleDots(user: User): Role[] {
 const navGroups = computed<NavGroup[]>(() => {
   const groups: NavGroup[] = []
   const people: NavItem[] = [
-    ...(can('roles.view') ? [{ id: 'users' as const, label: site.t('Игроки', 'Players'), icon: Users, count: users.value.length || undefined }] : []),
+    ...(playerTabs.value.length ? [{ id: 'users' as const, label: site.t('Игроки', 'Players'), icon: Users, count: users.value.length || undefined }] : []),
     ...(can('roles.view') ? [{ id: 'roles' as const, label: site.t('Роли и права', 'Roles'), icon: Shield, count: visibleRoles.value.length || undefined }] : []),
-    ...(can('chat.moderate') ? [{ id: 'moderation' as const, label: site.t('Модерация', 'Moderation'), icon: ShieldCheck }] : []),
-    ...(can('reports.view') ? [{ id: 'reports' as const, label: site.t('Обращения', 'Reports'), icon: Flag, count: reports.value.length || undefined }] : []),
   ]
   if (people.length) groups.push({ label: site.t('Люди', 'People'), items: people })
 
@@ -517,6 +521,14 @@ const navGroups = computed<NavGroup[]>(() => {
 
   return groups
 })
+
+const playerTab = ref<PlayerTab>('list')
+const playerTabs = computed(() => [
+  ...(can('roles.view') ? [{ id: 'list' as const, label: site.t('Список', 'Directory'), icon: Users }] : []),
+  ...(can('chat.moderate') ? [{ id: 'moderation' as const, label: site.t('Модерация', 'Moderation'), icon: ShieldCheck }] : []),
+  ...(can('reports.view') ? [{ id: 'reports' as const, label: site.t('Обращения', 'Reports'), icon: Flag }] : []),
+])
+const currentPlayerTab = computed(() => playerTabs.value.find(tab => tab.id === playerTab.value)?.id ?? playerTabs.value[0]?.id)
 
 const sections = computed(() => navGroups.value.flatMap(group => group.items))
 const nonFileSections = computed(() => sections.value.filter(item => item.id !== 'files'))
@@ -1220,19 +1232,32 @@ onBeforeUnmount(() => {
           <Servers v-if="active === 'servers'" />
           <Metrics v-else-if="active === 'metrics'" />
           <OutboundProxyAdmin v-else-if="active === 'proxy' && me.isOwner" />
-          <Moderation
-            v-else-if="active === 'moderation'"
-            :owner="me.isOwner"
-            :players="moderationPlayers"
-          />
-
           <section v-else-if="active === 'users'" class="admin-panel" aria-labelledby="admin-users-title">
             <div class="admin-heading">
               <h2 id="admin-users-title">{{ site.t('Игроки', 'Players') }}</h2>
-              <span class="admin-count">{{ site.t(`${visibleUsers.length} из ${users.length}`, `${visibleUsers.length} of ${users.length}`) }}</span>
+              <span v-if="currentPlayerTab === 'list'" class="admin-count">{{ site.t(`${visibleUsers.length} из ${users.length}`, `${visibleUsers.length} of ${users.length}`) }}</span>
+            </div>
+            <div v-if="playerTabs.length > 1" class="adm-role-tabs" role="group" :aria-label="site.t('Разделы игроков', 'Player sections')">
+              <button v-for="tab in playerTabs" :key="tab.id" class="admin-button admin-button-quiet" type="button"
+                :aria-pressed="currentPlayerTab === tab.id" @click="playerTab = tab.id">
+                <component :is="tab.icon" :size="14" aria-hidden="true" />
+                {{ tab.label }}
+                <span v-if="tab.id === 'reports' && reports.length" class="admin-count">{{ reports.length }}</span>
+              </button>
+            </div>
+            <Moderation v-if="currentPlayerTab === 'moderation'" :owner="me.isOwner" :players="moderationPlayers" />
+            <div v-else-if="currentPlayerTab === 'reports' && !reports.length" class="admin-empty">{{ site.t('Обращений нет', 'No reports') }}</div>
+            <div v-else-if="currentPlayerTab === 'reports'" class="admin-report-list">
+              <article v-for="report in reports" :key="report.id" class="admin-report-card">
+                <div class="admin-report-head">
+                  <strong>{{ report.ownerName }}</strong>
+                  <time :datetime="report.createdAt">{{ formatDate(report.createdAt) }}</time>
+                </div>
+                <p>{{ report.text }}</p>
+              </article>
             </div>
 
-            <div class="adm-split">
+            <div v-else-if="currentPlayerTab === 'list'" class="adm-split">
               <div class="adm-list-pane">
                 <label class="adm-search-field">
                   <Search :size="15" aria-hidden="true" />
@@ -1260,10 +1285,10 @@ onBeforeUnmount(() => {
                     :aria-selected="selectedUser?.id === user.id"
                     @click="selectedUserId = user.id"
                   >
-                    <AdminSkinFace :name="user.name" :avatar-url="user.avatarUrl" :skin-url="skinOf(user)" :size="28" />
                     <div class="adm-entity-copy">
                       <strong>
-                        {{ user.name }}
+                        <PlayerIdentity :name="user.name" :minecraft-name="user.minecraftName" :style="user.chatNameStyle"
+                          :name-colors="user.nameColors" :avatar-url="user.avatarUrl" :skin-url="skinOf(user)" compact />
                         <span v-if="user.isOwner" class="adm-chip accent">{{ site.t('Владелец', 'Owner') }}</span>
                         <span v-else-if="user.id === me.id" class="adm-chip">{{ site.t('Вы', 'You') }}</span>
                       </strong>
@@ -1918,22 +1943,6 @@ onBeforeUnmount(() => {
             <ModpackAdmin :players="packPlayers" />
           </section>
 
-          <section v-else-if="active === 'reports'" class="admin-panel" aria-labelledby="admin-reports-title">
-            <div class="admin-heading">
-              <h2 id="admin-reports-title">{{ site.t('Обращения', 'Reports') }}</h2>
-              <span class="admin-count">{{ reports.length }}</span>
-            </div>
-            <div v-if="!reports.length" class="admin-empty">{{ site.t('Обращений нет', 'No reports') }}</div>
-            <div v-else class="admin-report-list">
-              <article v-for="report in reports" :key="report.id" class="admin-report-card">
-                <div class="admin-report-head">
-                  <strong>{{ report.ownerName }}</strong>
-                  <time :datetime="report.createdAt">{{ formatDate(report.createdAt) }}</time>
-                </div>
-                <p>{{ report.text }}</p>
-              </article>
-            </div>
-          </section>
         </div>
       </div>
     </template>

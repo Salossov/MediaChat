@@ -265,6 +265,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
 
   let onReadyListener: ((ev: MessageEvent<string>) => void) | null = null
   let onChatListener: ((ev: MessageEvent<string>) => void) | null = null
+  let mergedServerChannels: string | null = null
   let onProfileListener: ((ev: MessageEvent<string>) => void) | null = null
 
   function syncReactiveLocks() {
@@ -364,6 +365,7 @@ export function useMessenger(options: UseMessengerOptions = {}) {
   }
 
   function clearAllData() {
+    mergedServerChannels = null
     user.value = null
     serverStatus.value = 'legacy'
     activeServerId.value = null
@@ -450,6 +452,17 @@ export function useMessenger(options: UseMessengerOptions = {}) {
 
     const nextMessagesByChannel: Record<string, MessengerMessage[]> = { ...messagesByChannel.value }
     const nextHasOlder: Record<string, boolean> = { ...hasOlderByChannel.value }
+    const mergeKey = JSON.stringify(snap.mergedServerChannelIds ?? [])
+    if (mergedServerChannels !== null && mergeKey !== mergedServerChannels) {
+      serverMessages.delete('global')
+      oldestCursorByChannel.delete('global')
+      paginatedChannels.delete('global')
+      historySeqByChannel.set('global', (historySeqByChannel.get('global') ?? 0) + 1)
+      setNewerCursor('global')
+      delete nextMessagesByChannel.global
+      delete nextHasOlder.global
+    }
+    mergedServerChannels = mergeKey
 
     for (const id of Array.from(serverMessages.keys())) {
       if (!validIds.has(id)) {

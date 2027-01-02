@@ -128,9 +128,9 @@
                                        Initials="{x:Bind Controller.AvatarInitials, Mode=OneWay}"
                                        AutomationProperties.Name="{x:Bind Controller.L('Аватар MediaChat','MediaChat avatar',Controller.Language), Mode=OneWay}" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                            <TextBlock Text="{x:Bind Controller.AccountName, Mode=OneWay}" FontSize="16" FontWeight="SemiBold"
+                            <TextBlock x:Name="AccountNameText" FontSize="16" FontWeight="SemiBold"
                                        TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Controller.AccountName, Mode=OneWay}" />
-                            <TextBlock Text="{x:Bind Controller.AccountHandle, Mode=OneWay}" FontSize="12" TextTrimming="CharacterEllipsis"
+                            <TextBlock x:Name="AccountHandleText" FontSize="12" TextTrimming="CharacterEllipsis"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="{x:Bind Controller.AccountHandle, Mode=OneWay}" />
                         </StackPanel>
                     </Grid>
@@ -150,7 +150,7 @@
                         </Border>
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                             <TextBlock Text="Minecraft" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock Text="{x:Bind Controller.AccountMinecraftName, Mode=OneWay}" FontSize="15" FontWeight="SemiBold"
+                            <TextBlock x:Name="AccountMinecraftNameText" FontSize="15" FontWeight="SemiBold"
                                        TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Controller.AccountMinecraftName, Mode=OneWay}" />
                         </StackPanel>
                     </Grid>

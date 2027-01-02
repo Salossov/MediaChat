@@ -586,6 +586,28 @@ describe('useMessenger deduplication and concurrency races', () => {
     m.stop()
   })
 
+  it('discards projected history when a server chat is separated', async () => {
+    let merged = true
+    const regular = makeMsg({ id: 'general' })
+    const imported = makeMsg({ id: 'imported', originServerChannelId: 'server:one', importedFromServer: true })
+    const api = createMockApi({
+      snapshot: async () => ({
+        user: makeUser(),
+        serverStatus: 'active',
+        activeServerId: 'one',
+        mergedServerChannelIds: merged ? ['server:one'] : [],
+        channels: [{ channel: makeChannel(), messages: merged ? [regular, imported] : [regular] }],
+      }),
+    })
+    const m = useMessenger({ api, autoStart: false, autoConnect: false })
+    await m.refresh()
+    expect(m.messages.value).toHaveLength(2)
+    merged = false
+    await m.refresh()
+    expect(m.messages.value.map(message => message.id)).toEqual(['general'])
+    m.stop()
+  })
+
   it('does not leak messages across channel switch or account switch', async () => {
     const dmSend = deferred<{ message: ChatMessage }>()
     let currentUser = makeUser('u1', 'Alice')

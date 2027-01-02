@@ -58,16 +58,16 @@ public abstract class PlayerTabOverlayMixin {
         }
         ClientTabMetrics.Snapshot state = ClientTabMetrics.current();
         if (state == null) return;
-        boolean hasHeader = !state.header().isEmpty();
-        boolean hasFooter = !state.footer().isEmpty();
-        boolean hasMetrics = state.metricsEnabled() && state.metricsPresent() && !state.metricsText().isEmpty();
+        boolean hasHeader = state.header() != null;
+        boolean hasFooter = state.footer() != null;
+        boolean hasMetrics = state.metricsEnabled() && state.metricsPresent() && state.metricsText() != null;
         if (!hasHeader && !hasFooter && !hasMetrics) return;
         mediachat$baseHeader = header;
         mediachat$baseFooter = footer;
-        if (hasHeader) header = Component.literal(state.header());
-        if (hasFooter) footer = Component.literal(state.footer());
+        if (hasHeader) header = state.header();
+        if (hasFooter) footer = state.footer();
         if (hasMetrics) {
-            Component status = Component.literal(state.metricsText());
+            Component status = state.metricsText();
             Component currentFooter = hasFooter ? footer : mediachat$baseFooter;
             footer = currentFooter == null ? status
                     : Component.empty().append(currentFooter).append(Component.literal("\n")).append(status);

@@ -16,6 +16,7 @@ import {moderation} from './moderation'
 import {events} from './events'
 import {MAX_REQUEST_BODY_BYTES} from './upload-settings'
 import {outboundProxy} from './outbound-proxy'
+import {watermediaPlaylists} from './watermedia-playlists'
 
 export function createService(config:Config){
   const db=new Store(config)
@@ -111,6 +112,7 @@ export function createService(config:Config){
   events(db,route)
   administration(db,route)
   media(db,route)
+  watermediaPlaylists(db,route)
   pack(db,route)
   return {app,db}
 }

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.NativeImage;
+import dev.mediachat.client.LookTexture.Part;
 import dev.mediachat.game.GameApi;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -13,7 +14,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -62,12 +62,6 @@ public final class LooksSync {
     private static final int MAX_FAILED_URLS = 128;
     private static final int MAX_IN_FLIGHT_DOWNLOADS = 4;
     private static final int MAX_JSON_BYTES = 256 * 1024;
-    private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
-    private static final int MAX_CAPE_WIDTH = 1024;
-    private static final int MAX_CAPE_HEIGHT = 512;
-    private static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
-    private static final int IHDR_LENGTH = 13;
-    private static final int IHDR_TYPE = 0x49484452;
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -443,10 +437,9 @@ public final class LooksSync {
             ACTIVE_LOOKS.remove(id);
             return;
         }
-        boolean clearBaseElytra = peer.wingsTex == null && peer.capeTex != null;
         ACTIVE_LOOKS.put(id, new ActiveLook(
                 peer.skinTex, peer.capeTex, peer.wingsTex,
-                peer.meta.thin(), clearBaseElytra));
+                peer.meta.thin()));
     }
 
     private static void startPendingDownloads(Minecraft mc, String token, long runEpoch, long now) {
@@ -481,17 +474,12 @@ public final class LooksSync {
                 .GET()
                 .build();
         HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
-                .thenApply(response -> {
-                    byte[] bytes = readBoundedBody(response, MAX_TEXTURE_BYTES);
-                    if (!hasValidPngHeader(bytes, part)) {
-                        throw new IllegalArgumentException("Invalid PNG dimensions");
-                    }
-                    return bytes;
-                })
-                .whenComplete((bytes, failure) -> mc.execute(() -> {
+                .thenApply(response -> LookTexture.readResponse(response, part))
+                .whenComplete((image, failure) -> mc.execute(() -> {
                     IN_FLIGHT_DOWNLOADS.decrementAndGet();
                     if (runEpoch != epoch || !active || !Objects.equals(token, activeToken)
                             || !GameSession.connectedToNetwork()) {
+                        if (image != null) image.close();
                         return;
                     }
                     IN_FLIGHT_URLS.remove(url);
@@ -500,29 +488,24 @@ public final class LooksSync {
                         return;
                     }
                     if (!isUrlDesired(url, part)) {
+                        image.close();
                         return;
                     }
-                    installTexture(mc, url, part, bytes);
+                    installTexture(mc, url, part, image);
                 }));
         return IN_FLIGHT_DOWNLOADS.get() >= MAX_IN_FLIGHT_DOWNLOADS;
     }
 
-    private static void installTexture(Minecraft mc, String url, Part part, byte[] bytes) {
-        NativeImage image;
+    private static void installTexture(Minecraft mc, String url, Part part, NativeImage image) {
+        ResourceLocation id = ResourceLocation.fromNamespaceAndPath(
+                "mediachat", "looks/" + TEXTURE_COUNTER.incrementAndGet());
         try {
-            image = NativeImage.read(bytes);
-        } catch (IOException | RuntimeException error) {
-            recordFailure(url, System.currentTimeMillis());
-            return;
-        }
-        if (!isValidTextureDimensions(image.getWidth(), image.getHeight(), part)) {
+            mc.getTextureManager().register(id, new DynamicTexture(image));
+        } catch (RuntimeException error) {
             image.close();
             recordFailure(url, System.currentTimeMillis());
             return;
         }
-        ResourceLocation id = ResourceLocation.fromNamespaceAndPath(
-                "mediachat", "looks/" + TEXTURE_COUNTER.incrementAndGet());
-        mc.getTextureManager().register(id, new DynamicTexture(image));
         FAILED_URLS.remove(url);
         TEXTURES.put(url, new CachedTexture(id, url));
         for (Map.Entry<UUID, PeerLook> entry : PEERS.entrySet()) {
@@ -660,30 +643,6 @@ public final class LooksSync {
         }
     }
 
-    private static boolean isValidTextureDimensions(int width, int height, Part part) {
-        if (part == Part.CAPE) {
-            return width >= 64 && height >= 32
-                    && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
-                    && width == height * 2;
-        }
-        return width == 64 && height == part.height;
-    }
-
-    private static boolean hasValidPngHeader(byte[] data, Part part) {
-        if (data.length < 24 || data.length > MAX_TEXTURE_BYTES) return false;
-        ByteBuffer header = ByteBuffer.wrap(data);
-        return header.getLong() == PNG_SIGNATURE
-                && header.getInt() == IHDR_LENGTH
-                && header.getInt() == IHDR_TYPE
-                && isValidTextureDimensions(header.getInt(), header.getInt(), part);
-    }
-
-    private enum Part {
-        SKIN(64), CAPE(32), WINGS(32);
-        final int height;
-        Part(int height) { this.height = height; }
-    }
-
     private record LookMeta(
             String userId, UUID profileId, int revision, boolean thin,
             String skinUrl, String capeUrl, String wingsUrl) {
@@ -710,17 +669,15 @@ public final class LooksSync {
         final ResourceLocation cape;
         final ResourceLocation wings;
         final boolean thin;
-        final boolean clearBaseElytra;
         private volatile CachedSkin cached;
 
         ActiveLook(
                 ResourceLocation skin, ResourceLocation cape, ResourceLocation wings,
-                boolean thin, boolean clearBaseElytra) {
+                boolean thin) {
             this.skin = skin;
             this.cape = cape;
             this.wings = wings;
             this.thin = thin;
-            this.clearBaseElytra = clearBaseElytra;
         }
 
         PlayerSkin apply(PlayerSkin base) {
@@ -729,7 +686,10 @@ public final class LooksSync {
             ResourceLocation nextSkin = skin != null ? skin : base.texture();
             String nextUrl = skin != null ? null : base.textureUrl();
             ResourceLocation nextCape = cape != null ? cape : base.capeTexture();
-            ResourceLocation nextElytra = wings != null ? wings : (clearBaseElytra ? null : base.elytraTexture());
+            ResourceLocation nextElytra = wings != null ? wings : base.elytraTexture();
+            if (nextElytra == null && cape != null) {
+                nextElytra = base.capeTexture() != null ? base.capeTexture() : LookTexture.DEFAULT_WINGS;
+            }
             PlayerSkin.Model nextModel = skin != null
                     ? (thin ? PlayerSkin.Model.SLIM : PlayerSkin.Model.WIDE)
                     : base.model();

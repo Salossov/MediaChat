@@ -766,6 +766,24 @@ describe('pack routes',()=>{
     }
     expect(search.hits[0].versions).toEqual([{versionId:'vNew',version:'2.0',sha512:validSha,downloadUrl:validUrl}])
   })
+
+  it('serves Modrinth search icons as same-origin PNGs through the server',async()=>{
+    store.run('INSERT INTO instance_owners(userId) VALUES(?)','web-user')
+    const iconUrl='https://cdn.modrinth.com/data/p1/icon.webp'
+    const image=await sharp({create:{width:128,height:64,channels:3,background:'#369eca'}}).webp().toBuffer()
+    const headers={cookie:'mc_session='+web}
+    const endpoint='/api/pack/admin/modrinth-icon'
+    const iconRequest=(url:string)=>new Request('http://localhost'+endpoint+'?'+new URLSearchParams({url}),{headers})
+    mockFetch(async input=>{
+      expect(String(input)).toBe(iconUrl)
+      return new Response(new Uint8Array(image),{headers:{'Content-Type':'image/webp'}})
+    })
+
+    await problem(()=>call('GET',endpoint,iconRequest('https://example.com/data/p1/icon.webp')),404)
+    const response=await call('GET',endpoint,iconRequest(iconUrl)) as Response
+    expect(response.headers.get('content-type')).toBe('image/png')
+    expect(await sharp(Buffer.from(await response.arrayBuffer())).metadata()).toMatchObject({width:64,height:32,format:'png'})
+  })
 })
 
 describe('optional pack mods',()=>{
@@ -837,6 +855,7 @@ describe('optional pack mods',()=>{
     mockFetch(async()=>new Response(feature as Uint8Array<ArrayBuffer>))
     await adminJson('/api/pack/admin/item',{
       path:'mods/Feature.jar',url:'https://cdn.modrinth.com/data/FancyV1/versions/V421/Feature.jar',sha512:sha(feature,'sha512'),
+      iconUrl:'https://cdn.modrinth.com/data/FancyV1/invalid.png',
     })
     await addItem('mods/Support.jar',neoJar('support_mod',[],jarJar('META-INF/jarjar/dep.jar',
       neoJar('nested_mod',[{id:'feature_mod'}]),
@@ -867,6 +886,8 @@ describe('optional pack mods',()=>{
     expect(legacy.mods.find(item=>item.id===featureId)?.title).toBeUndefined()
     const optionalIcon=await call('GET','/api/pack/icons/:digest',request(),{digest:optionalItem.sha256}) as Response
     expect(optionalIcon.headers.get('content-type')).toBe('image/png')
+    const adminIcon=await call('GET','/api/pack/admin/icons/:digest',webRequest(),{digest:optionalItem.sha256}) as Response
+    expect(adminIcon.headers.get('content-type')).toBe('image/png')
     const iconMeta=await sharp(Buffer.from(await optionalIcon.arrayBuffer())).metadata()
     expect(iconMeta.width).toBe(64)
     await problem(()=>call('GET','/api/pack/icons/:digest',webRequest(),{digest:optionalItem.sha256}),403)

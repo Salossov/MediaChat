@@ -64,6 +64,8 @@ type PackItemFileRow={
 export type ChatMediaDeps={
   current:(req:Request)=>User
   getChannel:(userId:string,channelId:string)=>ChatChannelRow
+  messageScope?:(channelId:string)=>{where:string,params:string[]}
+  visibleChannel?:(channelId:string)=>string
 }
 
 export const MAX_CHAT_IMAGE_BYTES=DEFAULT_CHAT_MEDIA_MAX_BYTES
@@ -465,7 +467,8 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
   }
 
   function messageReferencesPackItem(channelId:string,messageId:string,itemId:string){
-    const message=s.one<{media:string|null}>('SELECT media FROM chat_messages WHERE id=? AND channelId=?',messageId,channelId)
+    const scope=deps.messageScope?.(channelId)??{where:'m.channelId=?',params:[channelId]}
+    const message=s.one<{media:string|null}>(`SELECT m.media FROM chat_messages m WHERE m.id=? AND ${scope.where}`,messageId,...scope.params)
     if(!message?.media)return false
     try{
       const parsed=JSON.parse(message.media) as Record<string,unknown>
@@ -554,7 +557,7 @@ export function chatMedia(s:Store,route:Routes,deps:ChatMediaDeps){
         }
         check(row.uploaderId===me.id,'Изображение недоступно.',403)
       }
-      const channel=deps.getChannel(me.id,row.channelId)
+      const channel=deps.getChannel(me.id,row.messageId?deps.visibleChannel?.(row.channelId)??row.channelId:row.channelId)
       checkMessageHistoryAccess(me.id,channel,row.messageId)
       const path=mediaPath(s,row.id)
       const fileStat=statSync(path,{throwIfNoEntry:false})

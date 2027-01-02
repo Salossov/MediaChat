@@ -99,7 +99,8 @@ public final class ChatPreview extends ModularUIScreen {
     }
     private record Message(int avatar, String text, String image, String id, String clientId,
                            String author, MessageMedia media, boolean pending, List<Span<MessageMedia>> inline,
-                           Sender sender, long createdAt, String replyToId, Reply reply) {
+                           Sender sender, long createdAt, String replyToId, Reply reply, String originServer,
+                           boolean importedFromServer, Component waypoint) {
         String header() { return sender.label(author.isEmpty() ? NAMES[avatar] : author) + ":"; }
     }
     private record Reaction(String emoji, int count, boolean mine) {}
@@ -264,6 +265,8 @@ public final class ChatPreview extends ModularUIScreen {
     private final boolean separateChannels;
     private final boolean unifiedChat;
     private boolean localAvailable;
+    private Set<String> mergedServerChannels = Set.of();
+    private boolean activeServerChatMerged;
     private boolean globalAvailable = true;
     private boolean userSelectedServer;
     private String serverStatus = "legacy";
@@ -471,6 +474,8 @@ public final class ChatPreview extends ModularUIScreen {
         publicGroups = List.of();
         groupsScroll = 0;
         localAvailable = false;
+        mergedServerChannels = Set.of();
+        activeServerChatMerged = false;
         globalAvailable = true;
         userSelectedServer = false;
         serverStatus = "legacy";
@@ -670,6 +675,10 @@ public final class ChatPreview extends ModularUIScreen {
                         if (maxBytes > 0) ChatMediaInput.setMaxImageBytes(maxBytes);
                     } catch (RuntimeException ignored) {}
                 }
+                Set<String> projection = ChatHud.updateProjection(minecraft, result);
+                boolean projectionChanged = !projection.equals(mergedServerChannels);
+                mergedServerChannels = projection;
+                activeServerChatMerged = jsonBool(result, "activeServerChatMerged");
                 boolean sawLocal = false;
                 boolean sawGlobal = false;
                 Set<String> seenConversations = new HashSet<>();
@@ -697,10 +706,11 @@ public final class ChatPreview extends ModularUIScreen {
                         sawGlobal = true;
                         target = global;
                         target.kind = "global";
-                        if (!global.remoteId.equals(id)) {
+                        if (!global.remoteId.equals(id) || projectionChanged) {
                             resetTarget = true;
                             global.resetMessages(false);
                             global.kind = "global";
+                            if (current == global) replyTarget = null;
                         }
                     } else {
                         seenConversations.add(id);
@@ -1221,7 +1231,8 @@ public final class ChatPreview extends ModularUIScreen {
             if (replyToId.isEmpty()) replyToId = replyId;
         }
         return new Message(self ? 3 : 0, text, media, id, clientId, author, rich, false, List.copyOf(inline),
-                sender, createdAt, replyToId, reply);
+                sender, createdAt, replyToId, reply, jsonString(row, "originServerName", ""),
+                jsonBool(row, "importedFromServer"), inline.isEmpty() ? WaypointChat.format(id, text) : null);
     }
 
     private static void storeReactions(Map<String, List<Reaction>> target, String id, JsonArray rows) {
@@ -1438,7 +1449,8 @@ public final class ChatPreview extends ModularUIScreen {
                     confirmed.media != null ? confirmed.media : prev.media,
                     false, confirmed.inline, confirmed.sender, confirmed.createdAt,
                     !confirmed.replyToId.isEmpty() ? confirmed.replyToId : prev.replyToId,
-                    confirmed.reply != null ? confirmed.reply : prev.reply);
+                    confirmed.reply != null ? confirmed.reply : prev.reply, confirmed.originServer,
+                    confirmed.importedFromServer, confirmed.waypoint);
             target.messages.set(existingIndex, resolved);
             for (int i = target.messages.size() - 1; i >= 0; i--) {
                 if (i == existingIndex) continue;
@@ -1677,7 +1689,7 @@ public final class ChatPreview extends ModularUIScreen {
     private void send(String image) {
         String text = input.getValue().strip();
         if (text.isEmpty() && image.isEmpty() && pendingUpload == null) return;
-        if (current == local && text.startsWith("/") && pendingUpload == null) {
+        if (usesMinecraftChat() && text.startsWith("/") && pendingUpload == null) {
             if (text.length() > 1 && minecraft.player != null) {
                 vanilla.recordCommand(text);
                 minecraft.player.connection.sendCommand(text.substring(1));
@@ -1746,7 +1758,7 @@ public final class ChatPreview extends ModularUIScreen {
             media.add("inline", spans);
         }
         target.messages.add(new Message(3, text, image, "", clientId, playerName, rich, true, inline, playerSender,
-                System.currentTimeMillis(), replyToId, pendingReply));
+                System.currentTimeMillis(), replyToId, pendingReply, "", false, null));
         target.arriving.put(clientId, System.nanoTime());
         target.time = "сейчас";
         target.scroll = 0;
@@ -1836,7 +1848,7 @@ public final class ChatPreview extends ModularUIScreen {
             statusUntilMs = 0;
         }
         Box panel = box("panel");
-        vanilla.setActive(popup == Popup.NONE && !listing && current == local && !attachLink && pendingUpload == null);
+        vanilla.setActive(popup == Popup.NONE && !listing && usesMinecraftChat() && !attachLink && pendingUpload == null);
         chatSurface(g, panel.x, panel.y, panel.w, panel.h, 0x9c1d1d1d);
         if (splitView()) drawSidebar(g);
         if (listing) {
@@ -1854,7 +1866,7 @@ public final class ChatPreview extends ModularUIScreen {
         } else if (popup == Popup.NONE && !listing && box("attach").contains(x, y)) {
             g.renderTooltip(font, Component.literal("Изображение (до "
                     + ChatMediaInput.formatLimit(ChatMediaInput.effectiveMaxImageBytes()) + ") или ссылка"), x, y);
-        } else if (popup == Popup.NONE && !listing && current == local && !vanilla.isSuggestionAt(x, y)
+        } else if (popup == Popup.NONE && !listing && !vanilla.isSuggestionAt(x, y)
                 && systemLineAt(x, y) != null) {
             renderSystemHover(g, x, y);
         } else if (popup == Popup.NONE && !listing) {
@@ -1874,7 +1886,7 @@ public final class ChatPreview extends ModularUIScreen {
                 ChatPlayerTooltip.draw(g, minecraft, player, x, y, virtualWidth(), virtualHeight());
             }
         }
-        if (!listing && current == local && popup == Popup.NONE) {
+        if (!listing && usesMinecraftChat() && popup == Popup.NONE) {
             g.pose().pushPose();
             g.pose().translate(0, 0, 200);
             vanilla.render(g, x, y, virtualWidth(), virtualHeight(), box("field").y);
@@ -2635,6 +2647,10 @@ public final class ChatPreview extends ModularUIScreen {
         return chat != local && chat != global;
     }
 
+    private boolean usesMinecraftChat() {
+        return current == local || current == global && activeServerChatMerged;
+    }
+
     private int messageLineWidth(Chat chat, int areaWidth, int inset) {
         int available = areaWidth - inset - 6;
         return Math.max(50, personalConversation(chat) ? available * 4 / 5 : available);
@@ -2654,8 +2670,15 @@ public final class ChatPreview extends ModularUIScreen {
                                           boolean splitMessages) {
         String name = m.sender.preferredName(m.author.isEmpty() ? NAMES[m.avatar] : m.author);
         String handle = ChatNameStyle.containsHandle(name, m.sender.handle()) ? "" : m.sender.handle();
-        var heading = (m.pending ? ChatNameColor.solid(MUTED) : ChatNameStyle.colorsFor(m.sender.id()))
-                .label(name, ChatNameStyle.normalizeHandle(handle), Style.EMPTY).append(": ");
+        var heading = Component.empty();
+        if (!m.originServer.isEmpty()) {
+            Component origin = m.importedFromServer
+                    ? Component.translatable("screen.mediachat.hud.imported_from", m.originServer).withColor(MUTED)
+                    : Component.literal("[" + m.originServer + "] ").withColor(MUTED);
+            heading.append(origin);
+        }
+        heading.append((m.pending ? ChatNameColor.solid(MUTED) : ChatNameStyle.colorsFor(m.sender.id()))
+                .label(name, ChatNameStyle.normalizeHandle(handle), Style.EMPTY)).append(": ");
         int cursor = 0;
         int textColor = m.pending ? MUTED : WHITE;
         for (int i = 0; i < m.inline.size(); i++) {
@@ -2664,7 +2687,7 @@ public final class ChatPreview extends ModularUIScreen {
             heading.append(MediaPicker.inlineGlyph(i));
             cursor = span.end();
         }
-        heading.append(MediaPicker.format(m.text.substring(cursor), textColor));
+        heading.append(m.waypoint == null ? MediaPicker.format(m.text.substring(cursor), textColor) : m.waypoint);
         int iconWidth = switch (m.image) {
             case "heart", "gem", "star" -> 13;
             default -> 0;
@@ -2806,7 +2829,7 @@ public final class ChatPreview extends ModularUIScreen {
         int galleryWidth = Math.min(lineWidth, expanded ? 240 : menus.enabled(Setting.LARGE) ? 196 : 140);
         int galleryHeight = galleryWidth / 3;
         var messages = current.messages;
-        List<ChatVanillaBridge.SystemMessage> system = current == local ? serverOutput() : List.of();
+        List<ChatVanillaBridge.SystemMessage> system = usesMinecraftChat() ? serverOutput() : List.of();
         int systemIndex = system.size() - 1;
         int y = area.bottom() - 3 + scroll;
         int firstTarget = targets.size();
@@ -2930,6 +2953,11 @@ public final class ChatPreview extends ModularUIScreen {
                 for (var line : metrics.lines()) {
                     g.drawString(font, line, left, top, m.pending ? MUTED : WHITE);
                     if (!m.inline.isEmpty()) drawInline(g, m, line, left, top);
+                    if (m.waypoint != null && !line.accept((index, style, codePoint) ->
+                            style.getClickEvent() == null && style.getHoverEvent() == null)) {
+                        Box lineBounds = new Box(left, top, Math.min(lineWidth, font.width(line)), LINE).clippedTo(area);
+                        if (lineBounds.h > 0) systemLines.add(new SystemLine(lineBounds, left, line, null));
+                    }
                     top += LINE;
                 }
                 if (metrics.waterUri() != null) {
@@ -3642,7 +3670,7 @@ public final class ChatPreview extends ModularUIScreen {
                 return true;
             }
             if (!listing && box("field").contains(x, y)) return clickDraft(x, y, button);
-            if (!listing && current == local) {
+            if (!listing) {
                 Style clickedStyle = systemStyleAt(x, y);
                 if (handleComponentClicked(clickedStyle)) {
                     if (clickedStyle != null && clickedStyle.getClickEvent() != null
@@ -3690,14 +3718,14 @@ public final class ChatPreview extends ModularUIScreen {
                 Component inner = hover.getValue(HoverEvent.Action.SHOW_TEXT);
                 List<Component> tooltip = new ArrayList<>();
                 if (inner != null) tooltip.add(inner);
-                tooltip.add(line.sourceTooltip.copy().withColor(PRIVATE_SYSTEM_COLOR));
+                if (line.sourceTooltip != null) tooltip.add(line.sourceTooltip.copy().withColor(PRIVATE_SYSTEM_COLOR));
                 g.renderTooltip(font, tooltip, java.util.Optional.empty(), x, y);
             } else {
                 g.renderComponentHoverEffect(font, style, x, y);
             }
             return;
         }
-        g.renderTooltip(font, line.sourceTooltip, x, y);
+        if (line.sourceTooltip != null) g.renderTooltip(font, line.sourceTooltip, x, y);
     }
 
     @Override

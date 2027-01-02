@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings2,
   ShieldCheck,
   Smile,
   Sticker,
@@ -25,7 +26,6 @@ import {
   post,
   siteUrl,
   type FileItem,
-  type FileList,
   type Pack,
   type PackItem,
   type PackItemAction,
@@ -33,6 +33,9 @@ import {
 } from './api'
 import { useSite } from './store'
 import EntityPicker from './EntityPicker.vue'
+import DriveFilePicker from './DriveFilePicker.vue'
+import MediaViewerDialog from './MediaViewerDialog.vue'
+import type { MediaViewerItem } from './mediaViewer'
 import './workspace-surfaces.css'
 
 const props = defineProps<{
@@ -42,7 +45,6 @@ const props = defineProps<{
 
 const site = useSite()
 const packs = ref<Pack[]>([])
-const files = ref<FileItem[]>([])
 const kind = ref<PackKind>(props.selectedKind ?? 'sticker')
 const selected = ref(props.selectedPackId ?? '')
 const packQuery = ref('')
@@ -52,24 +54,27 @@ const packHeading = ref<HTMLHeadingElement>()
 
 const loading = ref(false)
 const busy = ref(false)
-const filesLoading = ref(false)
 const error = ref('')
 const dialogError = ref('')
-const filesError = ref('')
 const dialog = ref<HTMLDialogElement>()
-const itemDialog = ref<HTMLDialogElement>()
+const itemOpen = ref(false)
+const itemSettings = ref(false)
 const inspectedId = ref('')
 const itemName = ref('')
-const itemFileId = ref('')
-const itemChangingFile = ref(false)
+const replacementFile = ref<FileItem>()
 const targetPackId = ref('')
 const confirmingDeleteItem = ref(false)
 const mode = ref<'create' | 'edit' | 'item' | 'remove'>('create')
 const name = ref('')
-const fileId = ref('')
+const selectedFile = ref<FileItem>()
 const official = ref(false)
+const limitDraft = ref<number | string>('')
 const nameField = ref<HTMLInputElement>()
-const filePicker = ref<InstanceType<typeof EntityPicker>>()
+const driveChoice = ref<'add' | 'replace' | null>(null)
+const driveOpen = computed({
+  get: () => driveChoice.value !== null,
+  set: (open: boolean) => { if (!open) driveChoice.value = null }
+})
 
 const imgState = ref<Record<string, 'loading' | 'loaded' | 'error'>>({})
 const imgRetry = ref<Record<string, number>>({})
@@ -91,11 +96,25 @@ const active = computed(() => packsByKind.value.find(pack => pack.id === selecte
 const owned = computed(() => !!active.value && active.value.ownerId === site.user?.id)
 const visible = computed(() => !!active.value && (owned.value || active.value.official || active.value.added || site.can('packs.manage')))
 const canEdit = computed(() => !!active.value && packCanEdit(active.value))
+const canEditLimit = computed(() => site.can('packs.limit.manage') && (mode.value === 'create' || mode.value === 'edit'))
 const inspected = computed(() => active.value?.items.find(item => item.id === inspectedId.value))
 const inspectedIndex = computed(() => active.value ? active.value.items.findIndex(item => item.id === inspectedId.value) : -1)
+const itemPreview = computed<MediaViewerItem | null>(() => {
+  const item = inspected.value, pack = active.value, replacement = replacementFile.value
+  if (!item || !pack) return null
+  return {
+    id: replacement?.id ?? item.id,
+    name: item.name,
+    url: replacement?.url ?? itemUrl(item) ?? '',
+    mime: replacement?.mime ?? item.mime ?? 'image/png',
+    downloadName: replacement?.name ?? item.fileName ?? undefined,
+    detail: [pack.name, formatImage(replacement?.mime ?? item.mime),
+      site.t(`${inspectedIndex.value + 1} из ${pack.items.length}`, `${inspectedIndex.value + 1} of ${pack.items.length}`),
+      item.hidden ? site.t('Скрыт', 'Hidden') : ''].filter(Boolean).join(' · '),
+  }
+})
 const canMoveUp = computed(() => canEdit.value && inspectedIndex.value > 0)
 const canMoveDown = computed(() => !!active.value && canEdit.value && inspectedIndex.value >= 0 && inspectedIndex.value < active.value.items.length - 1)
-const replacementFile = computed(() => files.value.find(file => file.id === itemFileId.value))
 
 const orderedItems = computed(() => active.value?.items ?? [])
 const hiddenCount = computed(() => orderedItems.value.filter(item => item.hidden).length)
@@ -132,39 +151,17 @@ const matchingItems = computed(() => {
   return orderedItems.value.filter(item => item.name.toLocaleLowerCase('ru').includes(term))
 })
 
-const existingItemNames = computed(() => new Set(active.value?.items.map(item => item.name.toLocaleLowerCase('ru')) ?? []))
-
-const selectedFile = computed(() => files.value.find(file => file.id === fileId.value))
 const selectedFileUrl = computed(() => selectedFile.value ? siteUrl(selectedFile.value.url) : undefined)
-
-const fileOptions = computed(() => {
-  const seen = new Set<string>()
-  const duplicates = new Set<string>()
-  for (const file of files.value) {
-    if (seen.has(file.name)) duplicates.add(file.name)
-    seen.add(file.name)
-  }
-  return files.value.map(file => {
-    const details: string[] = []
-    if (duplicates.has(file.name)) {
-      details.push(file.ownerName + ', ' + new Date(file.createdAt).toLocaleString('ru') + ', ' + file.size.toLocaleString('ru') + ' Б')
-    } else {
-      details.push(formatBytes(file.size))
-    }
-    const baseName = file.name.replace(/\.[^.]+$/, '').toLocaleLowerCase('ru')
-    if (existingItemNames.value.has(baseName)) details.push('похожее имя уже есть')
-    return {
-      value: file.id,
-      label: file.name,
-      detail: details.join(' · ')
-    }
-  })
-})
 
 const kindLabel = computed(() => active.value?.kind === 'emoji' ? 'Эмодзи' : 'Стикеры')
 const sizeHint = computed(() => kind.value === 'emoji'
   ? 'PNG, APNG, WebP или AVIF до 16 МиБ, размер до 128×128 px.'
   : 'PNG, APNG, WebP или AVIF до 16 МиБ, размер до 512×512 px.')
+const driveAccept = computed(() => ({
+  mimes: ['image/png', 'image/apng', 'image/webp', 'image/avif'],
+  maxBytes: 16 * 1024 ** 2,
+  hint: sizeHint.value
+}))
 
 let suggestedName = ''
 const headings = {
@@ -241,25 +238,25 @@ function formatImage(mime?: string) {
   return mime?.split('/')[1]?.toUpperCase() ?? 'Не определен'
 }
 
-async function openItem(item: PackItem) {
+function openItem(item: PackItem) {
   inspectedId.value = item.id
   itemName.value = item.name
-  itemFileId.value = ''
-  itemChangingFile.value = false
+  replacementFile.value = undefined
   targetPackId.value = ''
   confirmingDeleteItem.value = false
   dialogError.value = ''
-  await nextTick()
-  itemDialog.value?.showModal()
+  itemSettings.value = false
+  itemOpen.value = true
 }
 
 function resetItemDialog() {
-  itemFileId.value = ''
-  itemChangingFile.value = false
+  itemSettings.value = false
+  replacementFile.value = undefined
   targetPackId.value = ''
   confirmingDeleteItem.value = false
   dialogError.value = ''
 }
+watch(itemOpen, visible => { if (!visible) resetItemDialog() })
 
 async function runItemAction(item: PackItem, action: PackItemAction) {
   const pack = active.value
@@ -285,38 +282,34 @@ async function runItemAction(item: PackItem, action: PackItemAction) {
     await load()
     if (action === 'copy') targetPackId.value = ''
     if (action === 'hide' || action === 'show') confirmingDeleteItem.value = false
-    if (closeOnSuccess || (itemDialog.value?.open && !inspected.value)) {
-      itemDialog.value?.close()
+    if (closeOnSuccess || (itemOpen.value && !inspected.value)) {
+      itemOpen.value = false
     }
     site.note(messages[action])
   } catch (cause) {
     const message = errorText(cause)
-    if (itemDialog.value?.open) dialogError.value = message
+    if (itemOpen.value) dialogError.value = message
     else error.value = message
   } finally {
     busy.value = false
   }
 }
 
-async function replaceItemFile() {
-  itemChangingFile.value = true
-  await loadFiles()
-}
-
 async function saveItem() {
   const pack = active.value, item = inspected.value, label = itemName.value.trim()
-  if (!pack || !item || !canEdit.value || busy.value || filesLoading.value || !label) return
-  if (label === item.name && !itemFileId.value) return
+  const file = replacementFile.value
+  if (!pack || !item || !canEdit.value || busy.value || !label) return
+  if (label === item.name && !file) return
   busy.value = true
   dialogError.value = ''
   try {
     await post(endpoint(pack) + '/items/' + encodeURIComponent(item.id), {
       name: label,
-      ...(itemFileId.value ? { fileId: itemFileId.value } : {})
+      ...(file ? { fileId: file.id } : {})
     })
-    if (itemFileId.value) delete imgState.value[item.id]
+    if (file) delete imgState.value[item.id]
     await load()
-    itemDialog.value?.close()
+    itemOpen.value = false
     site.note('Элемент набора обновлен')
   } catch (cause) {
     dialogError.value = errorText(cause)
@@ -348,35 +341,19 @@ async function load() {
 }
 onMounted(load)
 
-async function loadFiles() {
-  files.value = []
-  filesError.value = ''
-  filesLoading.value = true
-  try {
-    const data = await get<FileList>('/api/files')
-    files.value = data.files.filter(file => /^image\/(png|apng|webp|avif)$/i.test(file.mime))
-  } catch (cause) {
-    filesError.value = errorText(cause)
-  } finally {
-    filesLoading.value = false
-    if (files.value.length && mode.value === 'item' && dialog.value?.open) {
-      void nextTick(() => filePicker.value?.focus())
-    }
-  }
-}
-
 async function edit(action: typeof mode.value) {
   mode.value = action
   suggestedName = ''
-  fileId.value = ''
+  selectedFile.value = undefined
   dialogError.value = ''
-  filesError.value = ''
   if (action === 'edit' && active.value) {
     name.value = active.value.name
     official.value = active.value.official
+    limitDraft.value = active.value.limitOverride ?? ''
   } else {
     name.value = ''
     official.value = false
+    limitDraft.value = ''
   }
   await nextTick()
   dialog.value?.showModal()
@@ -384,11 +361,11 @@ async function edit(action: typeof mode.value) {
     nameField.value?.focus()
     if (action === 'edit') nameField.value?.select()
   }
-  if (action === 'item') await loadFiles()
+  if (action === 'item') driveChoice.value = 'add'
 }
 
 async function submit() {
-  if (busy.value || filesLoading.value) return
+  if (busy.value) return
   const action = mode.value
   const pack = active.value
   const label = name.value.trim()
@@ -396,13 +373,16 @@ async function submit() {
     dialogError.value = 'Введите название.'
     return
   }
-  if (action === 'item' && !fileId.value) return
+  const file = selectedFile.value
+  const limit = limitDraft.value === '' ? null : Number(limitDraft.value)
+  const savedLimit = action === 'edit' ? pack?.limitOverride ?? null : null
+  const limitPayload = canEditLimit.value && limit !== savedLimit ? { limit } : {}
   busy.value = true
   dialogError.value = ''
   try {
     if (action === 'create') {
       const previous = new Set(packs.value.map(item => item.id))
-      await post('/api/packs', { name: label, kind: kind.value, official: official.value })
+      await post('/api/packs', { name: label, kind: kind.value, official: official.value, ...limitPayload })
       dialog.value?.close()
       await load()
       const created = packsByKind.value.find(item => !previous.has(item.id) && item.ownerId === site.user?.id && item.name === label)
@@ -410,7 +390,7 @@ async function submit() {
       site.note('Набор создан')
     } else if (pack) {
       if (action === 'edit') {
-        const payload: { name: string; official?: boolean } = { name: label }
+        const payload: { name: string; official?: boolean; limit?: number | null } = { name: label, ...limitPayload }
         if (site.can('packs.official')) payload.official = official.value
         await post(endpoint(pack), payload)
         dialog.value?.close()
@@ -422,8 +402,8 @@ async function submit() {
         dialog.value?.close()
         await load()
         site.note('Набор удален')
-      } else {
-        await post(endpoint(pack) + '/items', { fileId: fileId.value, name: label })
+      } else if (file) {
+        await post(endpoint(pack) + '/items', { fileId: file.id, name: label })
         dialog.value?.close()
         await load()
         site.note(pack.kind === 'emoji' ? 'Эмодзи добавлен' : 'Стикер добавлен')
@@ -453,12 +433,16 @@ async function collect(pack: Pack) {
   }
 }
 
-function chooseFile() {
-  const file = files.value.find(item => item.id === fileId.value)
-  if (!file) return
-  const next = file.name.replace(/\.[^.]+$/, '')
-  if (!name.value || name.value === suggestedName) name.value = next
-  suggestedName = next
+function chooseFile(file: FileItem) {
+  if (driveChoice.value === 'replace') {
+    replacementFile.value = file
+  } else {
+    selectedFile.value = file
+    const next = file.name.replace(/\.[^.]+$/, '').slice(0, 64)
+    if (!name.value || name.value === suggestedName) name.value = next
+    suggestedName = next
+  }
+  driveChoice.value = null
 }
 </script>
 
@@ -597,7 +581,7 @@ function chooseFile() {
             </p>
           </div>
           <div class="pack-tools">
-            <button v-if="canEdit" class="secondary" :disabled="busy || loading || filesLoading" @click="edit('item')">
+            <button v-if="canEdit" class="secondary" :disabled="busy || loading" @click="edit('item')">
               <ImagePlus :size="18" />Добавить из файлов
             </button>
             <button v-if="site.can('packs.add')" class="secondary" :disabled="busy || loading" @click="collect(active)">
@@ -630,7 +614,7 @@ function chooseFile() {
               <span>Лимит набора</span>
               <strong class="pack-quota-value">{{ activeUsed }} / {{ activeLimit }} баллов</strong>
             </div>
-            <progress :max="activeLimit" :value="Math.min(activeUsed, activeLimit)">{{ activeUsed }} из {{ activeLimit }}</progress>
+            <progress :max="Math.max(activeLimit, 1)" :value="Math.min(activeUsed, activeLimit)">{{ activeUsed }} из {{ activeLimit }}</progress>
             <small class="pack-quota-hint">
               1 балл за статичный, 3 балла за анимированный.
               <template v-if="hiddenCount"> Скрытые ({{ hiddenCount }}) не отправляются.</template>
@@ -659,7 +643,7 @@ function chooseFile() {
             <component :is="active.kind === 'sticker' ? Sticker : Smile" :size="32" aria-hidden="true" />
             <p>В наборе «{{ active.name }}» пока нет {{ active.kind === 'emoji' ? 'эмодзи' : 'стикеров' }}.</p>
             <small>{{ sizeHint }}</small>
-            <button v-if="canEdit" class="primary" :disabled="busy || loading || filesLoading" @click="edit('item')">
+            <button v-if="canEdit" class="primary" :disabled="busy || loading" @click="edit('item')">
               <ImagePlus :size="18" />Добавить из файлов
             </button>
           </div>
@@ -732,24 +716,6 @@ function chooseFile() {
               <small>Участники могут открывать содержимое и сообщения из набора без предупреждения.</small>
             </span>
           </label>
-          <div v-if="mode === 'item'" class="library-field">
-            <label for="pack-file">Файл</label>
-            <EntityPicker
-              id="pack-file"
-              ref="filePicker"
-              v-model="fileId"
-              :options="fileOptions"
-              required
-              :disabled="busy || filesLoading || !files.length"
-              :placeholder="filesLoading ? 'Загружаем файлы…' : files.length ? 'Найти изображение' : 'Нет подходящих изображений'"
-              @change="chooseFile"
-            />
-            <small class="pack-field-hint">{{ sizeHint }}</small>
-          </div>
-          <div v-if="mode === 'item' && filesError" class="pack-inline-error">
-            <span class="error" role="alert">{{ filesError }}</span>
-            <button type="button" class="subtle" :disabled="filesLoading" @click="loadFiles">Повторить загрузку</button>
-          </div>
           <div v-if="mode === 'item' && selectedFileUrl" class="pack-file-preview">
             <div class="pack-thumb pack-preview-box">
               <img :src="selectedFileUrl" :alt="selectedFile?.name || ''" class="loaded" decoding="async">
@@ -759,9 +725,9 @@ function chooseFile() {
               <small v-if="selectedFile">{{ formatBytes(selectedFile.size) }} · {{ selectedFile.mime }}</small>
             </div>
           </div>
-          <p v-if="mode === 'item' && !filesLoading && !files.length && !filesError" class="pack-field-hint">
-            Загрузите PNG, APNG, WebP или AVIF в разделе «Файлы».
-          </p>
+          <button v-if="mode === 'item'" type="button" class="secondary pack-replace-btn" :disabled="busy" @click="driveChoice = 'add'">
+            <ImagePlus :size="16" />{{ selectedFile ? 'Выбрать другой файл' : 'Выбрать с диска' }}
+          </button>
           <label class="library-field">
             {{ mode === 'item' ? (active?.kind === 'emoji' ? 'Название эмодзи' : 'Название стикера') : 'Название набора' }}
             <input
@@ -770,68 +736,44 @@ function chooseFile() {
               type="text"
               maxlength="64"
               required
-              :disabled="busy || (mode === 'item' && !files.length)"
+              :disabled="busy"
             >
+          </label>
+          <label v-if="canEditLimit" class="library-field">
+            Лимит набора в баллах
+            <input v-model.number="limitDraft" type="number" min="0" max="2147483647" step="1" placeholder="150" :disabled="busy">
+            <small class="pack-field-hint">Пустое поле возвращает стандартный лимит. Статичное изображение занимает 1 балл, анимированное – 3.</small>
           </label>
         </template>
         <span class="error" role="alert">{{ dialogError }}</span>
         <div class="actions">
           <button type="button" class="subtle" :disabled="busy" @click="dialog?.close()">Отмена</button>
-          <button class="primary" :disabled="busy || filesLoading || (mode === 'item' && !fileId)">
+          <button class="primary" :disabled="busy || (mode === 'item' && !selectedFile)">
             {{ mode === 'create' ? 'Создать' : mode === 'edit' ? 'Сохранить' : mode === 'item' ? 'Добавить' : 'Удалить набор' }}
           </button>
         </div>
       </form>
     </dialog>
 
-    <dialog
-      ref="itemDialog"
-      class="pack-item-dialog"
-      aria-labelledby="pack-item-dialog"
-      @cancel="busy && $event.preventDefault()"
-      @close="resetItemDialog"
-    >
-      <template v-if="inspected">
-        <div class="pack-item-header">
-          <h2 id="pack-item-dialog">{{ inspected.name }}</h2>
-          <span v-if="inspected.hidden" class="pack-chip hidden-chip">
-            <EyeOff :size="14" aria-hidden="true" />Скрыт
-          </span>
-        </div>
-        <form class="pack-form" @submit.prevent="saveItem">
-          <div class="pack-file-preview" :class="{ 'is-hidden': !!inspected.hidden }">
-            <div class="pack-thumb pack-preview-box">
-              <img :src="replacementFile ? siteUrl(replacementFile.url) : itemUrl(inspected)" alt="" class="loaded">
-            </div>
-            <dl class="pack-item-details">
-              <dt>ID</dt><dd><code>{{ inspected.id }}</code></dd>
-              <dt>Формат</dt><dd>{{ formatImage(replacementFile?.mime ?? inspected.mime) }}</dd>
-              <template v-if="replacementFile || inspected.fileName">
-                <dt>Файл</dt><dd>{{ replacementFile?.name ?? inspected.fileName }}</dd>
-              </template>
-              <template v-if="inspectedIndex >= 0">
-                <dt>Позиция</dt><dd>{{ inspectedIndex + 1 }} из {{ orderedItems.length }}</dd>
-              </template>
-              <dt>Статус</dt><dd>{{ inspected.hidden ? 'Скрыт (отправка недоступна)' : 'Видим в наборе' }}</dd>
-            </dl>
-          </div>
-          <template v-if="canEdit">
+    <MediaViewerDialog v-model:open="itemOpen" :item="itemPreview" :busy="busy" sticker>
+      <template v-if="canEdit && inspected" #actions>
+        <button type="button" :aria-pressed="itemSettings" :disabled="busy"
+          :aria-label="site.t('Настройки элемента', 'Item settings')" :title="site.t('Настройки элемента', 'Item settings')" @click="itemSettings = !itemSettings">
+          <Settings2 :size="18" />
+        </button>
+      </template>
+      <template v-if="canEdit && inspected && itemSettings" #aside>
+        <form class="pack-form pack-item-form" @submit.prevent="saveItem">
+          <section class="pack-item-section">
             <label class="library-field">
               Название
               <input v-model="itemName" maxlength="64" required :disabled="busy">
             </label>
-            <button v-if="!itemChangingFile" type="button" class="secondary pack-replace-btn" :disabled="busy" @click="replaceItemFile">Заменить файл</button>
-            <div v-else class="library-field">
-              <label for="pack-replacement">Новый файл</label>
-              <EntityPicker
-                id="pack-replacement"
-                v-model="itemFileId"
-                :options="fileOptions"
-                :disabled="busy || filesLoading || !files.length"
-                :placeholder="filesLoading ? 'Загружаем файлы…' : files.length ? 'Выберите изображение' : 'Нет подходящих изображений'"
-              />
-              <small class="pack-field-hint">{{ filesError || sizeHint }}</small>
-            </div>
+            <small v-if="replacementFile || inspected.fileName" class="pack-field-hint break-anywhere">{{ replacementFile?.name ?? inspected.fileName }}</small>
+            <button type="button" class="secondary pack-replace-btn" :disabled="busy" @click="driveChoice = 'replace'">
+              <ImagePlus :size="16" />Заменить файлом с диска
+            </button>
+          </section>
 
             <div class="pack-item-manage">
               <div class="pack-item-section">
@@ -945,15 +887,20 @@ function chooseFile() {
                 </div>
               </div>
             </div>
-          </template>
           <span v-if="dialogError" class="error" role="alert">{{ dialogError }}</span>
           <div class="actions">
-            <button type="button" class="subtle" :disabled="busy" @click="itemDialog?.close()">Закрыть</button>
-            <button v-if="canEdit" class="primary" :disabled="busy || filesLoading || !itemName.trim() || (itemName.trim() === inspected.name && !itemFileId)">Сохранить</button>
+            <button class="primary" :disabled="busy || !itemName.trim() || (itemName.trim() === inspected.name && !replacementFile)">Сохранить</button>
           </div>
         </form>
       </template>
-    </dialog>
+    </MediaViewerDialog>
+    <DriveFilePicker
+      v-model:open="driveOpen"
+      :title="driveChoice === 'replace' ? 'Выбрать замену с диска' : 'Добавить изображение с диска'"
+      :accept="driveAccept"
+      owned-only
+      @select="chooseFile"
+    />
   </div>
 </template>
 
@@ -1282,37 +1229,19 @@ function chooseFile() {
 .pack-preview-box { width: 64px; flex: 0 0 64px; padding: 4px; }
 .pack-file-meta { display: grid; gap: 2px; min-width: 0; font-size: 13px; }
 .pack-file-meta small { color: var(--dim); }
-.pack-item-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; min-width: 0; margin: 0; }
-.pack-item-details dt { color: var(--dim); }
-.pack-item-details dd { margin: 0; overflow-wrap: anywhere; }
 .pack-dialog-check { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px; cursor: pointer; }
 .pack-dialog-check input { width: 16px; height: 16px; min-height: 0; margin: 3px 0 0; accent-color: var(--accent); }
 .pack-dialog-check span { display: grid; gap: 2px; }
 .pack-dialog-check small { color: var(--dim); font-size: 12px; line-height: 1.4; }
 
-.pack-item-dialog {
-  width: min(500px, calc(100% - 24px));
-  max-height: min(90dvh, 860px);
-  overflow-y: auto;
-}
-.pack-item-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.pack-item-header h2 { margin: 0; overflow-wrap: anywhere; }
-.pack-file-preview.is-hidden .pack-thumb img { opacity: 0.55; filter: grayscale(0.4); }
-.pack-replace-btn { margin-top: 10px; min-height: 38px; }
+.pack-item-form { display: grid; gap: 12px; margin: 0; }
+.pack-item-form .actions { margin-top: 0; }
+.pack-replace-btn { min-height: 38px; justify-content: center; }
 .pack-item-manage {
   display: grid;
   gap: 14px;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
 }
-.pack-item-section { display: grid; gap: 8px; }
+.pack-item-section { display: grid; gap: 8px; padding-block-end: 12px; border-bottom: 1px solid var(--line); }
 .pack-item-section-title { font-size: 13px; font-weight: 600; color: var(--dim); }
 .pack-item-btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .pack-item-btn-row button {
@@ -1370,7 +1299,7 @@ function chooseFile() {
   .pack-item-search { margin-left: 0; width: 100%; }
   .pack-images { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
   .pack-images.pack-emoji { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
-  .packs-page dialog, .pack-item-dialog {
+  .packs-page dialog {
     width: calc(100% - 16px);
     max-width: none;
     max-height: calc(100dvh - 16px);

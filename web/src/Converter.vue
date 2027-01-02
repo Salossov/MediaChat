@@ -1112,7 +1112,7 @@ async function saveCopy() {
         <button v-else-if="site.can('files.upload')" class="secondary" data-action="save-copy" @click="saveCopy"><CloudUpload :size="18" />{{ saving ? 'Сохранение…' : 'Сохранить копию на диске' }}</button>
       </div>
       <button v-else class="primary encode" data-action="encode" :disabled="!info || tooBig" @click="convert">Конвертировать<ArrowRight :size="19" /></button>
-      <small class="work-hint"><ShieldCheck :size="16" />Обработка в браузере{{ site.user ? '. В хранилище попадет только сохраненная копия.' : '. Файл остается на устройстве.' }}</small>
+      <small class="work-hint"><ShieldCheck :size="16" />Обработка в браузере{{ site.user ? '. Копия появится на диске при сохранении или добавлении в набор.' : '. Файл остается на устройстве.' }}</small>
     </fieldset>
     <dialog
       ref="sourceDialog"
@@ -1171,6 +1171,7 @@ async function saveCopy() {
             <small>{{ opts.width }} × {{ opts.height }} px · {{ bytes(result.blob.size) }}</small>
           </div>
         </div>
+        <small v-if="!uploadedFileId" class="work-hint">При добавлении результат сохранится на вашем диске как источник для набора.</small>
         <label class="studio-field">
           <span>{{ kind === 'emoji' ? 'Название эмодзи' : 'Название стикера' }}</span>
           <input v-model="packItemName" type="text" maxlength="64" required :disabled="packAdding">

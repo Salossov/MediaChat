@@ -77,6 +77,7 @@ export interface Pack {
   canEdit?: boolean
   used?: number
   limit?: number
+  limitOverride?: number | null
   items: PackItem[]
 }
 

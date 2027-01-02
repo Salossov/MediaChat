@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { RefreshCw, X } from 'lucide-vue-next'
+import { Activity, ChevronRight, Monitor, Pickaxe, RefreshCw, Settings2, TriangleAlert, Users, X } from 'lucide-vue-next'
 import MetricsPlayers from './MetricsPlayers.vue'
 import { useSite } from './store'
 import './admin.css'
@@ -82,9 +82,16 @@ const refreshing = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
-const section=ref<'players'|'alerts'|'settings'>('players')
+const section=ref<'overview'|'players'|'alerts'|'settings'>('overview')
 const playerRefresh=ref(0)
-const {t}=useSite()
+const site=useSite()
+const {t}=site
+const views = [
+  { id: 'overview', label: ['Обзор', 'Overview'], icon: Activity },
+  { id: 'players', label: ['Игроки и устройства', 'Players and devices'], icon: Users },
+  { id: 'alerts', label: ['Сбои', 'Incidents'], icon: TriangleAlert },
+  { id: 'settings', label: ['Настройки', 'Settings'], icon: Settings2 },
+] as const
 const draft = ref({
   enabled: false,
   intervalSeconds: 60,
@@ -95,17 +102,20 @@ const draft = ref({
 })
 
 const activeOption = computed(() => metricOptions.find(option => option.key === selectedMetric.value) ?? metricOptions[0])
+const activeAlerts = computed(() => versions.value.filter(item => item.alert))
+const latestSample = computed(() => versions.value.reduce<string | null>((latest, item) =>
+  item.lastSampleAt && (!latest || item.lastSampleAt > latest) ? item.lastSampleAt : latest, null))
+const sampleCount = computed(() => versions.value.reduce((sum, item) => sum + item.samples, 0))
 const chartRows = computed(() => {
   const key = selectedMetric.value
-  const values = versions.value.map(v => v[key])
-  const max = Math.max(1, ...values.filter((val): val is number => typeof val === 'number' && Number.isFinite(val) && val > 0))
-  return versions.value.map(v => {
-    const value = v[key]
-    const percent = typeof value === 'number' && Number.isFinite(value) && value > 0
-      ? Math.min(100, Math.round((value / max) * 1000) / 10)
-      : 0
-    return { version: v.version, value, percent, alert: v.alert }
-  })
+  const rows = versions.value.flatMap(item => {
+    const value = item[key]
+    return value == null || !Number.isFinite(value)
+      ? []
+      : [{ version: item.version, client: item.client, alert: item.alert, value }]
+  }).sort((a, b) => b.value - a.value)
+  const max = rows[0]?.value || 1
+  return rows.map(item => ({ ...item, percent: item.value / max * 100 }))
 })
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -175,11 +185,13 @@ const format = (value: number | null | undefined, suffix: string) =>
   value == null ? 'Нет данных' : `${value.toLocaleString('ru', { maximumFractionDigits: 1 })} ${suffix}`
 
 const categoryLabel = (key: string) => categoryLabels[key] ?? key
+const desktopVersionPrefix = 'MediaChat Windows '
+const displayVersion = (version: string) => version.startsWith(desktopVersionPrefix) ? version.slice(desktopVersionPrefix.length) : version
 
 const formatTime = (iso: string | null) => {
   if (!iso) return 'Нет данных'
   const date = new Date(iso)
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString('ru', { dateStyle: 'short', timeStyle: 'short' })
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(site.locale, { dateStyle: 'short', timeStyle: 'short' })
 }
 
 onMounted(() => void load())
@@ -203,13 +215,12 @@ onMounted(() => void load())
           {{t('Обновить','Refresh')}}
         </button>
       </div>
-      <div class="metrics-metric-tabs" role="group" :aria-label="t('Раздел мониторинга','Monitoring view')">
-        <button type="button" class="metrics-pill" :class="{active:section==='players'}" :aria-pressed="section==='players'"
-                @click="section='players'">{{t('Игроки и устройства','Players and devices')}}</button>
-        <button type="button" class="metrics-pill" :class="{active:section==='alerts'}" :aria-pressed="section==='alerts'"
-                @click="section='alerts'">{{t('Сбои','Incidents')}}</button>
-        <button type="button" class="metrics-pill" :class="{active:section==='settings'}" :aria-pressed="section==='settings'"
-                @click="section='settings'">{{t('Настройки','Settings')}}</button>
+      <div class="metrics-nav" role="group" :aria-label="t('Раздел мониторинга','Monitoring view')">
+        <button v-for="view in views" :key="view.id" type="button" class="metrics-tab" :aria-pressed="section===view.id"
+                @click="section=view.id">
+          <component :is="view.icon" :size="16" aria-hidden="true" />
+          {{t(view.label[0],view.label[1])}}
+        </button>
       </div>
 
       <div v-if="error" class="admin-alert" role="alert">
@@ -261,54 +272,14 @@ onMounted(() => void load())
         </div>
       </form>
 
-      <template v-else>
-      <section class="metrics-card" aria-label="Сравнение по версиям">
+      <section v-else-if="section==='alerts'" class="metrics-card" aria-labelledby="metrics-alerts-title">
         <div class="adm-section-head">
-          <h3>{{ activeOption.label }} по версиям</h3>
-          <span class="admin-count">Окно {{ policy?.alertWindowMinutes ?? 60 }} мин</span>
-        </div>
-
-        <div class="metrics-metric-tabs" role="group" aria-label="Показатель">
-          <button
-            v-for="option in metricOptions"
-            :key="option.key"
-            type="button"
-            class="metrics-pill"
-            :class="{ active: selectedMetric === option.key }"
-            :aria-pressed="selectedMetric === option.key"
-            @click="selectedMetric = option.key"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-
-        <div v-if="!chartRows.length" class="admin-empty">Данных пока нет</div>
-        <div v-else class="metrics-chart" role="img" :aria-label="`${activeOption.label} по версиям`">
-          <div v-for="row in chartRows" :key="row.version" class="metrics-chart-row">
-            <div class="metrics-chart-label">
-              <span class="adm-mono">{{ row.version }}</span>
-              <span v-if="row.alert" class="adm-chip danger">Тревога</span>
-            </div>
-            <div class="metrics-chart-track">
-              <div
-                class="metrics-chart-bar"
-                :class="{ 'metrics-chart-bar-alert': row.alert }"
-                :style="{ width: row.value === null ? '0%' : `${row.percent}%` }"
-              ></div>
-            </div>
-            <div class="metrics-chart-value">{{ format(row.value, activeOption.suffix) }}</div>
-          </div>
-        </div>
-      </section>
-
-      <section class="metrics-card" aria-label="Уведомления о сбоях">
-        <div class="adm-section-head">
-          <h3>Уведомления о сбоях</h3>
-          <span class="admin-count">
-            от {{ policy?.alertThresholdSessions ?? 3 }} сеанс. за {{ policy?.alertWindowMinutes ?? 60 }} мин
+          <h3 id="metrics-alerts-title">{{t('История тревог','Alert history')}}</h3>
+          <span v-if="policy" class="admin-count">
+            {{t('Порог','Threshold')}} {{ policy.alertThresholdSessions }} {{t('сеанс. за','sessions in')}} {{ policy.alertWindowMinutes }} {{t('мин','min')}}
           </span>
         </div>
-        <div v-if="!alerts.length" class="admin-empty">Тревог за период хранения не было</div>
+        <div v-if="!alerts.length" class="admin-empty">{{t('Тревог за период хранения не было','No alerts in the retention period')}}</div>
         <ul v-else class="metrics-alert-list">
           <li v-for="entry in alerts" :key="entry.id" class="metrics-alert-item">
             <strong class="adm-mono">{{ entry.version }}</strong>
@@ -319,6 +290,82 @@ onMounted(() => void load())
         </ul>
       </section>
 
+      <template v-else>
+      <dl v-if="policy" class="metrics-summary">
+        <div>
+          <dt>{{t('Сбор показателей','Metrics collection')}}</dt>
+          <dd class="metrics-health" :class="{ enabled: policy.enabled }">
+            {{policy.enabled?t('Включен','On'):t('Выключен','Off')}}
+          </dd>
+        </div>
+        <div>
+          <dt>{{t('Получено замеров','Samples received')}}</dt>
+          <dd>{{sampleCount.toLocaleString(site.locale)}}</dd>
+        </div>
+        <div>
+          <dt>{{t('Последний замер','Latest sample')}}</dt>
+          <dd><time v-if="latestSample" :datetime="latestSample">{{formatTime(latestSample)}}</time>
+            <template v-else>{{t('Нет данных','No data')}}</template>
+          </dd>
+        </div>
+        <div :class="{ 'metrics-summary-alert': activeAlerts.length }">
+          <dt>{{t('Версии с активными тревогами','Versions with active alerts')}}</dt>
+          <dd>{{activeAlerts.length}}</dd>
+        </div>
+      </dl>
+
+      <section v-if="activeAlerts.length" class="metrics-card metrics-current-alerts" aria-labelledby="metrics-active-alerts">
+        <div class="adm-section-head">
+          <h3 id="metrics-active-alerts">{{t('Активные тревоги','Active alerts')}}</h3>
+          <button type="button" class="admin-button admin-button-quiet admin-button-small" @click="section='alerts'">
+            {{t('История','History')}}
+            <ChevronRight :size="15" aria-hidden="true" />
+          </button>
+        </div>
+        <ul class="metrics-alert-list">
+          <li v-for="item in activeAlerts" :key="item.version" class="metrics-active-item">
+            <TriangleAlert :size="16" aria-hidden="true" />
+            <strong>{{ item.version }}</strong>
+            <span v-for="category in item.alertCategories" :key="category">
+              {{ categoryLabel(category) }} · {{ item.errorsBySessionWindow[category] }} {{t('сеанс.','sessions')}}
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="metrics-card" aria-labelledby="metrics-compare-title">
+        <div class="adm-section-head metrics-compare-head">
+          <div>
+            <h3 id="metrics-compare-title">{{t('Сравнение версий','Compare versions')}}</h3>
+            <p v-if="policy" class="admin-muted">
+              {{ selectedMetric==='affectedSessions'
+                ? t('За последние','Over the last')+' '+policy.alertWindowMinutes+' '+t('мин','min')
+                : t('Средние за период хранения','Averages over the retention period') }}
+            </p>
+          </div>
+          <label class="admin-field">
+            <span class="admin-sr-only">{{t('Показатель','Metric')}}</span>
+            <select v-model="selectedMetric">
+              <option v-for="option in metricOptions" :key="option.key" :value="option.key">{{option.label}}</option>
+            </select>
+          </label>
+        </div>
+        <div v-if="!chartRows.length" class="admin-empty">{{t('Нет замеров выбранного показателя','No samples for this metric')}}</div>
+        <ol v-else class="metrics-chart" :aria-label="activeOption.label">
+          <li v-for="row in chartRows" :key="row.version" class="metrics-chart-row">
+            <div class="metrics-chart-label">
+              <component :is="row.client==='desktop'?Monitor:Pickaxe" :size="15" aria-hidden="true" />
+              <span>{{ row.client==='desktop'?'Windows':'Minecraft' }} {{ displayVersion(row.version) }}</span>
+            </div>
+            <div class="metrics-chart-track" aria-hidden="true">
+              <div class="metrics-chart-bar" :class="{ 'metrics-chart-bar-alert': row.alert && selectedMetric==='affectedSessions' }"
+                   :style="{ width: `${row.percent}%` }"></div>
+            </div>
+            <div class="metrics-chart-value">{{ format(row.value, activeOption.suffix) }}</div>
+          </li>
+        </ol>
+      </section>
+
       <section class="metrics-card" aria-label="Версии">
         <div class="adm-section-head">
           <h3>Версии</h3>
@@ -326,16 +373,20 @@ onMounted(() => void load())
         </div>
         <div v-if="!versions.length" class="admin-empty">Данных пока нет</div>
         <div v-else class="metrics-version-list">
-          <article v-for="item in versions" :key="item.version" class="metrics-version-row">
-            <div class="metrics-version-head">
+          <details v-for="item in versions" :key="item.version" class="metrics-version-row">
+            <summary class="metrics-version-head">
               <div class="metrics-version-title">
-                <strong class="adm-mono">{{ item.version }}</strong>
+                <ChevronRight :size="15" aria-hidden="true" />
+                <strong>{{ item.client==='desktop'?'Windows':'Minecraft' }} {{ displayVersion(item.version) }}</strong>
                 <span v-if="item.alert" class="adm-chip danger">Тревога</span>
               </div>
-              <span class="admin-muted adm-mono">
-                {{ formatTime(item.lastSampleAt) }}
-              </span>
-            </div>
+              <span class="admin-muted">{{ item.samples }} {{t('замеров','samples')}}</span>
+            </summary>
+            <div class="metrics-version-detail">
+              <p class="admin-muted">
+                {{t('Последний замер','Latest sample')}} {{formatTime(item.lastSampleAt)}} ·
+                {{item.distinctSessions}} {{t('сеанс.','sessions')}}
+              </p>
 
             <div v-if="item.client === 'desktop'" class="metrics-kv-grid">
               <div><span>ЦП процесса</span><strong>{{ format(item.cpuPercent, '%') }}</strong></div>
@@ -368,7 +419,8 @@ onMounted(() => void load())
                 </template>
               </span>
             </div>
-          </article>
+            </div>
+          </details>
         </div>
       </section>
       </template>
@@ -406,40 +458,121 @@ onMounted(() => void load())
   gap: 12px;
 }
 
-.metrics-metric-tabs {
+.metrics-nav {
   display: flex;
   flex-wrap: wrap;
+  column-gap: 16px;
+  border-bottom: 1px solid var(--adm-line-strong);
+}
+
+.metrics-tab {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   gap: 6px;
-}
-
-.metrics-pill {
-  min-height: 32px;
-  padding: 0 12px;
+  padding: 0 4px;
   color: var(--adm-text-2);
-  background: var(--adm-bg-sunken);
-  border: 1px solid var(--adm-line);
-  border-radius: var(--adm-radius-sm);
-  font-size: 12px;
-  font-weight: 500;
-  transition: background-color 140ms var(--adm-ease), border-color 140ms var(--adm-ease), color 140ms var(--adm-ease);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
-.metrics-pill:hover {
+.metrics-tab:hover {
   color: var(--adm-text);
-  background: var(--adm-surface-hover);
-  border-color: var(--adm-line-strong);
 }
 
-.metrics-pill.active {
+.metrics-tab[aria-pressed=true] {
   color: var(--adm-accent-text);
-  background: var(--adm-accent-soft);
-  border-color: var(--adm-accent-line);
+  border-color: var(--adm-accent-text);
+}
+
+.metrics-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 1px;
+  margin: 0;
+  overflow: hidden;
+  background: var(--adm-line-strong);
+  border: 1px solid var(--adm-line-strong);
+  border-radius: var(--adm-radius-md);
+}
+
+.metrics-summary > div {
+  display: grid;
+  align-content: space-between;
+  gap: 6px;
+  padding: 12px 16px;
+  background: var(--adm-bg-sunken);
+}
+
+.metrics-summary dt {
+  color: var(--adm-text-2);
+  font-size: 12px;
+}
+
+.metrics-summary dd {
+  margin: 0;
+  color: var(--adm-text);
+  font-size: 17px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics-summary .metrics-health {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--adm-text-2);
+}
+
+.metrics-health.enabled {
+  color: var(--adm-accent-text);
+}
+
+.metrics-health::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+
+.metrics-summary .metrics-summary-alert {
+  background: var(--adm-danger-soft);
+}
+
+.metrics-summary-alert dd,
+.metrics-active-item svg {
+  color: var(--adm-danger);
+}
+
+.metrics-active-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding-block: 9px;
+  border-block-start: 1px solid var(--adm-line);
+}
+
+.metrics-active-item span {
+  color: var(--adm-text-2);
+}
+
+.metrics-compare-head {
+  flex-wrap: wrap;
 }
 
 .metrics-chart {
   display: grid;
   gap: 10px;
-  padding-top: 4px;
+  margin: 0;
+  padding: 4px 0 0;
+  list-style: none;
 }
 
 .metrics-chart-row {
@@ -452,12 +585,16 @@ onMounted(() => void load())
 .metrics-chart-label {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
   font-size: 13px;
   color: var(--adm-text);
   overflow-wrap: anywhere;
+}
+
+.metrics-chart-label svg {
+  flex: none;
+  color: var(--adm-text-2);
 }
 
 .metrics-chart-track {
@@ -517,24 +654,35 @@ onMounted(() => void load())
 
 .metrics-version-list {
   display: grid;
-  gap: 10px;
 }
 
 .metrics-version-row {
-  display: grid;
-  gap: 12px;
-  padding: 14px 16px;
-  background: var(--adm-bg-sunken);
-  border: 1px solid var(--adm-line);
-  border-radius: var(--adm-radius-sm);
+  border-block-start: 1px solid var(--adm-line);
 }
 
 .metrics-version-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 12px;
+  padding: 12px 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.metrics-version-head::-webkit-details-marker {
+  display: none;
+}
+
+.metrics-version-row[open] .metrics-version-title > svg {
+  transform: rotate(90deg);
+}
+
+.metrics-version-detail {
+  display: grid;
+  gap: 12px;
+  padding: 0 0 12px 23px;
 }
 
 .metrics-version-title {
@@ -576,6 +724,12 @@ onMounted(() => void load())
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .metrics-chart-bar {
+    transition: none;
+  }
 }
 
 @media (max-width: 640px) {

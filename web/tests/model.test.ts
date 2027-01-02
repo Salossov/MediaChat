@@ -115,4 +115,17 @@ describe('cape validation and UV orientation', () => {
     expect(skinView.draws.some(d => d.img === cape.image)).toBe(true)
     expect(skinView.draws.some(d => d.img === wings.image)).toBe(false)
   })
+
+  test('paints the cape over the lower body from rear angles', () => {
+    const skin = fakeTexture(64, 64, 'skin')
+    const cape = fakeTexture(1024, 512, 'cape')
+    const look: Look = { skin, cape, wings: null, thin: false }
+    for (const [yaw, pitch] of [[164, 8], [172, -12], [195, 25]]) {
+      const { canvas, draws } = mockCanvas()
+      Wardrobe.draw(canvas, look, yaw, 'cape', pitch)
+      const capeIndex = draws.findIndex(draw => draw.img === cape.image)
+      expect(capeIndex).toBeGreaterThan(0)
+      expect(draws.slice(capeIndex).some(draw => draw.img === skin.image && draw.sh === 12)).toBe(false)
+    }
+  })
 })

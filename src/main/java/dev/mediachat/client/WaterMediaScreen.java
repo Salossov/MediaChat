@@ -51,10 +51,10 @@ final class WaterMediaScreen extends Screen {
         int openW = 68;
         urlBox = addRenderableWidget(new EditBox(
                 font, panelX + PAD, panelY + 22, panelW - PAD * 2 - openW - 4, 20,
-                Component.literal("Ссылка water://remote/<id>")));
-        urlBox.setMaxLength(128);
+                Component.literal("Ссылка WaterMedia или плейлист MediaChat")));
+        urlBox.setMaxLength(512);
         urlBox.setValue(previousText);
-        urlBox.setHint(Component.literal("water://remote/<id>"));
+        urlBox.setHint(Component.literal("Ссылка WaterMedia или плейлист"));
         setInitialFocus(urlBox);
 
         addRenderableWidget(Button.builder(Component.literal("Открыть"), b -> openCurrent())
@@ -102,7 +102,7 @@ final class WaterMediaScreen extends Screen {
 
     private void openUri(String rawUri) {
         closePlayback();
-        String normalized = WaterMediaBridge.normalizeRemoteUri(rawUri);
+        String normalized = WaterMediaBridge.normalizePlaybackUri(rawUri);
         if (normalized != null && urlBox != null) {
             urlBox.setValue(normalized);
         }

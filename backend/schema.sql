@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS watermedia_links(
  id TEXT PRIMARY KEY,fileId TEXT NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
  ownerId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,createdAt TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS watermediaFile ON watermedia_links(fileId);
+CREATE TABLE IF NOT EXISTS watermedia_playlists(
+ id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ state TEXT NOT NULL CHECK(state IN ('queued','processing','ready','error')),
+ createdAt TEXT NOT NULL,error TEXT,attempt TEXT,leaseUntil TEXT);
+CREATE INDEX IF NOT EXISTS watermediaPlaylistOwner ON watermedia_playlists(ownerId,createdAt);
+CREATE INDEX IF NOT EXISTS watermediaPlaylistQueue ON watermedia_playlists(state,createdAt);
+CREATE TABLE IF NOT EXISTS watermedia_playlist_files(
+ playlistId TEXT NOT NULL REFERENCES watermedia_playlists(id) ON DELETE CASCADE,
+ fileId TEXT NOT NULL,name TEXT NOT NULL,position INTEGER NOT NULL,
+ PRIMARY KEY(playlistId,position),UNIQUE(playlistId,fileId));
+CREATE INDEX IF NOT EXISTS watermediaPlaylistSource ON watermedia_playlist_files(fileId);
 CREATE TABLE IF NOT EXISTS watermedia_tokens(
  hash TEXT PRIMARY KEY,userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  session TEXT NOT NULL REFERENCES sessions(hash) ON DELETE CASCADE,expires INTEGER NOT NULL);
@@ -80,6 +91,9 @@ CREATE TABLE IF NOT EXISTS drive_stars(
 CREATE INDEX IF NOT EXISTS driveStarUser ON drive_stars(userId,targetType,targetId);
 CREATE TABLE IF NOT EXISTS packs(
  id TEXT PRIMARY KEY,ownerId TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,kind TEXT NOT NULL,official INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pack_limits(
+ packId TEXT PRIMARY KEY REFERENCES packs(id) ON DELETE CASCADE,
+ points INTEGER NOT NULL CHECK(points BETWEEN 0 AND 2147483647));
 CREATE TABLE IF NOT EXISTS items(
  id TEXT PRIMARY KEY,packId TEXT REFERENCES packs(id) ON DELETE CASCADE,fileId TEXT REFERENCES files(id) ON DELETE RESTRICT,
  name TEXT NOT NULL,UNIQUE(packId,name),UNIQUE(packId,fileId));
@@ -119,3 +133,8 @@ CREATE TABLE IF NOT EXISTS skin_history(
 CREATE INDEX IF NOT EXISTS skin_history_user_page ON skin_history(userId,lastUsedAt DESC,id DESC);
 CREATE TABLE IF NOT EXISTS outbound_proxy_settings(
  id INTEGER PRIMARY KEY CHECK(id=1), node TEXT, routes TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_server_merges(
+  channelId TEXT PRIMARY KEY,
+  serverName TEXT NOT NULL,
+  mergedAt TEXT NOT NULL
+);

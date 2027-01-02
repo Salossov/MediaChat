@@ -11,10 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -80,7 +82,8 @@ final class ChatHud {
 
     private record HudEntry(String id, String senderId, String name, String minecraftName, String displayName, String handle, String text,
                             String builtinSticker, HudMedia media, List<InlineEmojiPart> inline, URI link,
-                            String channelId, String channelKind, String avatarUrl, String skinUrl, UUID profileId) {}
+                            String channelId, String channelKind, String avatarUrl, String skinUrl, UUID profileId,
+                            String originServer, String originChannel, Component waypoint) {}
 
     private static final LinkedHashSet<String> seen = new LinkedHashSet<>();
     private static final LinkedHashSet<String> pending = new LinkedHashSet<>();
@@ -97,12 +100,20 @@ final class ChatHud {
     private static String selfMinecraftName = "";
     private static String selfName = "";
     private static boolean selfRequested;
+    private static Set<String> mergedServerChannels = Set.of();
+    private static String activeServerChannel = "";
+    private static boolean projectionKnown;
+    private static boolean projectionLoading;
 
     private ChatHud() {}
 
     static void clear() {
         session = null;
         loading = false;
+        projectionKnown = false;
+        projectionLoading = false;
+        mergedServerChannels = Set.of();
+        activeServerChannel = "";
         seen.clear();
         pending.clear();
         notifiedIds.clear();
@@ -112,7 +123,7 @@ final class ChatHud {
             nativeMessages.clear();
             var client = Minecraft.getInstance();
             if (client.gui != null && client.gui.getChat() instanceof ChatVanillaBridge.NativeChatLayout layout) {
-                layout.mediachat$clearMessages();
+                layout.mediachat$removeMessages(ChatVanillaBridge::isMediaChatMessage);
             }
         }
         notices.clear();
@@ -131,9 +142,55 @@ final class ChatHud {
 
     static void fetchRecent(Minecraft client, String channel, String channelKind) {
         if (!syncSession() || pending.size() >= MAX_PENDING_CHANNELS) return;
+        if (channel.equals("global") && !projectionKnown) {
+            refreshProjection(client);
+            return;
+        }
         String key = channel + "\n" + (channelKind == null ? "" : channelKind);
         if (!pending.add(key)) return;
         ensureSelf(client, () -> fetchNext(client));
+    }
+
+    static void refreshProjection(Minecraft client) {
+        if (!syncSession() || projectionLoading) return;
+        projectionLoading = true;
+        var requested = session;
+        ChatNetwork.list().whenComplete((snapshot, failure) -> client.execute(() -> {
+            if (session != requested || !requested.equals(ChatNetwork.sessionStamp())) return;
+            projectionLoading = false;
+            if (failure != null) return;
+            updateProjection(client, snapshot);
+            fetchRecent(client, "global", "global");
+        }));
+    }
+
+    static Set<String> updateProjection(Minecraft client, JsonObject snapshot) {
+        if (!syncSession()) return Set.of();
+        projectionKnown = true;
+        activeServerChannel = string(snapshot, "activeServerChannelId");
+        Set<String> next = new HashSet<>();
+        if (snapshot.get("mergedServerChannelIds") instanceof JsonArray merged) {
+            for (var item : merged) {
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()) next.add(item.getAsString());
+            }
+        }
+        if (!next.equals(mergedServerChannels)) {
+            mergedServerChannels = Set.copyOf(next);
+            Set<String> removedMarkers = new HashSet<>();
+            nativeMessages.entrySet().removeIf(entry -> {
+                HudEntry message = entry.getValue();
+                if (message.originChannel().isEmpty() || next.contains(message.originChannel())) return false;
+                removedMarkers.add(entry.getKey());
+                seen.remove(message.id());
+                notifiedIds.remove(message.id());
+                notices.removeIf(notice -> notice.messageId().equals(message.id()));
+                return true;
+            });
+            if (!removedMarkers.isEmpty() && client.gui.getChat() instanceof ChatVanillaBridge.NativeChatLayout layout) {
+                layout.mediachat$removeMessages(message -> removedMarkers.contains(message.getStyle().getInsertion()));
+            }
+        }
+        return mergedServerChannels;
     }
 
     private static void fetchNext(Minecraft client) {
@@ -256,7 +313,12 @@ final class ChatHud {
     private static void observeMessage(Minecraft client, String channelId, String channelKind,
                                        JsonObject row, long now) {
         ChatNameStyle.recordFromMessageJson(row);
-        if ("minecraft".equals(string(row, "source")) && ChatVanillaBridge.isCurrentServerTrusted()) return;
+        String originChannel = string(row, "originServerChannelId");
+        if (jsonBool(row, "importedFromServer")
+                || originChannel.isEmpty() && mergedServerChannels.contains(channelId)
+                || !originChannel.isEmpty() && projectionKnown && !mergedServerChannels.contains(originChannel)) return;
+        if ("minecraft".equals(string(row, "source")) && ChatVanillaBridge.isCurrentServerTrusted()
+                && (originChannel.isEmpty() || originChannel.equals(activeServerChannel))) return;
         String id = string(row, "id");
         if (id.isEmpty() || seen.contains(id)) return;
         try {
@@ -340,7 +402,9 @@ final class ChatHud {
             nativeMessages.put(marker, new HudEntry(id, string(row, "senderId"), resolvedName,
                     string(row, "senderMinecraftName"), string(row, "senderName"), handle, preview,
                     builtinSticker, media, inline, link, resolvedChannelId, channelKind,
-                    string(row, "senderAvatarUrl"), string(row, "senderSkinUrl"), senderProfileId(row)));
+                    string(row, "senderAvatarUrl"), string(row, "senderSkinUrl"), senderProfileId(row),
+                    string(row, "originServerName"), originChannel,
+                    inline.isEmpty() && media == null ? WaypointChat.format(id, rawText) : null));
             if (nativeMessages.size() > MAX_NATIVE_MESSAGES) nativeMessages.pollFirstEntry();
             layout.mediachat$addMessage(Component.literal(ChatNameStyle.withHandle(resolvedName, handle))
                     .withStyle(style -> style.withInsertion(marker)));
@@ -358,6 +422,7 @@ final class ChatHud {
 
     private static void evaluateNotice(String channelId, String channelKind, String channelTitle,
                                        JsonObject row, long now) {
+        if (jsonBool(row, "importedFromServer")) return;
         String id = string(row, "id");
         if (id.isEmpty() || notifiedIds.contains(id)) return;
         long createdAt;
@@ -471,14 +536,18 @@ final class ChatHud {
         String marker = content.getStyle().getInsertion();
         HudEntry entry = nativeMessages.get(marker);
         if (entry == null) return content;
-        if (entry.link() != null) {
+        if (entry.link() != null || entry.waypoint() != null) {
             var linkText = Component.empty();
             if (ChatMenus.isEnabled(Setting.AVATARS)) {
                 linkText.append(avatarSpace(marker));
             }
-            return linkText.append(messageText(entry, Style.EMPTY.withInsertion(marker + "#name"))).append(" ").append(
-                    Component.translatable("screen.mediachat.hud.attachment").withStyle(style -> style.withColor(0x55ffff)
-                            .withUnderlined(true).withClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL, entry.link().toString()))));
+            linkText.append(messageText(entry, Style.EMPTY.withInsertion(marker + "#name")));
+            if (entry.link() != null) {
+                linkText.append(" ").append(
+                        Component.translatable("screen.mediachat.hud.attachment").withStyle(style -> style.withColor(0x55ffff)
+                                .withUnderlined(true).withClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL, entry.link().toString()))));
+            }
+            return linkText;
         }
         int lines = layoutEntryLines(font, entry, width).size()
                 + Math.ceilDiv(mediaHeight(entry, width - avatarInset(), lineHeight), lineHeight);
@@ -611,7 +680,12 @@ final class ChatHud {
     }
 
     private static MutableComponent messageText(HudEntry entry, Style nameStyle) {
-        var heading = Component.empty().append(senderName(entry, nameStyle)).append(": ");
+        var heading = Component.empty();
+        if (!entry.originServer().isEmpty()) {
+            heading.append(Component.literal("[" + entry.originServer() + "] ").withColor(MUTED));
+        }
+        heading.append(senderName(entry, nameStyle)).append(": ");
+        if (entry.waypoint() != null) return heading.append(entry.waypoint());
         String text = entry.text();
         if (text.isEmpty()) {
             if (entry.builtinSticker().isEmpty() && entry.media() == null && entry.link() == null) {

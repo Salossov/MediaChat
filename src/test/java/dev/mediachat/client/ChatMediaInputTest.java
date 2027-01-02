@@ -4,6 +4,7 @@ import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -16,6 +17,7 @@ public final class ChatMediaInputTest {
     public static void main(String[] args) throws Exception {
         defaultLimitIsTwentyMiBAndFormatsUnits();
         backendJpegDecodesWithoutWaterMedia();
+        waterMediaUsesTrustedStorageAndPlaylistLinks();
         systemMessageClassificationDistinguishesPublicService();
         Path dir = Files.createTempDirectory("mediachat-image-limit");
         try {
@@ -31,6 +33,24 @@ public final class ChatMediaInputTest {
 
     private static void assertEquals(Object expected, Object actual) {
         if (!Objects.equals(expected, actual)) throw new AssertionError(expected + " != " + actual);
+    }
+
+    private static void waterMediaUsesTrustedStorageAndPlaylistLinks() {
+        URI origin = URI.create("https://media.example.test");
+        String defaultStorage = "http://localhost:25572";
+        String explicitStorage = "https://files.example.test/watermedia";
+        assertEquals("https://media.example.test/watermedia", WaterMediaBridge.resolveRemoteStorage(defaultStorage, true, origin));
+        assertEquals(defaultStorage, WaterMediaBridge.resolveRemoteStorage(defaultStorage, false, origin));
+        assertEquals(explicitStorage, WaterMediaBridge.resolveRemoteStorage(explicitStorage, true, origin));
+
+        String path = "/watermedia/playlists/" + "a_-0".repeat(10) + "xyz/index.m3u8";
+        String playlist = origin + path;
+        assertEquals(playlist, WaterMediaBridge.normalizePlaylistUri(" " + playlist + " ", origin));
+        assertEquals(null, WaterMediaBridge.normalizePlaylistUri("https://files.example.test" + path, origin));
+        assertEquals(null, WaterMediaBridge.normalizePlaylistUri("http://media.example.test" + path, origin));
+        assertEquals(null, WaterMediaBridge.normalizePlaylistUri(playlist + "?a=1", origin));
+        assertEquals(null, WaterMediaBridge.normalizePlaylistUri(playlist.replace("/watermedia/", "/other/../watermedia/"), origin));
+        assertEquals("water://remote/abcd1234", WaterMediaBridge.normalizePlaybackUri(" water://remote/abcd1234 "));
     }
 
     private static void backendJpegDecodesWithoutWaterMedia() throws IOException {

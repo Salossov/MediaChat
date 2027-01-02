@@ -685,7 +685,8 @@ public final class GameAccess {
     }
 
     private static void archiveIfAllowed(PendingArchive item) {
-        String text = item.event().getMessage().getString();
+        String raw = item.event().getRawText();
+        String text = WaypointText.isShare(raw) ? raw : item.event().getMessage().getString();
         if (!GamePolicy.shouldArchiveChatEvent(
                 isEnabled(item.server()), item.event().isCanceled(), item.accountId(), true, text)) {
             return;

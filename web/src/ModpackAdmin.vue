@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import EntityPicker from './EntityPicker.vue'
+import PackModIcon from './PackModIcon.vue'
 import {
   NEOFORGE_DEFAULT_VERSION,
   buildFolderTree,
@@ -291,7 +292,6 @@ const packNameDraft = ref('')
 const savedPackName = ref('')
 const neoForgeDraft = ref(NEOFORGE_DEFAULT_VERSION)
 const savedNeoForge = ref(NEOFORGE_DEFAULT_VERSION)
-const brokenIcons = ref<Record<string, boolean>>({})
 const activeFolder = ref('')
 const uploadFolderPath = ref('')
 const expandedFolders = ref<Set<string>>(new Set())
@@ -363,31 +363,14 @@ function modMetaLine(item: Item) {
   return parts.join(' · ')
 }
 
-function safeIconSrc(raw?: string | null) {
-  if (!raw) return ''
-  if (raw.startsWith('/api/pack/admin/icons/')) return raw
-  try {
-    const parsed = new URL(raw)
-    if (parsed.protocol === 'https:' && parsed.hostname === 'cdn.modrinth.com') return parsed.href
-  } catch {}
-  return ''
-}
-
 function modIconUrl(item: Item) {
-  const src = safeIconSrc(item.iconUrl)
-  if (!src || brokenIcons.value[item.id + ':' + src]) return ''
-  return src
+  return item.iconUrl ? '/api/pack/admin/icons/' + item.sha256 : undefined
 }
 
 function searchIconUrl(hit: SearchHit) {
-  const src = safeIconSrc(hit.iconUrl)
-  if (!src || brokenIcons.value['hit:' + hit.projectId + ':' + src]) return ''
-  return src
+  return hit.iconUrl ? '/api/pack/admin/modrinth-icon?' + new URLSearchParams({ url: hit.iconUrl }) : undefined
 }
-
-function onModIconError(key: string) {
-  brokenIcons.value[key] = true
-}
+const compactDownloads = new Intl.NumberFormat('ru', { notation: 'compact', maximumFractionDigits: 1 })
 const allFileRoots = computed(() => buildFolderTree(files.value, { sort: sort.value }))
 const fileFolderTree = computed(() => buildFolderTree(visible.value, { sort: sort.value }))
 const isFilteringFiles = computed(() => Boolean(query.value.trim()) || filter.value !== 'all')
@@ -1861,19 +1844,7 @@ onBeforeUnmount(() => {
             <button type="button" class="pack-button small" :disabled="busy" @click="confirmDeleteGroupId = ''">Отмена</button>
           </div>
           <div v-for="item in mods.filter(mod => groupByMod.get(mod.id)?.id === group.id)" :key="item.id" class="pack-group-row">
-            <span class="pack-file-icon pack-file-icon-sm">
-              <img
-                v-if="modIconUrl(item)"
-                :src="modIconUrl(item)"
-                alt=""
-                class="pack-mod-icon"
-                loading="lazy"
-                decoding="async"
-                referrerpolicy="no-referrer"
-                @error="onModIconError(item.id + ':' + safeIconSrc(item.iconUrl))"
-              >
-              <Layers3 v-else :size="14" aria-hidden="true" />
-            </span>
+            <PackModIcon class="pack-file-icon-sm" :src="modIconUrl(item)" :icon-size="14" />
             <span>{{ modDisplayName(item) }}</span>
             <button type="button" class="pack-button quiet small" :disabled="busy || staleDraft" @click="assignMod(item)">
               Сделать обязательным
@@ -2092,7 +2063,7 @@ onBeforeUnmount(() => {
                   <a v-if="row.item.modrinthUrl || row.item.sourceUrl" :href="row.item.modrinthUrl || row.item.sourceUrl" target="_blank" rel="noopener noreferrer">
                     {{ row.item.source === 'modrinth' ? 'Modrinth' : 'Источник' }}
                   </a>
-                  <span v-else>{{ row.item.source === 'modrinth' ? 'Modrinth' : row.item.source === 'upload' ? 'Загрузка' : 'Вручную' }}</span>
+                  <span v-else>{{ row.item.source === 'modrinth' ? 'Modrinth' : 'Локальный файл' }}</span>
                   <code :title="row.item.sha512">SHA-512 {{ row.item.sha512.slice(0, 12) }}</code>
                 </div>
                 <span class="pack-size">{{ bytes(row.item.size) }}</span>
@@ -2151,19 +2122,7 @@ onBeforeUnmount(() => {
 
           <article v-for="item in pageItems" :key="item.id" class="pack-file mods">
             <div class="pack-file-name">
-              <span class="pack-file-icon">
-                <img
-                  v-if="modIconUrl(item)"
-                  :src="modIconUrl(item)"
-                  alt=""
-                  class="pack-mod-icon"
-                  loading="lazy"
-                  decoding="async"
-                  referrerpolicy="no-referrer"
-                  @error="onModIconError(item.id + ':' + safeIconSrc(item.iconUrl))"
-                >
-                <Layers3 v-else :size="15" aria-hidden="true" />
-              </span>
+              <PackModIcon :src="modIconUrl(item)" />
               <div>
                 <strong :title="modDisplayName(item)">{{ modDisplayName(item) }}</strong>
                 <code :title="item.path">{{ modMetaLine(item) }}</code>
@@ -2361,19 +2320,7 @@ onBeforeUnmount(() => {
         <div v-else-if="mode === 'version' && versionTarget" class="pack-form">
           <div class="pack-version-summary">
             <div class="pack-version-title">
-              <span class="pack-file-icon">
-                <img
-                  v-if="modIconUrl(versionTarget)"
-                  :src="modIconUrl(versionTarget)"
-                  alt=""
-                  class="pack-mod-icon"
-                  loading="lazy"
-                  decoding="async"
-                  referrerpolicy="no-referrer"
-                  @error="onModIconError(versionTarget.id + ':' + safeIconSrc(versionTarget.iconUrl))"
-                >
-                <Layers3 v-else :size="15" aria-hidden="true" />
-              </span>
+              <PackModIcon :src="modIconUrl(versionTarget)" />
               <div class="pack-version-names">
                 <strong>{{ modDisplayName(versionTarget) }}</strong>
                 <code>{{ versionTarget.title ? versionTarget.filename + ' · ' + versionTarget.path : versionTarget.path }}</code>
@@ -2466,22 +2413,16 @@ onBeforeUnmount(() => {
           <div v-if="results.length" class="pack-results">
             <h3>Результаты Modrinth</h3>
             <article v-for="hit in results" :key="hit.projectId">
-              <span class="pack-file-icon pack-result-thumb">
-                <img
-                  v-if="searchIconUrl(hit)"
-                  :src="searchIconUrl(hit)"
-                  alt=""
-                  class="pack-mod-icon"
-                  loading="lazy"
-                  decoding="async"
-                  referrerpolicy="no-referrer"
-                  @error="onModIconError('hit:' + hit.projectId + ':' + safeIconSrc(hit.iconUrl))"
-                >
-                <Layers3 v-else :size="18" aria-hidden="true" />
-              </span>
+              <PackModIcon class="pack-result-thumb" :src="searchIconUrl(hit)" :icon-size="18" />
               <div>
-                <strong>{{ hit.title }}</strong>
-                <span>{{ hit.description }} · {{ hit.downloads.toLocaleString('ru') }} загрузок</span>
+                <span class="pack-result-heading">
+                  <strong :title="hit.title">{{ hit.title }}</strong>
+                  <span class="pack-result-downloads" :title="hit.downloads.toLocaleString('ru') + ' загрузок'">
+                    <ArrowDownToLine :size="13" aria-hidden="true" />
+                    <span class="admin-sr-only">Загрузок: </span>{{ compactDownloads.format(hit.downloads).replace('тыс.', 'к') }}
+                  </span>
+                </span>
+                <span :title="hit.description">{{ hit.description }}</span>
               </div>
               <select v-model="selectedVersions[hit.projectId]" :aria-label="'Версия мода ' + hit.title">
                 <option v-for="version in hit.versions" :key="version.versionId" :value="version.versionId">

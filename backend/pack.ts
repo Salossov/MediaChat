@@ -4,7 +4,7 @@ import {join} from 'node:path'
 import {check,hash,root,session,Store,type Routes,type Session} from './core'
 import {HEARTBEAT_MS,MAX_CLIENTS_PER_USER,MAX_STREAM_QUEUE,MAX_TOTAL_CLIENTS} from './events'
 import {stream} from './files'
-import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,findServerMediaChatJar,modrinthProjectId,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
+import {DEFAULT_NEOFORGE_VERSION,effectivePackRelease,fetchModrinthIcon,findServerMediaChatJar,modrinthIconUrl,modrinthProjectId,packIconResponse,publishedBlob,publishedFile,publishedPack,registerPackAdmin} from './pack-admin'
 import {readModPresentation,type ModPresentation} from './pack-presentation'
 
 type PackSubscriber={
@@ -211,7 +211,7 @@ export function pack(s:Store,route:Routes){
           ...entry,
           title:title??entry.title,
           version:version??entry.version??entry.platformMatch?.version,
-          iconUrl:icon?'/api/pack/icons/'+entry.sha256:entry.iconUrl,
+          iconUrl:icon||modrinthIconUrl(entry.iconUrl)?'/api/pack/icons/'+entry.sha256:undefined,
           modrinthProjectId:mrId,
         })
       }
@@ -227,9 +227,11 @@ export function pack(s:Store,route:Routes){
     check(/^[a-f0-9]{64}$/.test(digest),'Иконка мода не найдена.',404)
     const item=publishedPack(s,active.userId)?.items.find(entry=>entry.kind==='mod'&&entry.optionalGroup&&entry.sha256===digest)
     check(item,'Иконка мода не найдена.',404)
-    const {icon}=await presentation(item)
+    const embedded=(await presentation(item)).icon
+    const remote=modrinthIconUrl(item.iconUrl)
+    const icon=embedded??(remote?await fetchModrinthIcon(remote):undefined)
     check(icon,'Иконка мода не найдена.',404)
-    return new Response(icon,{headers:{'Content-Type':'image/png','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}})
+    return packIconResponse(icon)
   })
   route('GET','/api/pack/files/:digest',async(req,{digest})=>{
     const active=session(s,req,'desktop')

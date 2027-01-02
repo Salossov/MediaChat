@@ -126,8 +126,9 @@ internal sealed class DesktopController : INotifyPropertyChanged
     private CancellationTokenSource javaScan;
     private JavaRelease selectedJavaRelease;
     private string avatarInitials = "?";
-    private ImageSource avatar;
+    private ImageSource customAvatar;
     private ImageSource minecraftHead;
+    private (uint color, int position)[] accountNameColors = [];
     private bool progressVisible;
     private bool progressIndeterminate = true;
     private double progressPercent;
@@ -238,7 +239,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
     public string JavaCatalogStatus { get => javaCatalogStatus; private set => Set(ref javaCatalogStatus, value); }
     public string InstalledJavaStatus { get => installedJavaStatus; private set => Set(ref installedJavaStatus, value); }
     public string AvatarInitials { get => avatarInitials; private set => Set(ref avatarInitials, value); }
-    public ImageSource Avatar { get => avatar; private set => Set(ref avatar, value); }
+    internal (uint color, int position)[] AccountNameColors => accountNameColors;
+    public ImageSource Avatar => customAvatar ?? MinecraftHead;
     public ImageSource MinecraftHead
     {
         get => minecraftHead;
@@ -246,6 +248,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         {
             Set(ref minecraftHead, value);
             Changed(nameof(MinecraftHeadPlaceholder));
+            if (customAvatar == null) Changed(nameof(Avatar));
         }
     }
     public Visibility MinecraftHeadPlaceholder => MinecraftHead == null ? Visibility.Visible : Visibility.Collapsed;
@@ -792,7 +795,7 @@ internal sealed class DesktopController : INotifyPropertyChanged
         accountGeneration++;
         authenticated = !string.IsNullOrWhiteSpace(account?.id);
         if (!authenticated) launchedGameFolder = null;
-        Avatar = null;
+        Set(ref customAvatar, null, nameof(Avatar));
         MinecraftHead = null;
         avatarSource = default;
         avatarGeneration++;
@@ -877,14 +880,17 @@ internal sealed class DesktopController : INotifyPropertyChanged
         AccountHandle = string.IsNullOrWhiteSpace(account?.handle) ? "" : "@" + account.handle;
         AccountMinecraftName = account?.minecraftName ?? "";
         AccountId = account?.id ?? "";
+        var colors = ParseNameColors(account?.nameColors);
+        if (!accountNameColors.SequenceEqual(colors))
+            Set(ref accountNameColors, colors, nameof(AccountNameColors));
         AvatarInitials = string.IsNullOrWhiteSpace(account?.name) ? "?" : string.Concat(
             account.name.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Take(2)
                 .Select(word => StringInfo.GetNextTextElement(word).ToUpperInvariant()));
         var source = (custom: account?.avatarUrl, skin: account?.effectiveLook?.skin ?? account?.look?.skin);
         if (source == avatarSource && (avatarLoading ||
-            (string.IsNullOrEmpty(source.custom) || Avatar != null) &&
+            (string.IsNullOrEmpty(source.custom) || customAvatar != null) &&
             (string.IsNullOrEmpty(source.skin) || MinecraftHead != null))) return;
-        if (source.custom != avatarSource.custom) Avatar = null;
+        if (source.custom != avatarSource.custom) Set(ref customAvatar, null, nameof(Avatar));
         if (source.skin != avatarSource.skin) MinecraftHead = null;
         avatarSource = source;
         var generation = ++avatarGeneration;
@@ -896,13 +902,30 @@ internal sealed class DesktopController : INotifyPropertyChanged
         _ = LoadAccountPicturesAsync(account, session.Token, generation, originLifetime.Token);
     }
 
+    private static (uint color, int position)[] ParseNameColors(AccountNameColor[] source)
+    {
+        if (source is not { Length: > 0 and <= 7 }) return [];
+        var colors = new (uint color, int position)[source.Length];
+        var previous = -1;
+        for (var i = 0; i < source.Length; i++)
+        {
+            if (source[i] is not { color: { Length: 7 } value, position: var position } || value[0] != '#' ||
+                !uint.TryParse(value.AsSpan(1), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var color) ||
+                position <= previous || position > 100)
+                return [];
+            colors[i] = (color, position);
+            previous = position;
+        }
+        return colors[0].position == 0 && (colors.Length == 1 || previous == 100) ? colors : [];
+    }
+
     private async Task LoadAccountPicturesAsync(Account account, string token, int generation, CancellationToken ct)
     {
         avatarLoading = true;
         try
         {
             await Task.WhenAll(
-                !string.IsNullOrEmpty(account.avatarUrl) && Avatar == null
+                !string.IsNullOrEmpty(account.avatarUrl) && customAvatar == null
                     ? LoadAvatarAsync(account, token, generation, ct) : Task.CompletedTask,
                 !string.IsNullOrEmpty(avatarSource.skin) && MinecraftHead == null
                     ? LoadMinecraftHeadAsync(account, token, generation, ct) : Task.CompletedTask);
@@ -923,7 +946,8 @@ internal sealed class DesktopController : INotifyPropertyChanged
             using var source = data.AsRandomAccessStream();
             var picture = new BitmapImage { DecodePixelWidth = 128 };
             await picture.SetSourceAsync(source);
-            if (!ct.IsCancellationRequested && generation == avatarGeneration) Avatar = picture;
+            if (!ct.IsCancellationRequested && generation == avatarGeneration)
+                Set(ref customAvatar, picture, nameof(Avatar));
         }
         catch (Exception) { }
     }

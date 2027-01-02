@@ -9,11 +9,16 @@ const el=ref<HTMLCanvasElement>()
 const src=computed(()=>props.url?siteUrl(props.url):null)
 const safeSkinUrl=computed(()=>props.skinUrl?siteUrl(props.skinUrl):null)
 const hasSkinBitmap=computed(()=>props.look.skin!==null)
-const broken=ref(false)
+const loadedAvatar=ref<string|null>(null)
+const avatarReady=computed(()=>Boolean(src.value&&loadedAvatar.value===src.value))
 const skinReady=ref(false)
 let skinToken=0
 
-watch(src,()=>{broken.value=false})
+watch(src,()=>{loadedAvatar.value=null})
+function avatarLoaded(event:Event){
+  const image=event.currentTarget as HTMLImageElement
+  if(image.src===src.value)loadedAvatar.value=image.src
+}
 watchEffect(()=>{
   if(el.value&&hasSkinBitmap.value)Wardrobe.tile(el.value,props.look,'skin')
 })
@@ -38,15 +43,16 @@ watch([safeSkinUrl,hasSkinBitmap,el],()=>{
 },{immediate:true})
 </script>
 <template>
-  <img v-if="src&&!broken" class="avatar-img" :src="src" alt="" @error="broken=true">
-  <canvas v-else-if="hasSkinBitmap" ref="el" class="avatar-canvas" width="8" height="8" aria-hidden="true"/>
-  <template v-else-if="safeSkinUrl">
-    <canvas v-show="skinReady" ref="el" class="avatar-canvas" width="8" height="8" aria-hidden="true"/>
-    <img v-if="!skinReady" :src="defaultFace" alt="" class="avatar-canvas">
-  </template>
-  <img v-else :src="defaultFace" alt="" class="avatar-canvas">
+  <span class="avatar-stack" aria-hidden="true">
+    <img v-if="src" :key="src" class="avatar-img" :class="{loaded:avatarReady}" :src="src" alt="" @load="avatarLoaded">
+    <canvas v-if="hasSkinBitmap||safeSkinUrl" v-show="!avatarReady&&(hasSkinBitmap||skinReady)"
+      ref="el" class="avatar-canvas" width="8" height="8"/>
+    <img v-if="!avatarReady&&!hasSkinBitmap&&!skinReady" :src="defaultFace" alt="" class="avatar-canvas">
+  </span>
 </template>
 <style scoped>
-.avatar-img{display:block;width:100%;height:100%;object-fit:cover}
+.avatar-stack{position:relative;display:block;width:100%;height:100%}
+.avatar-img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;visibility:hidden}
+.avatar-img.loaded{visibility:visible}
 .avatar-canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
 </style>

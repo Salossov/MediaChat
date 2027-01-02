@@ -171,6 +171,7 @@ public sealed partial class SettingsWindow : Window
             case nameof(DesktopController.ChatNameStyle):
             case nameof(DesktopController.AccountName):
             case nameof(DesktopController.AccountMinecraftName):
+            case nameof(DesktopController.AccountNameColors):
                 RefreshChatNameControls();
                 break;
             case nameof(DesktopController.IsBusy):
@@ -403,6 +404,8 @@ public sealed partial class SettingsWindow : Window
     {
         var authenticated = Controller.IsAuthenticated;
         var canEdit = authenticated && Controller.IsReady;
+        var colors = Controller.AccountNameColors;
+        MainWindow.SetPlayerName(AccountNameText, Controller.AccountName, colors);
         ChatNameDisplayOption.IsEnabled = canEdit;
         ChatNameMinecraftOption.IsEnabled = canEdit;
         ChatNameAuthHint.Visibility = authenticated ? Visibility.Collapsed : Visibility.Visible;
@@ -423,15 +426,14 @@ public sealed partial class SettingsWindow : Window
             return;
         }
 
-        ChatNameDisplayPreview.Text = string.IsNullOrWhiteSpace(Controller.AccountName)
-            ? string.Empty
-            : T("Текущее: ", "Current: ") + Controller.AccountName;
-        ChatNameDisplayPreview.Visibility = string.IsNullOrWhiteSpace(ChatNameDisplayPreview.Text)
+        MainWindow.SetPlayerName(ChatNameDisplayPreview, Controller.AccountName, colors, T("Текущее: ", "Current: "));
+        ChatNameDisplayPreview.Visibility = string.IsNullOrWhiteSpace(Controller.AccountName)
             ? Visibility.Collapsed : Visibility.Visible;
 
-        ChatNameMinecraftPreview.Text = string.IsNullOrWhiteSpace(Controller.AccountMinecraftName)
-            ? T("Ник Minecraft не указан", "Minecraft name not available")
-            : T("Текущий: ", "Current: ") + Controller.AccountMinecraftName;
+        if (string.IsNullOrWhiteSpace(Controller.AccountMinecraftName))
+            MainWindow.SetPlayerName(ChatNameMinecraftPreview, T("Ник Minecraft не указан", "Minecraft name not available"), []);
+        else
+            MainWindow.SetPlayerName(ChatNameMinecraftPreview, Controller.AccountMinecraftName, colors, T("Текущий: ", "Current: "));
         ChatNameMinecraftPreview.Visibility = Visibility.Visible;
     }
 

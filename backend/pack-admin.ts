@@ -33,7 +33,7 @@ import {
   type PlatformIdentity,
   type PlatformProvider,
 } from './pack-platform'
-import type {ModPresentation} from './pack-presentation'
+import {resizeRemoteModIcon,type ModPresentation} from './pack-presentation'
 
 const MAX_FILE=512*1024*1024
 const MAX_ARCHIVE=2*1024**3
@@ -409,6 +409,25 @@ async function readResponseBytes(response:Response,maxBytes:number):Promise<Uint
   let offset=0
   for(const chunk of chunks){merged.set(chunk,offset);offset+=chunk.byteLength}
   return merged
+}
+export function modrinthIconUrl(raw:unknown){
+  const parsed=tryModrinthUrl(raw)
+  return parsed&&/^\/data\/[a-z\d_-]{1,128}\/[a-z\d_.-]{1,200}\.(?:png|jpe?g|webp|gif|avif)$/i.test(parsed.pathname)?parsed:null
+}
+export async function fetchModrinthIcon(url:URL){
+  const maximum=512*1024
+  try{
+    const response=await outboundFetch('modrinth',url,{signal:AbortSignal.timeout(7000),headers:{'user-agent':MODRINTH_UA}})
+    const declared=Number(response.headers.get('content-length')||0)
+    if(!response.ok||declared>maximum){
+      await response.body?.cancel()
+      return
+    }
+    return await resizeRemoteModIcon(await readResponseBytes(response,maximum))
+  }catch{return undefined}
+}
+export function packIconResponse(icon:Uint8Array<ArrayBuffer>){
+  return new Response(icon,{headers:{'Content-Type':'image/png','Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'}})
 }
 async function downloadModrinth(url:string,expectedSha512?:string,expectedSha1?:string){
   const parsed=modrinthUrl(url)
@@ -1041,12 +1060,20 @@ export function registerPackAdmin(
   route('GET','/api/pack/admin/icons/:digest',async(req,{digest})=>{
     requireAdmin(req)
     check(/^[a-f0-9]{64}$/.test(digest),'Иконка мода не найдена.',404)
-    check(readPresentation,'Иконка мода не найдена.',404)
     const item=readState(s).items.find(entry=>entry.kind==='mod'&&entry.sha256===digest)
     check(item,'Иконка мода не найдена.',404)
-    const {icon}=await readPresentation(item)
+    const remote=modrinthIconUrl(item.iconUrl)
+    const icon=(remote?await fetchModrinthIcon(remote):undefined)??(await readPresentation?.(item))?.icon
     check(icon,'Иконка мода не найдена.',404)
-    return new Response(icon,{headers:{'Content-Type':'image/png','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}})
+    return packIconResponse(icon)
+  })
+  route('GET','/api/pack/admin/modrinth-icon',async req=>{
+    requireAdmin(req)
+    const remote=modrinthIconUrl(new URL(req.url).searchParams.get('url'))
+    check(remote,'Иконка мода не найдена.',404)
+    const icon=await fetchModrinthIcon(remote)
+    check(icon,'Иконка мода не найдена.',404)
+    return packIconResponse(icon)
   })
   route('POST','/api/pack/admin/name',async req=>{
     const user=requireAdmin(req),body=await json(req),state=readState(s)
@@ -1100,7 +1127,7 @@ export function registerPackAdmin(
       check(kindFor(path)===kind,'Тип файла не соответствует пути.')
       const safeTitle=sanitizePlatformText(body.title,160)
       const safeVersion=sanitizePlatformText(body.version,100)
-      const safeIconUrl=tryModrinthUrl(body.iconUrl)?.href
+      const safeIconUrl=modrinthIconUrl(body.iconUrl)?.href
       const projectId=typeof body.projectId==='string'&&body.projectId?body.projectId:undefined
       const versionId=typeof body.versionId==='string'&&body.versionId?body.versionId:undefined
       item=makeItem(s,path,bytes,'modrinth',{
@@ -1700,7 +1727,7 @@ export function registerPackAdmin(
             .slice(0,10)
         }
       }
-      return {projectId,title:hit.title,description:hit.description,iconUrl:hit.icon_url,downloads:hit.downloads,versions}
+      return {projectId,title:hit.title,description:hit.description,iconUrl:modrinthIconUrl(hit.icon_url)?.href,downloads:hit.downloads,versions}
     })
     s.audit(user.id,'pack.search',q.slice(0,100));return {hits}
   })

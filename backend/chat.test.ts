@@ -780,6 +780,59 @@ describe('player autocomplete presence and offline DM delivery',()=>{
     expect(s.all('SELECT * FROM messages')).toHaveLength(1)
   })
 
+  it('projects server history into general and separates each server without copying messages',async()=>{
+    const serversPath='/api/admin/servers'
+    const mergePath='/api/admin/servers/:id/chat-merge'
+    const historyPath='/api/chat/history'
+    const sendPath='/api/chat/send'
+    const nativePath='/api/game/messages'
+    const bobRequest=(path:string,body?:unknown)=>new Request('http://localhost'+path,{
+      method:body===undefined?'GET':'POST',headers:{cookie:'mc_session=bob-web-only','content-type':'application/json'},
+      body:body===undefined?undefined:JSON.stringify(body),
+    })
+    const merge=(id:string,enabled:boolean)=>invoke('POST',mergePath,adminPost(mergePath,{enabled}),{id})
+    for (const id of ['one','two']){
+      await invoke('POST',serversPath,adminPost(serversPath,{id,name:id+' world',address:id+'.example.test'}))
+      await invoke('POST',nativePath,bearer(serverKey,'POST',nativePath,{
+        id:alice.id,serverId:id,messageId:id+'-before',text:'Before '+id,
+      }))
+    }
+    s.run("UPDATE chat_messages SET createdAt='2020-01-01T00:00:00.000Z'")
+    await expect(invoke('POST',mergePath,bobRequest(mergePath,{enabled:true}),{id:'one'})).rejects.toMatchObject({status:403})
+    const snapshot=()=>invoke('GET','/api/chat',bobRequest('/api/chat')) as Promise<{
+      mergedServerChannelIds:string[],channels:Array<{channel:{id:string},messages:Array<{id:string,text:string}>}>
+    }>
+    const general=async()=>((await snapshot()).channels.find(row=>row.channel.id==='global')?.messages??[])
+    expect(await general()).toEqual([])
+    await merge('one',true)
+    await merge('two',true)
+    await merge('one',true)
+    expect((await snapshot()).mergedServerChannelIds).toEqual(['server:one','server:two'])
+    const messages=await general()
+    expect(messages).toHaveLength(2)
+    const imported=messages.find(message=>message.text==='Before one')!
+    expect(imported).toMatchObject({channelId:'global',originServerName:'one world',originServerChannelId:'server:one',importedFromServer:true})
+    const heartbeat='/api/game/servers/heartbeat'
+    await invoke('POST',heartbeat,bearer(serverKey,'POST',heartbeat,{serverId:'one',sentAt:Date.now(),profileIds:[alice.profile],onlineCount:1}))
+    const aliceSnapshot=await invoke('GET','/api/chat',bearer(alice.game))
+    expect(aliceSnapshot).toMatchObject({activeServerChannelId:'server:one',activeServerChatMerged:true})
+    const localSend={channelId:'current-server',clientId:'live-local',text:'From the merged server'}
+    await invoke('POST',sendPath,bearer(alice.game,'POST',sendPath,localSend))
+    s.run("UPDATE chat_messages SET createdAt='2099-01-01T00:00:00.000Z' WHERE clientId='live-local'")
+    expect(await general()).toContainEqual(expect.objectContaining({text:localSend.text,channelId:'global',importedFromServer:false}))
+    const reactionPath='/api/chat/react'
+    await invoke('POST',reactionPath,bobRequest(reactionPath,{messageId:imported.id,emoji:':heart:'}))
+    const readPath='/api/chat/read'
+    await invoke('POST',readPath,bobRequest(readPath,{channelId:'global',messageId:imported.id}))
+    await invoke('POST',sendPath,bobRequest(sendPath,{channelId:'global',clientId:'global-reply',text:'From general',replyToId:imported.id}))
+    await merge('one',false)
+    expect((await snapshot()).mergedServerChannelIds).toEqual(['server:two'])
+    expect((await general()).map(message=>message.text).sort()).toEqual(['Before two','From general'])
+    await expect(invoke('POST',reactionPath,bobRequest(reactionPath,{messageId:imported.id,emoji:':heart:'}))).rejects.toMatchObject({status:403})
+    const local=await invoke('POST',historyPath,bearer(alice.game,'POST',historyPath,{channelId:'server:one'}))
+    expect(local).toMatchObject({messages:[{id:imported.id,channelId:'server:one',reactions:[{emoji:':heart:',count:1}]},{text:localSend.text}]})
+  })
+
   it('routes server-originated DMs into durable DM channels with permission checks and idempotency',async()=>{
     await expect(invoke('POST','/api/game/dm',bearer('wrong-key','POST','/api/game/dm',{
       senderId:alice.id,recipientId:bob.id,clientId:'srv-dm-unauth',text:'hi'

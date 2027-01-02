@@ -8,7 +8,7 @@ export const PACK_BUDGET_LIMIT=150
 export const PACK_STATIC_POINTS=1
 export const PACK_ANIMATED_POINTS=3
 export type PackPoints=typeof PACK_STATIC_POINTS|typeof PACK_ANIMATED_POINTS
-export type PackRecord={id:string,ownerId:string,name:string,kind:'sticker'|'emoji'|string,official:number}
+export type PackRecord={id:string,ownerId:string,name:string,kind:'sticker'|'emoji'|string,official:number,limitOverride:number|null}
 export type PackFileRecord={id:string,ownerId:string,name:string,size:number,mime:string,trashedAt:string|null}
 export type PackItemAction='move'|'copy'|'delete'|'hide'|'show'|'up'|'down'
 
@@ -141,7 +141,8 @@ export function canEditPack(pack:{ownerId:string,official:number},me:User){
 }
 
 export function assertMutablePack(s:Store,id:string,me:User):PackRecord{
-  const pack=s.one<PackRecord>('SELECT id,ownerId,name,kind,official FROM packs WHERE id=?',id)
+  const pack=s.one<PackRecord>(`SELECT p.*,l.points limitOverride FROM packs p
+    LEFT JOIN pack_limits l ON l.packId=p.id WHERE p.id=?`,id)
   check(pack,'Набор не найден.',404)
   if(pack.ownerId!==me.id||!me.permissions.includes('packs.create'))permit(me,'packs.manage')
   if(pack.official)permit(me,'packs.official')
@@ -215,11 +216,12 @@ export function nextPackSortOrder(s:Store,packId:string):number{
   return rows.length
 }
 
-export function assertPackBudget(nextUsed:number,pack:{official:number},me:User,previousUsed?:number){
-  if(canExceedPackBudget(pack,me))return
+export function assertPackBudget(nextUsed:number,pack:{official:number,limitOverride?:number|null},me:User,previousUsed?:number){
+  if(pack.limitOverride==null&&canExceedPackBudget(pack,me))return
   if(previousUsed!==undefined&&nextUsed<previousUsed)return
-  check(nextUsed<=PACK_BUDGET_LIMIT,
-    `Превышен лимит набора: ${nextUsed}/${PACK_BUDGET_LIMIT} баллов (статичный — 1, анимированный — 3).`,409)
+  const limit=pack.limitOverride??PACK_BUDGET_LIMIT
+  check(nextUsed<=limit,
+    `Превышен лимит набора: ${nextUsed}/${limit} баллов (статичный – 1, анимированный – 3).`,409)
 }
 
 export function canTransferPackFile(file:PackFileRecord,sourcePack:PackRecord,targetPack:PackRecord,me:User){
@@ -276,7 +278,7 @@ export async function performPackItemAction(
 
       if(op==='move'&&targetPackId===packId){
         const used=packUsedPoints(s,packId)
-        return {ok:true,action:'move',packId,sourcePackId:packId,itemId,id:itemId,moved:false,used,targetUsed:used,limit:PACK_BUDGET_LIMIT}
+        return {ok:true,action:'move',packId,sourcePackId:packId,itemId,id:itemId,moved:false,used,targetUsed:used,limit:source.limitOverride??PACK_BUDGET_LIMIT}
       }
       check(!s.one('SELECT 1 FROM items WHERE packId=? AND fileId=?',targetPackId,item.fileId),
         'Этот файл уже есть в целевом наборе.',409)
@@ -285,6 +287,7 @@ export async function performPackItemAction(
 
       const targetRows=normalizePackOrder(s,targetPackId)
       const targetUsed=packUsedPoints(s,targetPackId,targetRows)
+      const limit=target.limitOverride??PACK_BUDGET_LIMIT
       assertPackBudget(targetUsed+points,target,current)
 
       if(op==='move'){
@@ -295,7 +298,7 @@ export async function performPackItemAction(
         const sourceUsed=packUsedPoints(s,packId)
         s.audit(current.id,'pack.item.move',itemId)
         return {ok:true,action:'move',packId:targetPackId,sourcePackId:packId,itemId,id:itemId,moved:true,
-          used:sourceUsed,targetUsed:targetUsed+points,limit:PACK_BUDGET_LIMIT}
+          used:sourceUsed,targetUsed:targetUsed+points,limit}
       }
 
       const newId=uuid()
@@ -304,14 +307,15 @@ export async function performPackItemAction(
       const sourceUsed=packUsedPoints(s,packId)
       s.audit(current.id,'pack.item.copy',newId)
       return {ok:true,action:'copy',packId:targetPackId,sourcePackId:packId,itemId:newId,id:newId,sourceItemId:itemId,
-        used:sourceUsed,targetUsed:targetUsed+points,limit:PACK_BUDGET_LIMIT}
+        used:sourceUsed,targetUsed:targetUsed+points,limit}
     })
   }
 
   return s.atomic(()=>{
     const current=resolveUser()
     lockPacks(s,[packId])
-    assertMutablePack(s,packId,current)
+    const pack=assertMutablePack(s,packId,current)
+    const limit=pack.limitOverride??PACK_BUDGET_LIMIT
     const rows=listPackItemsWithMeta(s,packId)
     const idx=rows.findIndex(row=>row.id===itemId)
     check(idx>=0,'Элемент набора не найден.',404)
@@ -323,7 +327,7 @@ export async function performPackItemAction(
       normalizePackOrder(s,packId,remaining)
       const used=packUsedPoints(s,packId,remaining)
       s.audit(current.id,'pack.item.delete',itemId)
-      return {ok:true,action:'delete',packId,itemId,id:itemId,used,limit:PACK_BUDGET_LIMIT}
+      return {ok:true,action:'delete',packId,itemId,id:itemId,used,limit}
     }
 
     if(op==='hide'||op==='show'){
@@ -333,7 +337,7 @@ export async function performPackItemAction(
       upsertPackItemMeta(s,itemId,target.sortOrder??idx,nextHidden,itemPointsSync(s,target))
       const used=packUsedPoints(s,packId,normalized)
       s.audit(current.id,op==='hide'?'pack.item.hide':'pack.item.show',itemId)
-      return {ok:true,action:op,packId,itemId,id:itemId,hidden:nextHidden===1,used,limit:PACK_BUDGET_LIMIT}
+      return {ok:true,action:op,packId,itemId,id:itemId,hidden:nextHidden===1,used,limit}
     }
 
     const normalized=normalizePackOrder(s,packId,rows)
@@ -347,6 +351,6 @@ export async function performPackItemAction(
       s.audit(current.id,'pack.item.reorder',itemId)
     }
     const used=packUsedPoints(s,packId,normalized)
-    return {ok:true,action:op,packId,itemId,id:itemId,moved,used,limit:PACK_BUDGET_LIMIT}
+    return {ok:true,action:op,packId,itemId,id:itemId,moved,used,limit}
   })
 }

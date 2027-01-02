@@ -58,7 +58,7 @@ export function diskUploads<T>(s:Store,route:Routes,options:Options<T>){
     const user=identity(req)
     const {id,name,size,parentId,shared}=args
     check(typeof id==='string'&&uuidPattern.test(id))
-    check(typeof name==='string'&&typeof size==='number'&&Number.isSafeInteger(size)&&size>0)
+    check(typeof name==='string'&&typeof size==='number'&&Number.isSafeInteger(size)&&size>=0)
     check(typeof shared==='boolean'&&(parentId===null||typeof parentId==='string'&&!shared))
     const record={id,userId:user.id,name,size,parentId,shared}
     const existing=read(id)
@@ -119,6 +119,7 @@ export function diskUploads<T>(s:Store,route:Routes,options:Options<T>){
     return exclusive(id,async()=>{
       const current=state(record)
       if(current.file)return current
+      if(record.size===0&&!partInfo(id))writeFileSync(part(id),'',{flag:'wx'})
       const info=partInfo(id)
       check(info?.size===record.size,'Файл еще не загружен полностью.',409)
       options.validate(user,record)

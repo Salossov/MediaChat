@@ -30,6 +30,7 @@
   "screen.mediachat.login.signed_in": "MediaChat: signed in",
   "screen.mediachat.login.signed_out": "MediaChat: not signed in",
   "screen.mediachat.hud.attachment": "Attachment",
+  "screen.mediachat.hud.imported_from": "[Imported from %s] ",
   "screen.mediachat.hud.sticker": "Sticker",
   "screen.mediachat.hud.image": "Image",
   "screen.mediachat.hud.emoji": "Emoji",

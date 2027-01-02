@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Plus, RefreshCw, Settings2, Trash2, X } from 'lucide-vue-next'
 import { errorText, get, post } from './api'
 import { useSite } from './store'
+import TabTextField from './TabTextField.vue'
+import { tabTextRuns } from './tabText'
 
 const site = useSite()
 
@@ -34,6 +36,7 @@ type ServerSettings = {
 type AdminServer = {
   id: string
   name: string
+  chatMerged: boolean
   address: string
   description: string
   motd: string
@@ -84,6 +87,7 @@ const notice = ref('')
 const draft = ref<ServerDraft | null>(null)
 const tabMetricsInput = ref<HTMLInputElement | null>(null)
 const confirmDeleteId = ref('')
+const confirmChatMergeId = ref('')
 let pollTimer = 0
 
 const onlineServers = computed(() => list.value.filter(item => item.online).length)
@@ -94,7 +98,7 @@ const tabPreview = computed(() => {
   const format = current.tabMetricsMode === 'custom' ? current.tabMetricsFormat : ''
   const metrics = TAB_METRIC_TOKENS.reduce((line, { token, sample }) => line.replaceAll(token, sample), format)
   if (!current.tabHeader && !current.tabFooter && !metrics) return null
-  return { header: current.tabHeader, footer: [current.tabFooter, metrics].filter(Boolean).join('\n') }
+  return { header: tabTextRuns(current.tabHeader), footer: tabTextRuns(current.tabFooter), metrics: tabTextRuns(metrics) }
 })
 
 function blankDraft(): ServerDraft {
@@ -235,6 +239,23 @@ async function toggleEnabled(item: AdminServer) {
   try {
     await post('/api/admin/servers', { id: item.id, enabled: !item.enabled })
     notice.value = !item.enabled ? `Сервер ${item.name} включен` : `Сервер ${item.name} отключен`
+    await load(true)
+  } catch (cause) {
+    error.value = errorText(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function setChatMerge(item: AdminServer, enabled: boolean) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await post(`/api/admin/servers/${encodeURIComponent(item.id)}/chat-merge`, { enabled })
+    confirmChatMergeId.value = ''
+    notice.value = enabled ? site.t('Чаты объединены', 'Chats merged') : site.t('Чаты разделены', 'Chats separated')
     await load(true)
   } catch (cause) {
     error.value = errorText(cause)
@@ -394,14 +415,8 @@ onBeforeUnmount(() => {
       <fieldset class="srv-tab-settings" :disabled="busy">
         <legend>{{ site.t('Список игроков (TAB)', 'Player list (TAB)') }}</legend>
         <div class="srv-form-grid">
-          <label class="admin-field">
-            {{ site.t('Заголовок', 'Header') }}
-            <textarea v-model="draft.tabHeader" rows="2" :maxlength="MAX_TAB_TEXT_LENGTH"></textarea>
-          </label>
-          <label class="admin-field">
-            {{ site.t('Подвал', 'Footer') }}
-            <textarea v-model="draft.tabFooter" rows="2" :maxlength="MAX_TAB_TEXT_LENGTH"></textarea>
-          </label>
+          <TabTextField v-model="draft.tabHeader" :label="site.t('Заголовок', 'Header')" :max-length="MAX_TAB_TEXT_LENGTH" />
+          <TabTextField v-model="draft.tabFooter" :label="site.t('Подвал', 'Footer')" :max-length="MAX_TAB_TEXT_LENGTH" />
           <label class="admin-field srv-span-2">
             {{ site.t('Метрики в подвале', 'Metrics in footer') }}
             <select v-model="draft.tabMetricsMode">
@@ -427,9 +442,10 @@ onBeforeUnmount(() => {
           <div v-if="tabPreview" class="srv-tab-preview srv-span-2">
             <span class="admin-hint">{{ site.t('Предпросмотр', 'Preview') }}</span>
             <div class="srv-tab-preview-list">
-              <div v-if="tabPreview.header">{{ tabPreview.header }}</div>
+              <div v-if="tabPreview.header.length"><span v-for="(run, index) in tabPreview.header" :key="index" :style="run.style">{{ run.text }}</span></div>
               <div class="srv-tab-preview-player">PlayerOne<span aria-hidden="true">20 ms</span></div>
-              <div v-if="tabPreview.footer">{{ tabPreview.footer }}</div>
+              <div v-if="tabPreview.footer.length"><span v-for="(run, index) in tabPreview.footer" :key="index" :style="run.style">{{ run.text }}</span></div>
+              <div v-if="tabPreview.metrics.length"><span v-for="(run, index) in tabPreview.metrics" :key="index" :style="run.style">{{ run.text }}</span></div>
             </div>
           </div>
         </div>
@@ -490,6 +506,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="srv-flags">
+          <span v-if="item.chatMerged" class="adm-chip accent">{{ site.t('Объединен с общим чатом', 'Merged with general chat') }}</span>
           <span class="adm-chip" :class="{ accent: item.settings.publicVisible }">Публичный</span>
           <span class="adm-chip" :class="{ accent: item.settings.trackStats }">Статистика</span>
           <span class="adm-chip" :class="{ accent: item.settings.trackAchievements }">Достижения</span>
@@ -504,6 +521,12 @@ onBeforeUnmount(() => {
           <button class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="busy" @click="toggleEnabled(item)">
             {{ item.enabled ? 'Отключить' : 'Включить' }}
           </button>
+          <button v-if="item.chatMerged" class="admin-button admin-button-quiet admin-button-small" type="button"
+            :disabled="busy" @click="setChatMerge(item, false)">{{ site.t('Разделить чаты', 'Separate chats') }}</button>
+          <button v-else class="admin-button admin-button-quiet admin-button-small" type="button" :disabled="busy"
+            :aria-expanded="confirmChatMergeId === item.id" @click="confirmChatMergeId = confirmChatMergeId === item.id ? '' : item.id">
+            {{ site.t('Объединить с общим', 'Merge with general') }}
+          </button>
           <template v-if="confirmDeleteId === item.id">
             <button class="admin-button admin-button-danger admin-button-small" type="button" :disabled="busy" @click="removeServer(item)">
               Подтвердить
@@ -516,6 +539,10 @@ onBeforeUnmount(() => {
             <Trash2 :size="14" aria-hidden="true" />
             Удалить
           </button>
+        </div>
+        <div v-if="confirmChatMergeId === item.id" class="srv-actions">
+          <span class="admin-hint">{{ site.t('Всем участникам общего чата станет доступна история этого сервера.', 'Everyone in general chat will be able to read this server’s history.') }}</span>
+          <button class="admin-button admin-button-small" type="button" :disabled="busy" @click="setChatMerge(item, true)">{{ site.t('Объединить', 'Merge') }}</button>
         </div>
       </article>
     </div>

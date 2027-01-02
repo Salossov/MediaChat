@@ -67,6 +67,37 @@ afterAll(async()=>{
   rmSync(dir,{recursive:true,force:true,maxRetries:4,retryDelay:100})
 })
 
+test('a pack limit requires its own permission and applies to item writes',async()=>{
+  const {id}=await uploadPng(creatorCookie,'limited.png')
+  const pack=(await api('/api/packs',creatorCookie,{name:'Limited pack',kind:'sticker',official:false})).body
+  const endpoint='/api/packs/'+pack.id
+  await api(endpoint,creatorCookie,{limit:0},403)
+  await api(endpoint,managerCookie,{limit:0},403)
+  const role=(await api('/api/admin/roles',ownerCookie,{
+    name:'Pack limits only',color:'#223345',position:11,allow:['packs.limit.manage'],deny:[]
+  })).body.id
+  const adminRole=(await api('/api/admin/roles',ownerCookie,{
+    name:'Pack limits',color:'#223344',position:12,allow:['packs.manage','packs.limit.manage'],deny:[]
+  })).body.id
+  await api('/api/admin/users/'+viewerId,ownerCookie,{roleIds:['everyone',role]})
+  try{
+    await api(endpoint,viewerCookie,{name:'Unauthorized rename'},403)
+    await api(endpoint,viewerCookie,{limit:0},403)
+    await api('/api/admin/users/'+viewerId,ownerCookie,{roleIds:['everyone',adminRole]})
+    await api(endpoint,viewerCookie,{limit:-1},400)
+    await api(endpoint,viewerCookie,{limit:0})
+    await api(endpoint+'/items',creatorCookie,{fileId:id,name:'Limited'},409)
+    await api(endpoint,viewerCookie,{limit:1})
+    await api(endpoint+'/items',creatorCookie,{fileId:id,name:'Limited'})
+    const packs=(await api('/api/packs',creatorCookie)).body.packs
+    expect(packs.find((row:{id:string})=>row.id===pack.id)).toMatchObject({used:1,limit:1,limitOverride:1})
+    const reset=(await api(endpoint,viewerCookie,{limit:null})).body
+    expect(reset).toMatchObject({limit:150,limitOverride:null})
+  }finally{
+    await api('/api/admin/users/'+viewerId,ownerCookie,{roleIds:['everyone']})
+  }
+})
+
 test('official flag updates on existing packs with preserved publish rights and no exclusivity/auto-subscribe',async()=>{
   const fileA=await uploadPng(creatorCookie,'alpha.png')
   const fileB=await uploadPng(ownerCookie,'beta.png')

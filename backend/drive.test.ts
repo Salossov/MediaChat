@@ -3,6 +3,7 @@ import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Database} from 'bun:sqlite'
+import sharp from 'sharp'
 import {hash,Problem,Store,type Params,type Routes} from './core'
 import {media} from './files'
 
@@ -39,6 +40,66 @@ afterEach(()=>{handlers.clear();try{store?.db.close()}catch{}if(directory)direct
 afterAll(()=>{for(const path of directories)try{rmSync(path,{recursive:true,force:true})}catch{}})
 
 describe('drive routes',()=>{
+  it('creates an upload tree in order and rejects invalid structures without partial folders',async()=>{
+    const parent=await call('POST','/api/drive/folders',request('owner',{name:'Import',parentId:null})) as {id:string}
+    await call('POST','/api/drive/access',request('owner',{id:parent.id,name:'Editor',role:'editor'}))
+    await call('POST','/api/drive/access',request('owner',{id:parent.id,name:'Viewer',role:'viewer'}))
+    store.run("INSERT INTO membership(userId,roleId) VALUES('editor','everyone'),('viewer','everyone')")
+    const folders=[{name:'Photos',parent:null},{name:'January',parent:0},{name:'February',parent:0}]
+    await problem(()=>call('POST','/api/drive/folder-tree',request('viewer',{parentId:parent.id,folders})),403)
+    const {folderIds}=await call('POST','/api/drive/folder-tree',request('editor',{parentId:parent.id,folders})) as {folderIds:string[]}
+    expect(store.one('SELECT name,parentId,ownerId FROM folders WHERE id=?',folderIds[0])).toEqual({name:'Photos',parentId:parent.id,ownerId:'editor'})
+    expect(store.one('SELECT name,parentId FROM folders WHERE id=?',folderIds[1])).toEqual({name:'January',parentId:folderIds[0]})
+    expect(store.one('SELECT name,parentId FROM folders WHERE id=?',folderIds[2])).toEqual({name:'February',parentId:folderIds[0]})
+    await problem(()=>call('POST','/api/drive/folder-tree',request('editor',{parentId:parent.id,
+      folders:[{name:'Do not create',parent:null},{name:'Bad',parent:1}]})),400)
+    expect(store.one('SELECT 1 FROM folders WHERE name=?','Do not create')).toBeNull()
+  })
+
+  it('creates empty or UTF-8 text files with drive permissions and quota checks',async()=>{
+    const parent=await call('POST','/api/drive/folders',request('owner',{name:'Notes',parentId:null})) as {id:string}
+    await call('POST','/api/drive/access',request('owner',{id:parent.id,name:'Viewer',role:'viewer'}))
+    store.run("INSERT INTO membership(userId,roleId) VALUES('viewer','everyone')")
+    const write=(user:keyof typeof tokens,content:string,shared=false)=>call('POST','/api/drive/text-files',
+      request(user,{name:'Заметки.txt',content,shared,parentId:shared?null:parent.id})) as Promise<{id:string}>
+    await problem(()=>write('viewer','Forbidden'),403)
+    const blank=await write('owner','')
+    expect(blank).toMatchObject({name:'Заметки.txt',mime:'text/plain',size:0,parentId:parent.id})
+    const read=(id:string)=>call('GET','/api/content/:id',request('viewer'),{id}) as Promise<Response>
+    expect(await (await read(blank.id)).text()).toBe('')
+    const invalidRange=await call('GET','/api/content/:id',request('viewer',undefined,{range:'bytes=0-'}),{id:blank.id}) as Response
+    expect(invalidRange.status).toBe(416)
+    expect(invalidRange.headers.get('content-range')).toBe('bytes */0')
+    const note=await write('owner','Привет\n\nUTF-8')
+    expect(await (await read(note.id)).text()).toBe('Привет\n\nUTF-8')
+    expect(store.user('owner').used).toBe(Buffer.byteLength('Привет\n\nUTF-8'))
+    store.run("UPDATE users SET quota=? WHERE id='owner'",store.user('owner').used)
+    await problem(()=>write('owner','One more byte'),413)
+    const shared=await write('owner','Общий',true)
+    const sharedContent=await call('GET','/api/shared-drive/files/:id',request('viewer'),{id:shared.id}) as Response
+    expect(await sharedContent.text()).toBe('Общий')
+  })
+
+  it('creates a scaled image preview and checks authorization before serving cached previews',async()=>{
+    const png=await sharp({create:{width:640,height:400,channels:4,background:'#009966'}}).png().toBuffer()
+    const upload=new Request('http://localhost/api/files',{method:'POST',
+      headers:{cookie:'mc_session='+tokens.owner,'content-length':String(png.length),'x-file-name':'preview.png'},
+      body:png})
+    const {id}=await call('POST','/api/files',upload) as {id:string}
+    const preview=(user:keyof typeof tokens)=>call('GET','/api/content/:id',new Request('http://localhost/api/content/'+id+'?preview=1',{
+      headers:{cookie:'mc_session='+tokens[user]}
+    }),{id}) as Promise<Response>
+    const response=await preview('owner')
+    expect(response.headers.get('content-type')).toBe('image/webp')
+    expect(response.headers.get('cache-control')).toBe('private, no-store')
+    expect(await sharp(Buffer.from(await response.arrayBuffer())).metadata()).toMatchObject({width:320,height:200})
+    await problem(()=>preview('viewer'),403)
+    await call('POST','/api/drive/access',request('owner',{id,name:'Viewer',role:'viewer'}))
+    expect((await preview('viewer')).status).toBe(200)
+    await call('POST','/api/drive/action',request('owner',{action:'trash',ids:[id]}))
+    await problem(()=>preview('owner'),404)
+  })
+
   it('keeps the common disk separate and creates public links only on request',async()=>{
     store.run("INSERT INTO instance_owners(userId) VALUES('owner')")
     store.run("INSERT INTO membership(userId,roleId) VALUES('editor','everyone')")

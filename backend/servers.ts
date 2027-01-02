@@ -4,6 +4,7 @@ import {join,resolve,sep} from 'node:path'
 import sharp from 'sharp'
 import {actor,check,hash,json,now,ok,permit,session,Store,str,uuid,type Routes} from './core'
 import {canonical} from './identity'
+import {publishChatEvent} from './events'
 
 const SERVER_ID_RE=/^[a-z0-9][a-z0-9_-]{0,47}$/
 const EVENT_ID_RE=/^[A-Za-z0-9_.:-]{1,96}$/
@@ -307,6 +308,7 @@ export type PublicServerView={
 }
 
 export type AdminServerView=PublicServerView&{
+  chatMerged:boolean
   enabled:boolean
   sortOrder:number
   trackedOnlineCount:number
@@ -456,6 +458,7 @@ function toAdminView(s:Store,row:ServerRow,atMs=Date.now()):AdminServerView{
     createdAt:row.createdAt,
     updatedAt:row.updatedAt,
     settings:{...settingsOf(row),...tabSettingsOf(s,row.id)},
+    chatMerged:Boolean(s.one('SELECT 1 FROM chat_server_merges WHERE channelId=?','server:'+row.id)),
   }
 }
 
@@ -657,6 +660,7 @@ export function servers(s:Store,route:Routes){
         trackStats?1:0,trackAchievements?1:0,publicVisible?1:0,maintenance?1:0,stamp,stamp
       )
       saveTabSettings(s,id,tabSettings)
+      s.run('UPDATE chat_server_merges SET serverName=? WHERE channelId=?',name,'server:'+id)
       if(!enabled&&existing?.enabled){
         closeActiveSessionsForServer(s,id,atMs,sessionCapSec(heartbeatIntervalSec))
         s.run('UPDATE game_servers SET lastHeartbeat=0,onlineCount=0 WHERE id=?',id)
@@ -693,15 +697,37 @@ export function servers(s:Store,route:Routes){
     return {ok:true,server:toAdminView(s,updated)}
   })
 
+  route('POST','/api/admin/servers/:id/chat-merge',async(req,{id:rawId})=>{
+    const me=requireOwner(s,req)
+    const id=parseServerId(rawId)
+    const {enabled}=await json(req,1024)
+    check(typeof enabled==='boolean','Укажите состояние объединения чатов.')
+    const channelId='server:'+id
+    const changed=s.atomic(()=>{
+      const locked=s.run('UPDATE game_servers SET updatedAt=updatedAt WHERE id=?',id)
+      check(locked.changes,'Сервер не найден.',404)
+      const result=enabled
+        ?s.run(`INSERT INTO chat_server_merges(channelId,serverName,mergedAt)
+          SELECT ?,name,? FROM game_servers WHERE id=? ON CONFLICT(channelId) DO NOTHING`,channelId,now(),id)
+        :s.run('DELETE FROM chat_server_merges WHERE channelId=?',channelId)
+      if(result.changes)s.audit(me.id,enabled?'server.chat.merge':'server.chat.separate',id)
+      return result.changes
+    })
+    if(changed)publishChatEvent(s,'global','global','channel')
+    return {chatMerged:enabled}
+  })
+
   const deleteServer=(req:Request,rawId:string)=>{
     const me=requireOwner(s,req)
     const id=parseServerId(rawId)
     const removed=s.atomic(()=>{
       const res=s.run('DELETE FROM game_servers WHERE id=?',id)
       check(res.changes,'Сервер не найден.',404)
+      s.run('DELETE FROM chat_server_merges WHERE channelId=?','server:'+id)
       s.audit(me.id,'server.delete',id)
       return true
     })
+    if(removed)publishChatEvent(s,'global','global','channel')
     return {ok:removed}
   }
   route('POST','/api/admin/servers/:id/delete',(req,{id})=>deleteServer(req,id))

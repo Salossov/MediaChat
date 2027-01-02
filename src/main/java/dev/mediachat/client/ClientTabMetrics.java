@@ -1,6 +1,7 @@
 package dev.mediachat.client;
 
 import dev.mediachat.game.GamePayloads;
+import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -32,11 +33,17 @@ public final class ClientTabMetrics {
         latest = null;
     }
 
-    public record Snapshot(GamePayloads.TabStatus payload, long receivedAtNanos) {
-        public String header() { return payload.header(); }
-        public String footer() { return payload.footer(); }
+    public record Snapshot(GamePayloads.TabStatus payload, long receivedAtNanos,
+                           Component header, Component footer, Component metricsText) {
+        private Snapshot(GamePayloads.TabStatus payload, long receivedAtNanos) {
+            this(payload, receivedAtNanos, formatted(payload.header()), formatted(payload.footer()), formatted(payload.metricsText()));
+        }
+
+        private static Component formatted(String value) {
+            return value.isEmpty() ? null : TabText.parse(value);
+        }
+
         public boolean metricsEnabled() { return payload.metricsEnabled(); }
         public boolean metricsPresent() { return payload.metricsPresent(); }
-        public String metricsText() { return payload.metricsText(); }
     }
 }

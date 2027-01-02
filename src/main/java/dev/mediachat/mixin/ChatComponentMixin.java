@@ -78,8 +78,8 @@ public abstract class ChatComponentMixin implements ChatVanillaBridge.NativeChat
 
     @Unique
     @Override
-    public void mediachat$clearMessages() {
-        if (allMessages.removeIf(message -> ChatVanillaBridge.isMediaChatMessage(message.content()))) rescaleChat();
+    public void mediachat$removeMessages(java.util.function.Predicate<Component> match) {
+        if (allMessages.removeIf(message -> match.test(message.content()))) rescaleChat();
     }
 
     @Unique

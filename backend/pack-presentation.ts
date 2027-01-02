@@ -5,6 +5,7 @@ import {readJarEntries} from './pack-zip'
 const MANIFEST='META-INF/MANIFEST.MF'
 const MAX_LOGO_BYTES=128*1024
 const MAX_LOGO_DIMENSION=512
+const MAX_REMOTE_LOGO_DIMENSION=1024
 const utf8=new TextDecoder('utf-8',{fatal:true})
 
 export type ModPresentation={title?:string,version?:string,icon?:Uint8Array<ArrayBuffer>}
@@ -21,6 +22,16 @@ function implementationVersion(text:string){
 }
 
 const record=(value:unknown):value is Record<string,unknown>=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value)
+
+export async function resizeRemoteModIcon(bytes:Uint8Array){
+  try{
+    const image=sharp(bytes,{limitInputPixels:MAX_REMOTE_LOGO_DIMENSION**2,failOn:'error'})
+    const {format,width,height}=await image.metadata()
+    if(!format||!['png','jpeg','webp','gif','heif'].includes(format)
+      ||!width||!height||width>MAX_REMOTE_LOGO_DIMENSION||height>MAX_REMOTE_LOGO_DIMENSION)return undefined
+    return Uint8Array.from(await image.resize(64,64,{fit:'inside',withoutEnlargement:true}).png().toBuffer())
+  }catch{return undefined}
+}
 
 async function readLogo(source:Blob,path:unknown){
   if(typeof path!=='string'||path.length>240||!path.toLowerCase().endsWith('.png')||/[\\:\p{Cc}]/u.test(path)||

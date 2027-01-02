@@ -212,7 +212,7 @@ export function administration(s:Store,route:Routes){
         s.audit(me.id,'role.assign',id)
       }
       if(b.quota!==undefined){
-        check(lower,hierarchyError,403)
+        check(lower||me.isOwner&&me.id===id,hierarchyError,403)
         permit(me,'quota.manage')
         check(typeof b.quota==='number'&&Number.isSafeInteger(b.quota)&&b.quota>=0,'Некорректная квота.')
         s.run('UPDATE users SET quota=? WHERE id=?',b.quota,id)

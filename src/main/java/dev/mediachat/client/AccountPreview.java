@@ -19,14 +19,11 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.tinyfd.TinyFileDialogs;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -42,17 +39,19 @@ final class AccountPreview extends Screen {
     private enum Page { LOGIN, WARDROBE }
 
     private enum Tab {
-        PROFILE("Профиль", new ItemStack(Items.PLAYER_HEAD)),
-        SKIN("Скин", new ItemStack(Items.LEATHER_CHESTPLATE)),
-        CAPE("Плащ", new ItemStack(Items.CYAN_BANNER)),
-        WINGS("Элитры", new ItemStack(Items.ELYTRA));
+        PROFILE("Профиль", new ItemStack(Items.PLAYER_HEAD), null),
+        SKIN("Скин", new ItemStack(Items.LEATHER_CHESTPLATE), LookTexture.Part.SKIN),
+        CAPE("Плащ", new ItemStack(Items.CYAN_BANNER), LookTexture.Part.CAPE),
+        WINGS("Элитры", new ItemStack(Items.ELYTRA), LookTexture.Part.WINGS);
 
         final String label;
         final ItemStack icon;
+        final LookTexture.Part texturePart;
 
-        Tab(String label, ItemStack icon) {
+        Tab(String label, ItemStack icon, LookTexture.Part texturePart) {
             this.label = label;
             this.icon = icon;
+            this.texturePart = texturePart;
         }
     }
 
@@ -118,12 +117,6 @@ final class AccountPreview extends Screen {
     private static final int RIGHT = 169;
     private static final int LOGIN_WIDTH = 232;
     private static final int LOGIN_HEIGHT = 140;
-    private static final int MAX_TEXTURE_BYTES = 1024 * 1024;
-    private static final int MAX_CAPE_WIDTH = 1024;
-    private static final int MAX_CAPE_HEIGHT = 512;
-    private static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
-    private static final int IHDR_LENGTH = 13;
-    private static final int IHDR_TYPE = 0x49484452;
     private static final Pattern TEXTURE_PATH =
             Pattern.compile("^/api/looks/[A-Za-z0-9_-]{1,64}/(skin|cape|wings)\\?v=\\d{1,12}$");
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -174,25 +167,6 @@ final class AccountPreview extends Screen {
         String value = element.getAsString();
         Matcher matcher = TEXTURE_PATH.matcher(value);
         return matcher.matches() && expectedPart.equals(matcher.group(1)) ? value : null;
-    }
-
-    private static boolean validTextureDimensions(int width, int height, Tab part) {
-        if (part == Tab.CAPE) {
-            return width >= 64 && height >= 32
-                    && width <= MAX_CAPE_WIDTH && height <= MAX_CAPE_HEIGHT
-                    && width == height * 2;
-        }
-        int expectedHeight = part == Tab.SKIN ? 64 : 32;
-        return width == 64 && height == expectedHeight;
-    }
-
-    private static boolean validPngDimensions(byte[] data, Tab part) {
-        if (data.length < 24 || data.length > MAX_TEXTURE_BYTES) return false;
-        ByteBuffer header = ByteBuffer.wrap(data);
-        return header.getLong() == PNG_SIGNATURE
-                && header.getInt() == IHDR_LENGTH
-                && header.getInt() == IHDR_TYPE
-                && validTextureDimensions(header.getInt(), header.getInt(), part);
     }
 
     private void show(Page next) {
@@ -412,63 +386,34 @@ final class AccountPreview extends Screen {
                     .GET()
                     .build();
             HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
-                    .thenApply(AccountPreview::readTextureBytes)
-                    .whenComplete((data, failure) -> minecraft.execute(() -> {
+                    .thenApply(response -> LookTexture.readResponse(response, part.texturePart))
+                    .whenComplete((image, failure) -> minecraft.execute(() -> {
                         if (screenClosed
                                 || requestEpoch != sessionEpoch
                                 || !Objects.equals(token, GameSession.accessToken())
                                 || !Objects.equals(path, profile.lookPaths[index])) {
+                            if (image != null) image.close();
                             return;
                         }
-                        if (failure != null || data == null || !validPngDimensions(data, part)) {
+                        if (failure != null) {
                             releaseRemoteTexture(index);
                             remoteFailed[index] = true;
                             if (minecraft.screen == this) rebuildWidgets();
                             return;
                         }
                         try {
-                            NativeImage image = NativeImage.read(data);
                             releaseRemoteTexture(index);
                             remoteTextures[index] = minecraft.getTextureManager()
                                     .register("mediachat/account_look", new DynamicTexture(image));
                             loadedRemotePaths[index] = path;
                             remoteFailed[index] = false;
-                        } catch (IOException | RuntimeException e) {
+                        } catch (RuntimeException e) {
+                            image.close();
                             releaseRemoteTexture(index);
                             remoteFailed[index] = true;
                         }
                         if (minecraft.screen == this) rebuildWidgets();
                     }));
-        }
-    }
-
-    private static byte[] readTextureBytes(HttpResponse<InputStream> response) {
-        if (response.statusCode() != 200) {
-            closeQuietly(response.body());
-            throw new IllegalStateException("HTTP " + response.statusCode());
-        }
-        try (InputStream body = response.body(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[8192];
-            int total = 0;
-            int read;
-            while ((read = body.read(buffer)) != -1) {
-                total += read;
-                if (total > MAX_TEXTURE_BYTES) {
-                    throw new IllegalStateException("Texture too large");
-                }
-                out.write(buffer, 0, read);
-            }
-            return out.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to read texture", e);
-        }
-    }
-
-    private static void closeQuietly(InputStream stream) {
-        if (stream == null) return;
-        try {
-            stream.close();
-        } catch (IOException ignored) {
         }
     }
 
@@ -581,22 +526,17 @@ final class AccountPreview extends Screen {
 
     private void importFile(Path path) {
         int i = tab.ordinal();
+        NativeImage image = null;
         try (var input = Files.newInputStream(path)) {
-            byte[] data = input.readNBytes(MAX_TEXTURE_BYTES + 1);
-            if (!validPngDimensions(data, tab)) {
-                status = "";
-                error = tab == Tab.CAPE ? "Нужен PNG 2:1 (64×32..1024×512) до 1 МБ"
-                        : "Нужен PNG 64×" + (tab == Tab.SKIN ? 64 : 32) + " до 1 МБ";
-                rebuildWidgets();
-                return;
-            }
-            NativeImage image = NativeImage.read(data);
+            image = LookTexture.read(input, Files.size(path), tab.texturePart);
             releaseLocalFile(i);
             localFiles[i] = minecraft.getTextureManager().register("mediachat/preview", new DynamicTexture(image));
+            image = null;
             localNames[i] = path.getFileName().toString();
             status = "";
             error = "";
         } catch (IOException | RuntimeException e) {
+            if (image != null) image.close();
             status = "";
             error = "Не удалось открыть PNG";
         }
@@ -636,7 +576,12 @@ final class AccountPreview extends Screen {
         int i = part.ordinal();
         if (localFiles[i] != null) return localFiles[i];
         if (remoteTextures[i] != null) return remoteTextures[i];
-        return part == Tab.SKIN ? currentMinecraftSkin().texture() : null;
+        PlayerSkin vanilla = currentMinecraftSkin();
+        return switch (part) {
+            case PROFILE, SKIN -> vanilla.texture();
+            case CAPE -> vanilla.capeTexture();
+            case WINGS -> vanilla.elytraTexture() != null ? vanilla.elytraTexture() : LookTexture.DEFAULT_WINGS;
+        };
     }
 
     @Override
@@ -743,7 +688,11 @@ final class AccountPreview extends Screen {
                         : remoteTextures[i] == null ? "Загрузка с сайта…"
                         : tab == Tab.SKIN && profile.officialSkin ? "Скин из Minecraft" : "Сохранено на сайте";
             } else {
-                label = tab == Tab.SKIN ? "Скин игрового профиля" : tab == Tab.CAPE ? "Без плаща" : "Без элитр";
+                label = switch (tab) {
+                    case PROFILE, SKIN -> "Скин игрового профиля";
+                    case CAPE -> texture(Tab.CAPE) == null ? "Без плаща" : "Плащ игрового профиля";
+                    case WINGS -> "Игровые элитры";
+                };
             }
             line(g, font.plainSubstrByWidth(label, RIGHT), SIDE, 32,
                     remoteFailed[i] && localFiles[i] == null ? 0x9c2020 : TEXT);

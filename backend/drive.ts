@@ -1,8 +1,9 @@
 import {unlink} from 'node:fs/promises'
 import {join} from 'node:path'
 import {actor,avatarUrl,check,json,now,ok,str,type Routes,type Store,type User} from './core'
+import {invalidateWaterMediaPlaylists,waterMediaPlaylistLinkActive} from './watermedia-playlists'
 
-type DriveFile={id:string,name:string,size:number,mime:string,ownerId:string,ownerName:string,createdAt:string,parentId:string|null,starred:number,trashedAt:string|null,share:string|null}
+type DriveFile={id:string,name:string,size:number,mime:string,ownerId:string,ownerName:string,createdAt:string,parentId:string|null,starred:number,trashedAt:string|null,share:string|null,linkActive?:number|boolean}
 type DriveFolder={id:string,name:string,ownerId:string,ownerName:string,parentId:string|null,starred:number,trashedAt:string|null,createdAt:string}
 type Grant={id:string,name:string,role:'editor'|'viewer'}
 type Access='owner'|'editor'|'viewer'
@@ -45,12 +46,13 @@ function listGrants(s:Store,type:'file'|'folder',id:string,owner:boolean):Grant[
 }
 function fileItem(s:Store,me:User,file:DriveFile){
   const role=access(s,me,file.ownerId,file.parentId,'file',file.id)
-  const {share,shareName,...visible}=file as DriveFile&{shareName?:string|null}
+  const {share,shareName,linkActive,...visible}=file as DriveFile&{shareName?:string|null}
   const water=s.one<{id:string}>('SELECT id FROM watermedia_links WHERE fileId=?',file.id)
   return {...visible,starred:!!s.one('SELECT 1 FROM drive_stars WHERE targetType=\'file\' AND targetId=? AND userId=?',file.id,me.id),access:role,
     grants:listGrants(s,'file',file.id,role==='owner'&&file.ownerId===me.id),url:'/api/content/'+file.id,
     waterUri:water&&!file.trashedAt?'water://remote/'+water.id:null,
-    ...(file.ownerId===me.id?{shareUrl:!file.trashedAt&&share?s.config.origin+'/f/'+share+'/'+encodeURIComponent(shareName??file.name):null}:{})}
+    ...(file.ownerId===me.id?{shareUrl:!file.trashedAt&&share?s.config.origin+'/f/'+share+'/'+encodeURIComponent(shareName??file.name):null,
+      ...(linkActive&&!file.trashedAt?{linkActive:true}:{})}:{})}
 }
 function folderItem(s:Store,me:User,folder:DriveFolder){
   const role=access(s,me,folder.ownerId,folder.parentId,'folder',folder.id)
@@ -80,6 +82,12 @@ function ownedTarget(s:Store,type:'file'|'folder',id:string,me:User){
 function underTrash(s:Store,type:'file'|'folder',row:DriveFile|DriveFolder){
   if(row.trashedAt)return true
   return ancestors(s,row.parentId).some(folder=>!!folder.trashedAt)
+}
+
+function folderName(value:unknown){
+  const name=str(value,180)
+  check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя папки.')
+  return name
 }
 
 type DrivePlayer={id:string,name:string}
@@ -116,7 +124,7 @@ export function drive(s:Store,route:Routes){
         ORDER BY f.name COLLATE NOCASE`,id)
       const files=s.all<Pick<DriveFile,'id'|'name'|'ownerId'|'parentId'|'createdAt'|'size'|'mime'>&{linkActive:number}>(`${trashedFolders}
         SELECT f.id,f.name,f.ownerId,f.parentId,f.createdAt,f.size,f.mime,
-          (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id)) linkActive
+          (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id) OR ${waterMediaPlaylistLinkActive}) linkActive
         FROM files f
         WHERE f.ownerId=? AND f.trashedAt IS NULL AND NOT EXISTS(SELECT 1 FROM trashed t WHERE t.id=f.parentId)
         ORDER BY f.name COLLATE NOCASE`,id)
@@ -130,7 +138,8 @@ export function drive(s:Store,route:Routes){
   })
   route('GET','/api/drive',req=>{
     const me=actor(s,req)
-    const allFiles=s.all<DriveFile>('SELECT f.*,u.name ownerName FROM files f JOIN users u ON u.id=f.ownerId')
+    const allFiles=s.all<DriveFile>(`SELECT f.*,u.name ownerName,
+      CASE WHEN f.ownerId=? THEN ${waterMediaPlaylistLinkActive} ELSE FALSE END linkActive FROM files f JOIN users u ON u.id=f.ownerId`,me.id)
     const allFolders=s.all<DriveFolder>('SELECT f.*,u.name ownerName FROM folders f JOIN users u ON u.id=f.ownerId')
     const files=allFiles.filter(file=>access(s,me,file.ownerId,file.parentId,'file',file.id)&&(!file.trashedAt||file.ownerId===me.id))
       .map(file=>fileItem(s,me,file))
@@ -140,12 +149,31 @@ export function drive(s:Store,route:Routes){
   })
   route('POST','/api/drive/folders',async req=>{
     const b=await json(req),me=actor(s,req,'files.upload')
-    const name=str(b.name,180),parentId=b.parentId===null||b.parentId===undefined?null:str(b.parentId)
-    check(!/[\\/]/.test(name)&&name!=='.'&&name!=='..','Некорректное имя папки.')
+    const name=folderName(b.name),parentId=b.parentId===null||b.parentId===undefined?null:str(b.parentId)
     if(parentId)check(folderAccess(s,me,parentId)!=='viewer','Недостаточно прав для создания папки.',403)
     const id=crypto.randomUUID(),createdAt=now()
     s.run('INSERT INTO folders(id,ownerId,name,parentId,createdAt) VALUES(?,?,?,?,?)',id,me.id,name,parentId,createdAt)
     return folderItem(s,me,s.one<DriveFolder>('SELECT f.*,u.name ownerName FROM folders f JOIN users u ON u.id=f.ownerId WHERE f.id=?',id)!)
+  })
+  route('POST','/api/drive/folder-tree',async req=>{
+    const me=actor(s,req,'files.upload'),b=await json(req)
+    check(Array.isArray(b.folders)&&b.folders.length>0,'Выберите папку для загрузки.')
+    const parentId=b.parentId==null?null:str(b.parentId)
+    const tree=b.folders.map((entry:unknown,index:number)=>{
+      check(entry&&typeof entry==='object'&&'name' in entry&&'parent' in entry,'Некорректная структура папок.')
+      const {name,parent}=entry
+      check(parent===null||typeof parent==='number'&&Number.isSafeInteger(parent)&&parent>=0&&parent<index,'Некорректная структура папок.')
+      return {id:crypto.randomUUID(),name:folderName(name),parent}
+    })
+    return s.atomic(()=>{
+      uploadFolder(s,me,parentId)
+      const timestamp=now()
+      for(const folder of tree){
+        const parent=folder.parent===null?parentId:tree[folder.parent].id
+        s.run('INSERT INTO folders(id,ownerId,name,parentId,createdAt) VALUES(?,?,?,?,?)',folder.id,me.id,folder.name,parent,timestamp)
+      }
+      return {folderIds:tree.map(folder=>folder.id)}
+    })
   })
   route('POST','/api/drive/action',async req=>{
     const b=await json(req),me=actor(s,req)
@@ -211,6 +239,7 @@ export function drive(s:Store,route:Routes){
           }
         }
       })
+      if(action==='trash')invalidateWaterMediaPlaylists(s,me.id)
     }else if(action==='purge'){
       for(const object of objects){
         check(object.row.ownerId===me.id,'Удалять может только владелец.',403)
@@ -245,6 +274,7 @@ export function drive(s:Store,route:Routes){
         for(const id of fileIds)s.run('DELETE FROM files WHERE id=?',id)
       })
       for(const id of fileIds)await unlink(blob(s,id)).catch(()=>{})
+      invalidateWaterMediaPlaylists(s,me.id)
     }else check(false,'Неизвестное действие.')
     return ok
   })

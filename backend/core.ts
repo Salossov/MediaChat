@@ -88,7 +88,7 @@ export type Config={
   dir:string,origin:string,serverKey:string,mods:string,exe:string,newWorld?:boolean
 }
 export const permissions=[
- 'files.upload','files.share','files.manage','packs.view','packs.create','packs.add','packs.official','packs.manage',
+ 'files.upload','files.share','files.manage','packs.view','packs.create','packs.add','packs.official','packs.manage','packs.limit.manage',
  'roles.view','roles.manage','roles.assign','quota.manage','reports.view','chat.send','chat.moderate','groups.create','game.join','minecraft.permissions.manage'
 ]
 const defaults=['files.upload','files.share','packs.view','packs.create','packs.add','chat.send','groups.create','game.join']

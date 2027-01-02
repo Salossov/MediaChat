@@ -15,7 +15,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,13 +43,15 @@ public final class WaterMediaBridge {
     private static final String TOKEN_HEADER = "X-WaterMedia-Token";
     private static final String STORAGE_PATH = "/watermedia";
     private static final String UPLOAD_PATH = "/watermedia/upload";
+    private static final String DEFAULT_STORAGE = "http://localhost:25572";
     private static final Pattern REMOTE_ID = Pattern.compile("[A-Za-z0-9]{1,64}");
+    private static final Pattern PLAYLIST_PATH = Pattern.compile("/watermedia/playlists/[A-Za-z0-9_-]{43}/index\\.m3u8");
     private static final Pattern REMOTE_LINK_IN_TEXT = Pattern.compile(
             "(?<![A-Za-z0-9+.-])(water://remote/[A-Za-z0-9]{1,64})(?![A-Za-z0-9/_\\-?%#]|\\.[A-Za-z0-9])",
             Pattern.CASE_INSENSITIVE);
     private static final long REFRESH_MARGIN_MILLIS = 120_000L;
     private static final long RETRY_DELAY_MILLIS = 30_000L;
-    private static final AtomicBoolean REFRESHING = new AtomicBoolean();
+    private static CompletableFuture<Credential> pendingCredential;
     private static volatile Credential credential;
     private static volatile long retryAfter;
 
@@ -60,8 +63,11 @@ public final class WaterMediaBridge {
     }
 
     static void clear() {
-        credential = null;
-        retryAfter = 0;
+        synchronized (GameSession.class) {
+            credential = null;
+            pendingCredential = null;
+            retryAfter = 0;
+        }
     }
 
     public static boolean isAvailable() {
@@ -303,18 +309,39 @@ public final class WaterMediaBridge {
     }
 
     static Playback openPlayback(String rawUri) {
-        String normalized = normalizeRemoteUri(rawUri);
+        String normalized = normalizePlaybackUri(rawUri);
         if (normalized == null) {
-            return StaticPlayback.error("Укажите ссылку вида water://remote/<id>");
+            return StaticPlayback.error("Укажите ссылку water://remote или плейлист с диска MediaChat");
         }
         if (!isAvailable()) {
             return StaticPlayback.error("WaterMedia 3.0.3 не установлен");
         }
         try {
             Class<?> implClass = Class.forName(PLAYBACK_IMPL, true, WaterMediaBridge.class.getClassLoader());
-            return (Playback) implClass.getMethod("open", String.class).invoke(null, normalized);
+            return (Playback) implClass.getDeclaredMethod("open", String.class).invoke(null, normalized);
         } catch (ReflectiveOperationException | LinkageError | RuntimeException failure) {
             return StaticPlayback.error("Не удалось запустить плеер WaterMedia");
+        }
+    }
+
+    static String normalizePlaybackUri(String raw) {
+        String remote = normalizeRemoteUri(raw);
+        if (remote != null || raw == null || raw.length() > 512) return remote;
+        try {
+            return normalizePlaylistUri(raw, GameApi.origin());
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    static String normalizePlaylistUri(String raw, URI origin) {
+        try {
+            URI actual = URI.create(raw.strip());
+            String path = actual.getRawPath();
+            return path != null && PLAYLIST_PATH.matcher(path).matches() && matchesEndpoint(actual, path, origin)
+                    ? actual.toASCIIString() : null;
+        } catch (IllegalArgumentException ignored) {
+            return null;
         }
     }
 
@@ -335,8 +362,18 @@ public final class WaterMediaBridge {
         long now = System.currentTimeMillis();
         if (active == null || !GameSession.isWaterMediaCredentialCurrent(active)
                 || active.expiresAtMillis() <= now) {
-            refreshIfConfigured();
-            return "";
+            CompletableFuture<Credential> request = refreshIfConfigured();
+            if (request == null) return "";
+            // WaterMedia invokes the upload hook on its file-transfer worker.
+            try {
+                active = request.get();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return "";
+            } catch (ExecutionException unavailable) {
+                return "";
+            }
+            if (!GameSession.isWaterMediaCredentialCurrent(active) || active.expiresAtMillis() <= System.currentTimeMillis()) return "";
         }
         if (active.expiresAtMillis() - now <= REFRESH_MARGIN_MILLIS) refreshIfConfigured();
         return active.token();
@@ -352,27 +389,30 @@ public final class WaterMediaBridge {
         }
     }
 
-    private static void refreshIfConfigured() {
-        if (System.currentTimeMillis() < retryAfter || REFRESHING.get()) return;
-        if (!GameSession.hasGameSession() || !targetsMediaChatStorage()) {
-            retryAfter = 0;
-            credential = null;
-            return;
-        }
-        if (!REFRESHING.compareAndSet(false, true)) return;
-
-        GameSession.requestWaterMediaCredential().whenComplete((next, failure) -> {
-            try {
-                if (failure == null && GameSession.isWaterMediaCredentialCurrent(next)) {
-                    credential = next;
-                    retryAfter = 0;
-                } else {
-                    retryAfter = System.currentTimeMillis() + RETRY_DELAY_MILLIS;
-                }
-            } finally {
-                REFRESHING.set(false);
+    private static CompletableFuture<Credential> refreshIfConfigured() {
+        synchronized (GameSession.class) {
+            if (!GameSession.hasGameSession() || !targetsMediaChatStorage()) {
+                clear();
+                return null;
             }
-        });
+            if (pendingCredential != null) return pendingCredential;
+            if (System.currentTimeMillis() < retryAfter) return null;
+            CompletableFuture<Credential> request = GameSession.requestWaterMediaCredential();
+            pendingCredential = request;
+            request.whenComplete((next, failure) -> {
+                synchronized (GameSession.class) {
+                    if (pendingCredential != request) return;
+                    pendingCredential = null;
+                    if (failure == null && GameSession.isWaterMediaCredentialCurrent(next)) {
+                        credential = next;
+                        retryAfter = 0;
+                    } else {
+                        retryAfter = System.currentTimeMillis() + RETRY_DELAY_MILLIS;
+                    }
+                }
+            });
+            return request;
+        }
     }
 
     private static boolean targetsMediaChatStorage() {
@@ -385,25 +425,51 @@ public final class WaterMediaBridge {
             if (!(value instanceof String configured)) return false;
             String trimmed = configured.endsWith("/")
                     ? configured.substring(0, configured.length() - 1) : configured;
-            URI actual = URI.create(trimmed);
+            URI actual = URI.create(effectiveRemoteStorage(trimmed, network));
             return matchesEndpoint(actual, STORAGE_PATH);
         } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError failure) {
             return false;
         }
     }
 
+    public static String effectiveRemoteStorage(String configured) {
+        if (!DEFAULT_STORAGE.equals(configured) || !GameSession.hasGameSession()) return configured;
+        try {
+            Class<?> configClass = Class.forName(WATERMEDIA_CONFIG, false, WaterMediaBridge.class.getClassLoader());
+            return effectiveRemoteStorage(configured, configClass.getField("network").get(null));
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            return configured;
+        }
+    }
+
+    private static String effectiveRemoteStorage(String configured, Object network) {
+        if (!DEFAULT_STORAGE.equals(configured) || !GameSession.hasGameSession()) return configured;
+        try {
+            Object mode = network.getClass().getField("server").get(network);
+            return resolveRemoteStorage(configured, mode instanceof Enum<?> option && option.name().equals("OFF"), GameApi.origin());
+        } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError failure) {
+            return configured;
+        }
+    }
+
+    static String resolveRemoteStorage(String configured, boolean localServerDisabled, URI origin) {
+        return localServerDisabled && DEFAULT_STORAGE.equals(configured) ? origin.resolve(STORAGE_PATH).toString() : configured;
+    }
+
     static boolean matchesEndpoint(URI actual, String expectedPath) {
+        try {
+            return matchesEndpoint(actual, expectedPath, GameApi.origin());
+        } catch (IllegalArgumentException failure) {
+            return false;
+        }
+    }
+
+    private static boolean matchesEndpoint(URI actual, String expectedPath, URI expected) {
         if (actual == null || !actual.isAbsolute()
                 || actual.getHost() == null
                 || actual.getRawUserInfo() != null
                 || actual.getRawQuery() != null
                 || actual.getRawFragment() != null) {
-            return false;
-        }
-        URI expected;
-        try {
-            expected = GameApi.origin().resolve(expectedPath);
-        } catch (IllegalArgumentException failure) {
             return false;
         }
         String actualScheme = actual.getScheme();

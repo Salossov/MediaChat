@@ -17,7 +17,7 @@ const props=withDefaults(defineProps<{
 const SKIN_PATH_RE=/\/api\/looks\/[^/]+\/skin(?:[?#]|$)/
 const canvas=ref<HTMLCanvasElement>()
 const ready=ref(false)
-const avatarFailed=ref(false)
+const loadedAvatar=ref<string|null>(null)
 
 const safeAvatar=computed(()=>{
   if(!props.avatarUrl||typeof window==='undefined')return null
@@ -32,7 +32,12 @@ const effectiveSkin=computed(()=>{
   return null
 })
 
-const showAvatarImg=computed(()=>Boolean(safeAvatar.value&&!avatarFailed.value))
+const showAvatarImg=computed(()=>Boolean(safeAvatar.value&&loadedAvatar.value===safeAvatar.value))
+
+function avatarLoaded(event:Event){
+  const image=event.currentTarget as HTMLImageElement
+  if(image.src===safeAvatar.value)loadedAvatar.value=image.src
+}
 
 let token=0
 
@@ -60,21 +65,24 @@ function draw(){
   img.src=url.href
 }
 
-watch(safeAvatar,()=>{avatarFailed.value=false})
+watch(safeAvatar,()=>{loadedAvatar.value=null})
 onMounted(draw)
 watch(effectiveSkin,draw)
 </script>
 
 <template>
   <span class="player-avatar" :style="{width:`${size}px`,height:`${size}px`}" aria-hidden="true">
-    <img v-if="showAvatarImg" :src="safeAvatar!" alt="" loading="lazy" decoding="async" @error="avatarFailed=true">
+    <img v-if="safeAvatar" :key="safeAvatar" :src="safeAvatar" alt="" loading="lazy" decoding="async"
+      class="player-avatar-image" :class="{loaded:showAvatarImg}" @load="avatarLoaded">
     <canvas v-show="!showAvatarImg&&ready" ref="canvas" width="8" height="8" />
     <img v-if="!showAvatarImg&&!ready" :src="defaultFace" alt="" class="player-avatar-default">
   </span>
 </template>
 
 <style scoped>
-.player-avatar{display:inline-grid;flex:0 0 auto;place-items:center;overflow:hidden;border:1px solid color-mix(in srgb,var(--line),transparent 25%);border-radius:6px;color:#fff;font-size:12px;font-weight:600;line-height:1}
+.player-avatar{position:relative;display:inline-grid;flex:0 0 auto;place-items:center;overflow:hidden;border:1px solid color-mix(in srgb,var(--line),transparent 25%);border-radius:6px;color:#fff;font-size:12px;font-weight:600;line-height:1}
 .player-avatar img{display:block;width:100%;height:100%;object-fit:cover}
+.player-avatar-image{position:absolute;inset:0;visibility:hidden}
+.player-avatar-image.loaded{visibility:visible}
 .player-avatar canvas,.player-avatar .player-avatar-default{display:block;width:100%;height:100%;image-rendering:pixelated}
 </style>

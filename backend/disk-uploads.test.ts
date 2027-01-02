@@ -60,6 +60,13 @@ test('resumes a disk upload after a restart and commits it once',async()=>{
     expect(finalized.file).toMatchObject({id,name:metadata.name,size})
     expect(await (await send(base+'/'+id+'/finish',{})).json()).toEqual(finalized)
     expect(await (await send('/api/shared-drive')).json()).toMatchObject({used:size,files:[{id}]})
+    const emptyId=uuid()
+    const empty={id:emptyId,name:'empty.txt',size:0,parentId:null,shared:false}
+    expect(await (await send(base,empty)).json()).toMatchObject({received:0})
+    const emptyFinished=await (await send(base+'/'+emptyId+'/finish',{})).json()
+    expect(emptyFinished.file).toMatchObject({id:emptyId,size:0})
+    expect(await (await send(base+'/'+emptyId+'/finish',{})).json()).toEqual(emptyFinished)
+    expect(await (await send('/api/content/'+emptyId)).text()).toBe('')
     const finished=openSync(join(dir,'blobs',id),'r')
     try{
       const actual=new Uint8Array(6)

@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.mediachat.game.GameApi;
+import dev.mediachat.game.WaypointText;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -109,6 +110,7 @@ public final class ClientEvents {
         PreviewKeys.clearChatSwitch();
         ChatConnectionStatus.reset();
         ChatVanillaBridge.clear();
+        WaypointChat.clear();
         ChatNameStyle.clear();
         Minecraft.getInstance().execute(ChatImageCache::clear);
     }
@@ -130,7 +132,9 @@ public final class ClientEvents {
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onPlayerChat(ClientChatReceivedEvent.Player event) {
         var client = Minecraft.getInstance();
-        event.setMessage(ChatNameStyle.decorateNativeMessage(client, event.getSender(), event.getMessage()));
+        if (!WaypointText.isShare(event.getPlayerChatMessage().signedContent())) {
+            event.setMessage(ChatNameStyle.decorateNativeMessage(client, event.getSender(), event.getMessage()));
+        }
         ChatVanillaBridge.markNativeSource(event.getMessage(), ChatVanillaBridge.NativeSource.PLAYER);
     }
 
@@ -138,7 +142,8 @@ public final class ClientEvents {
     public static void sendVanillaChat(ClientChatEvent event) {
         var session = ChatNetwork.sessionStamp();
         String text = event.getMessage().strip();
-        if (event.isCanceled() || !session.valid() || text.isEmpty() || text.startsWith("/")) return;
+        if (event.isCanceled() || !session.valid() || text.isEmpty() || text.startsWith("/")
+                || WaypointText.isShare(text)) return;
         event.setCanceled(true);
         sendVanillaChat(Minecraft.getInstance(), session, text, UUID.randomUUID().toString(), 2);
     }
@@ -149,7 +154,8 @@ public final class ClientEvents {
         ChatNetwork.send("current-server", clientId, text, null).whenComplete((result, error) -> client.execute(() -> {
             if (!session.equals(ChatNetwork.sessionStamp())) return;
             if (error == null && result != null && result.get("message") instanceof JsonObject message) {
-                ChatHud.observe(client, message.get("channelId").getAsString(), "server", message);
+                String channel = message.get("channelId").getAsString();
+                ChatHud.observe(client, channel, channel.equals("global") ? "global" : "server", message);
                 return;
             }
             int status = ChatNetwork.statusCode(error);
@@ -385,6 +391,7 @@ public final class ClientEvents {
                         ChatNameStyle.onResync(mc);
                         ChatListener listener = chatListener;
                         if (listener != null) listener.onResync();
+                        else ChatHud.refreshProjection(mc);
                     }
                 }
                 case "look" -> handleLook(payload);
@@ -445,6 +452,8 @@ public final class ClientEvents {
             listener.onChatInvalidated(channelId, resolvedAction);
         } else if (resolvedAction.equals("message")) {
             ChatHud.fetchRecent(Minecraft.getInstance(), channelId, channelKind == null ? "" : channelKind);
+        } else if (channelId.equals("global") && (resolvedAction.equals("channel") || resolvedAction.equals("resync"))) {
+            ChatHud.refreshProjection(Minecraft.getInstance());
         }
     }
 

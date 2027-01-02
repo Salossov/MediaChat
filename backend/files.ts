@@ -1,10 +1,12 @@
-import {unlink} from 'node:fs/promises'
+import {open,unlink} from 'node:fs/promises'
 import {statSync} from 'node:fs'
 import {join} from 'node:path'
 import {createHash,randomBytes,randomInt} from 'node:crypto'
 import sharp from 'sharp'
-import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,type Routes,type User} from './core'
+import {actor,check,hash,json,now,ok,permit,secret,session,Store,str,uuid,validParent,type Routes,type User} from './core'
 import {drive,driveAccess,uploadFolder} from './drive'
+import {drivePreview} from './drive-previews'
+import {invalidateWaterMediaPlaylists,waterMediaPlaylistLinkActive} from './watermedia-playlists'
 import {diskUploads} from './disk-uploads'
 import {publishLookEvent} from './events'
 import {isValidCapeDimensions,MAX_CAPE_PIXELS,resolveOfficialLook} from './looks'
@@ -23,7 +25,7 @@ import {
 
 type FileRow={id:string,name:string,size:number,mime:string,ownerId:string,ownerName:string,createdAt:string,share:string|null,parentId:string|null,starred:number,trashedAt:string|null}
 type SharedFile=Pick<FileRow,'id'|'name'|'size'|'mime'|'ownerId'|'ownerName'|'createdAt'|'share'>
-type Pack={id:string,ownerId:string,name:string,kind:string,official:number,ownerName:string}
+type Pack={id:string,ownerId:string,name:string,kind:string,official:number,ownerName:string,limitOverride:number|null}
 const filesSource='FROM files f JOIN users u ON f.ownerId=u.id'
 const filesQuery='SELECT f.*,u.name ownerName '+filesSource
 const blob=(s:Store,id:string)=>join(s.config.dir,'blobs',id)
@@ -57,6 +59,7 @@ function lockSharedCapacity(s:Store){
 function classify(head:Buffer){
   if(head.subarray(0,8).toString('hex')==='89504e470d0a1a0a')return head.includes('acTL')?'image/apng':'image/png'
   if(head[0]===255&&head[1]===216&&head[2]===255)return 'image/jpeg'
+  if(/^GIF8[79]a$/.test(head.toString('ascii',0,6)))return 'image/gif'
   if(head.toString('ascii',0,4)==='RIFF'){
     const tag=head.toString('ascii',8,12)
     if(tag==='WEBP')return 'image/webp'
@@ -75,8 +78,8 @@ function classify(head:Buffer){
 function encoded(name:string){return encodeURIComponent(name).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))}
 export function stream(req:Request,path:string,name:string,mime:string){
   const fileStat=statSync(path,{throwIfNoEntry:false})
-  const size=fileStat?.size||0
-  check(size>0,'Содержимое недоступно.',404)
+  check(fileStat?.isFile(),'Содержимое недоступно.',404)
+  const size=fileStat!.size
   const inline=/^(image|audio|video)\//.test(mime)
   const modified=fileStat!.mtime
   const etag='"'+size.toString(16)+'-'+Math.trunc(modified.getTime()).toString(16)+'"'
@@ -112,14 +115,14 @@ export function stream(req:Request,path:string,name:string,mime:string){
     if(partial)headers.set('Content-Range','bytes '+start+'-'+end+'/'+size)
   }
   headers.set('Content-Length',String(end-start+1))
-  const file=Bun.file(path)
-  const ifRangeRejected=!!requestedRange&&!range
-  const body=req.method==='HEAD'?null:partial?file.slice(start,end+1):ifRangeRejected?file.stream():file
-  if(req.method==='HEAD'){
+  if(req.method==='HEAD'||size===0){
     const response=new Response(null,{status:partial?206:200,headers})
     response.headers.set('Content-Length',String(end-start+1))
     return response
   }
+  const file=Bun.file(path)
+  const ifRangeRejected=!!requestedRange&&!range
+  const body=partial?file.slice(start,end+1):ifRangeRejected?file.stream():file
   return new Response(body,{status:partial?206:200,headers})
 }
 function publicMediaHeaders(){
@@ -202,11 +205,16 @@ const waterId=(short=false)=>short
   ?Array.from({length:8},()=>'abcdefghijklmnopqrstuvwxyz0123456789'[randomInt(36)]).join('')
   :randomBytes(32).toString('hex')
 type WaterToken={userId:string,session:string}
-function watermediaIdentity(s:Store,req:Request){
+function watermediaCredential(s:Store,req:Request){
   const raw=req.headers.get('x-watermedia-token')||''
   check(raw.length>=20&&raw.length<=128,'Неверный токен WaterMedia.',401)
-  const token=s.one<WaterToken>('SELECT t.userId,t.session FROM watermedia_tokens t JOIN sessions g ON g.hash=t.session WHERE t.hash=? AND t.expires>? AND g.expires>? AND g.kind=\'game\'',hash(raw),Date.now(),Date.now())
+  const token=s.one<WaterToken>('SELECT userId,session FROM watermedia_tokens WHERE hash=? AND expires>?',hash(raw),Date.now())
   check(token,'Токен WaterMedia истек. Откройте чат и повторите попытку.',401)
+  return token
+}
+function watermediaIdentity(s:Store,token:WaterToken){
+  check(s.one("SELECT 1 FROM sessions WHERE hash=? AND userId=? AND expires>? AND kind='game'",token.session,token.userId,Date.now())
+    &&validParent(s,token.session),'Игровой сеанс завершен.',401)
   const user=s.gameUser(token.userId)
   permit(user,'game.join')
   permit(user,'files.upload')
@@ -214,7 +222,7 @@ function watermediaIdentity(s:Store,req:Request){
   return user
 }
 async function watermediaUpload(s:Store,req:Request){
-  const initial=watermediaIdentity(s,req)
+  const credential=watermediaCredential(s,req)
   const filename=req.headers.get('x-watermedia-filename')||''
   check(filename.length>0&&filename.length<=180&&!/[\x00-\x1f\x7f/\\:]/.test(filename)&&filename!=='.'&&filename!=='..',
     'Некорректное имя файла.')
@@ -225,8 +233,7 @@ async function watermediaUpload(s:Store,req:Request){
   check(size<=limit,'Файл превышает лимит загрузки WaterMedia.',413)
   check(req.body,'Отсутствует тело запроса.')
   let id=''
-  await upload(s,req,{resolveUser:()=>watermediaIdentity(s,req),rawName:true,onCommit:(fileId,user)=>{
-    check(user.id===initial.id,'Аккаунт изменился.',403)
+  await upload(s,req,{resolveUser:()=>watermediaIdentity(s,credential),rawName:true,onCommit:(fileId,user)=>{
     for(let attempt=0;attempt<8;attempt++){
       const candidate=waterId(true)
       if(!s.one('SELECT 1 FROM watermedia_links WHERE id=?',candidate)){id=candidate;break}
@@ -237,12 +244,24 @@ async function watermediaUpload(s:Store,req:Request){
   return new Response(id,{headers:{'Content-Type':'text/plain; charset=utf-8','Content-Length':String(id.length),
     'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'}})
 }
-function canSee(s:Store,pack:Pack,me:User){
+function canSee(s:Store,pack:Pick<Pack,'id'|'ownerId'|'official'>,me:User){
   return !!(pack.official||pack.ownerId===me.id||me.permissions.includes('packs.manage')||
     s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,pack.id))
 }
 function mutable(s:Store,id:string,me:User){
   return assertMutablePack(s,id,me)
+}
+function setPackLimit(s:Store,me:User,id:string,limit:unknown){
+  permit(me,'packs.limit.manage')
+  if(limit===null){
+    s.run('DELETE FROM pack_limits WHERE packId=?',id)
+  }else{
+    check(typeof limit==='number'&&Number.isInteger(limit)&&limit>=0&&limit<=2147483647,'Укажите допустимый лимит набора.')
+    s.run(`INSERT INTO pack_limits(packId,points) VALUES(?,?)
+      ON CONFLICT(packId) DO UPDATE SET points=excluded.points`,id,limit)
+  }
+  s.audit(me.id,'pack.limit',id)
+  return limit
 }
 function packSource(s:Store,id:string,ownerId:string){
   const file=oneFile(s,id)
@@ -385,7 +404,7 @@ function latestSkinHistoryTs(s:Store,userId:string){
   return Number(row?.ts??0)
 }
 export function media(s:Store,route:Routes){
-  for(const method of ['GET','HEAD'] as const)route(method,'/watermedia/',()=>new Response(method==='HEAD'?null:'WaterMedia',{headers:{
+  for(const method of ['GET','HEAD'] as const)for(const path of ['/watermedia/','/watermedia'])route(method,path,()=>new Response(method==='HEAD'?null:'WaterMedia',{headers:{
     'Content-Type':'text/plain; charset=utf-8','Content-Length':'10','Cache-Control':'no-store',
     'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'
   }}))
@@ -396,8 +415,10 @@ export function media(s:Store,route:Routes){
     permit(user,'files.upload')
     permit(user,'files.share')
     const token=secret(),expires=Date.now()+10*60*1000
-    s.run('DELETE FROM watermedia_tokens WHERE session=?',game.hash)
-    s.run('INSERT INTO watermedia_tokens(hash,userId,session,expires) VALUES(?,?,?,?)',hash(token),user.id,game.hash,expires)
+    s.atomic(()=>{
+      s.run('DELETE FROM watermedia_tokens WHERE session=?',game.hash)
+      s.run('INSERT INTO watermedia_tokens(hash,userId,session,expires) VALUES(?,?,?,?)',hash(token),user.id,game.hash,expires)
+    })
     return {token,expiresIn:Math.floor((expires-Date.now())/1000)}
   })
   route('POST','/watermedia/upload',req=>watermediaUpload(s,req))
@@ -600,6 +621,30 @@ export function media(s:Store,route:Routes){
     return serveLookPng(data)
   })
   route('POST','/api/files',req=>upload(s,req))
+  route('POST','/api/drive/text-files',async req=>{
+    const identity=()=>actor(s,req,'files.upload')
+    const user=identity(),b=await json(req,2*1024**2)
+    const name=fileName(b.name)
+    check(typeof b.content==='string','Укажите содержимое текстового файла.')
+    check(typeof b.shared==='boolean','Укажите диск для сохранения.')
+    const parentId=b.parentId==null?null:str(b.parentId)
+    check(!b.shared||parentId===null,'Общий диск не поддерживает папки.')
+    uploadFolder(s,user,parentId)
+    const content=Buffer.from(b.content,'utf8')
+    check(content.byteLength<=256*1024,'Текстовый файл больше 256 КиБ.',413)
+    checkDiskLimit(s,content.byteLength)
+    const {quota,used}=b.shared?sharedCapacity(s):user
+    check(used+content.byteLength<=quota,'Недостаточно места в хранилище.',413)
+    const id=uuid(),path=blob(s,id)
+    const handle=await open(path,'wx')
+    try{
+      try{await handle.writeFile(content)}finally{await handle.close()}
+      return commitUpload(s,identity,user.id,id,name,content.byteLength,'text/plain',parentId,b.shared)
+    }catch(error){
+      await unlink(path).catch(()=>{})
+      throw error
+    }
+  })
   drive(s,route)
   diskUploads(s,route,{
     validate:(user,upload)=>{
@@ -668,7 +713,7 @@ export function media(s:Store,route:Routes){
     if(admin){
       s.audit(me.id,'files.list','all')
       const rows=s.all<FileRow&{linkActive:number}>(`SELECT f.*,u.name ownerName,
-        (f.trashedAt IS NULL AND (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id))) linkActive
+        (f.trashedAt IS NULL AND (f.share IS NOT NULL OR EXISTS(SELECT 1 FROM watermedia_links w WHERE w.fileId=f.id) OR ${waterMediaPlaylistLinkActive})) linkActive
         ${filesSource} ORDER BY createdAt DESC`)
       return {files:rows.map(({linkActive,...file})=>({...item(s,file),linkActive:!!linkActive})),used:me.used,quota:me.quota}
     }
@@ -684,6 +729,7 @@ export function media(s:Store,route:Routes){
     route(method,'/api/shared-drive/files/:id',(req,{id})=>{
       actor(s,req)
       const row=sharedFile(s,id)
+      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(req,blob(s,id),row)
       return stream(req,blob(s,id),row.name,row.mime)
     })
     route(method,'/shared-drive/f/:key/:name',(req,{key,name})=>{
@@ -696,6 +742,7 @@ export function media(s:Store,route:Routes){
       const row=oneFile(s,id)
       check(!row.trashedAt,'Файл недоступен.',404)
       if(me.id!==row.ownerId&&!driveAccess(s,me,row)){permit(me,'files.manage');s.audit(me.id,'file.read',id)}
+      if(new URL(req.url).searchParams.get('preview')==='1')return drivePreview(req,blob(s,id),row)
       return stream(req,blob(s,id),row.name,row.mime)
     })
     route(method,'/f/:key/:name',(req,{key,name})=>{
@@ -707,16 +754,21 @@ export function media(s:Store,route:Routes){
     })
   }
   route('POST','/api/files/:id/share',async(req,{id})=>{
-    const {enabled}=await json(req)
+    const {enabled,revokePlaylists}=await json(req)
     check(typeof enabled==='boolean')
     const me=actor(s,req)
     const row=oneFile(s,id)
     if(row.ownerId!==me.id){permit(me,'files.manage');check(!enabled,'Создать ссылку может только владелец.',403)}
+    if(revokePlaylists!==undefined){
+      check(revokePlaylists===true&&!enabled,'Некорректный отзыв ссылок.')
+      permit(me,'files.manage')
+    }
     check(!row.trashedAt,'Нельзя менять ссылку у объекта в корзине.',409)
     if(enabled&&row.ownerId===me.id)permit(me,'files.share')
     s.run('UPDATE files SET shareName=CASE WHEN ? THEN CASE WHEN share IS NULL THEN name ELSE coalesce(shareName,name) END ELSE NULL END,share=? WHERE id=?',+enabled,enabled?row.share||secret():null,id)
     if(!enabled)s.run('DELETE FROM watermedia_links WHERE fileId=?',id)
     s.audit(me.id,enabled?'file.share':'file.revoke',id)
+    if(!enabled&&(revokePlaylists||row.ownerId!==me.id))invalidateWaterMediaPlaylists(s,row.ownerId,id)
     return item(s,oneFile(s,id))
   })
   route('POST','/api/files/:id/delete',async(req,{id})=>{
@@ -730,13 +782,15 @@ export function media(s:Store,route:Routes){
       s.run('DELETE FROM files WHERE id=?',id)
       s.audit(me.id,'file.delete',id)
     })
+    invalidateWaterMediaPlaylists(s,row.ownerId)
     await unlink(blob(s,id)).catch(()=>console.warn('Остался файл без записи',id))
     return ok
   })
   route('GET','/api/packs',req=>{
     const me=actor(s,req,'packs.view')
-    const rows=s.all<Pack>('SELECT p.*,u.name ownerName FROM packs p JOIN users u ON p.ownerId=u.id ORDER BY official DESC,p.name')
-    return {packs:rows.map(p=>{
+    const rows=s.all<Pack>(`SELECT p.*,u.name ownerName,l.points limitOverride FROM packs p
+      JOIN users u ON p.ownerId=u.id LEFT JOIN pack_limits l ON l.packId=p.id ORDER BY p.official DESC,p.name`)
+    return {packs:rows.map(({limitOverride,...p})=>{
       const editable=canEditPack(p,me)
       const visible=canSee(s,p,me)
       const allItems=visible?s.all<{id:string,name:string,mime:string,fileName:string,url:string,hidden:number,points:number|null,fileId:string}>(`
@@ -753,7 +807,7 @@ export function media(s:Store,route:Routes){
       return {...p,official:!!p.official,
         added:!!s.one('SELECT 1 FROM collection WHERE userId=? AND packId=?',me.id,p.id),
         canEdit:editable,
-        ...(editable?{used,limit:PACK_BUDGET_LIMIT}:{}),
+        ...(editable?{used,limit:limitOverride??PACK_BUDGET_LIMIT,limitOverride}:{}),
         items
       }
     })}
@@ -776,28 +830,37 @@ export function media(s:Store,route:Routes){
     check((b.kind==='sticker'||b.kind==='emoji')&&typeof b.official==='boolean')
     if(b.official)permit(me,'packs.official')
     const id=uuid()
-    s.run('INSERT INTO packs VALUES(?,?,?,?,?)',id,me.id,str(b.name,64),b.kind,+b.official)
+    const name=str(b.name,64),kind=b.kind,official=+b.official
+    s.atomic(()=>{
+      s.run('INSERT INTO packs VALUES(?,?,?,?,?)',id,me.id,name,kind,official)
+      if(b.limit!==undefined)setPackLimit(s,me,id,b.limit)
+    })
     return {ok:true,id}
   })
   route('POST','/api/packs/:id',async(req,{id})=>{
     const b=await json(req)
     const me=actor(s,req)
-    const p=mutable(s,id,me)
     const hasName=b.name!==undefined
     const hasOfficial=b.official!==undefined
-    check(hasName||hasOfficial,'Укажите данные для обновления.')
-    const nextName=hasName?str(b.name,64):p.name
-    let nextOfficial=p.official
-    if(hasOfficial){
-      check(typeof b.official==='boolean')
-      if(b.official!==!!p.official)permit(me,'packs.official')
-      nextOfficial=+b.official
-    }
-    s.atomic(()=>{
-      s.run('UPDATE packs SET name=?,official=? WHERE id=?',nextName,nextOfficial,id)
-      s.audit(me.id,'pack.update',id)
+    const hasLimit=b.limit!==undefined
+    check(hasName||hasOfficial||hasLimit,'Укажите данные для обновления.')
+    return s.atomic(()=>{
+      lockPacks(s,[id])
+      const pack=mutable(s,id,me)
+      const name=hasName?str(b.name,64):pack.name
+      let official=pack.official
+      if(hasOfficial){
+        check(typeof b.official==='boolean')
+        if(b.official!==!!pack.official)permit(me,'packs.official')
+        official=+b.official
+      }
+      if(hasName||hasOfficial){
+        s.run('UPDATE packs SET name=?,official=? WHERE id=?',name,official,id)
+        s.audit(me.id,'pack.update',id)
+      }
+      const limitOverride=hasLimit?setPackLimit(s,me,id,b.limit):pack.limitOverride
+      return {ok:true,id,name,official:!!official,limit:limitOverride??PACK_BUDGET_LIMIT,limitOverride}
     })
-    return {ok:true,id,name:nextName,official:!!nextOfficial}
   })
   route('POST','/api/packs/:id/items',async(req,{id})=>{
     const b=await json(req)

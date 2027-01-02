@@ -131,6 +131,9 @@ export interface ChatUploadedMedia {
 export interface ChatMessage {
   id: string
   channelId: string
+  originServerChannelId?: string
+  originServerName?: string
+  importedFromServer?: boolean
   senderId: string
   senderName: string
   senderMinecraftName: string
@@ -241,6 +244,7 @@ export interface ChatSnapshot {
   user: ChatUser
   serverStatus: ChatServerStatus
   activeServerId: string | null
+  mergedServerChannelIds?: string[]
   chatMediaMaxBytes?: number
   channels: Array<{ channel: ChatChannel; messages: ChatMessage[] }>
 }
@@ -309,6 +313,9 @@ export interface RawChatChannel {
 export interface RawChatMessage {
   id: string
   channelId: string
+  originServerChannelId?: string
+  originServerName?: string
+  importedFromServer?: boolean
   senderId: string
   senderName: string
   senderMinecraftName?: string | null
@@ -331,6 +338,7 @@ export interface RawChatSnapshot {
   user: ChatUser
   serverStatus?: ChatServerStatus
   activeServerId?: string | null
+  mergedServerChannelIds?: string[]
   chatMediaMaxBytes?: number
   channels: Array<{ channel: RawChatChannel; messages: RawChatMessage[] }>
 }
@@ -524,6 +532,9 @@ export function normalizeMessage(raw: RawChatMessage): ChatMessage {
   return {
     id: raw.id,
     channelId: raw.channelId,
+    originServerChannelId: raw.originServerChannelId,
+    originServerName: raw.originServerName,
+    importedFromServer: raw.importedFromServer === true,
     senderId: raw.senderId,
     senderName: raw.senderName,
     senderMinecraftName: raw.senderMinecraftName || raw.senderName,
@@ -565,6 +576,7 @@ export const messengerApi: MessengerApi = {
       user: raw.user,
       serverStatus: raw.serverStatus ?? 'legacy',
       activeServerId: raw.activeServerId ?? null,
+      mergedServerChannelIds: raw.mergedServerChannelIds ?? [],
       ...(typeof raw.chatMediaMaxBytes === 'number' && Number.isSafeInteger(raw.chatMediaMaxBytes) && raw.chatMediaMaxBytes > 0
         ? { chatMediaMaxBytes: raw.chatMediaMaxBytes }
         : {}),

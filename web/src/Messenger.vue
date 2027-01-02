@@ -387,6 +387,7 @@ function isGrouped(index: number): boolean {
   if (!prev || !curr) return false
   if (curr.status !== 'sent' || prev.status !== 'sent') return false
   if (prev.senderId !== curr.senderId) return false
+  if (prev.originServerChannelId !== curr.originServerChannelId || Boolean(prev.importedFromServer) !== Boolean(curr.importedFromServer)) return false
   if (dayKey(prev.createdAt) !== dayKey(curr.createdAt)) return false
   const delta = Date.parse(curr.createdAt) - Date.parse(prev.createdAt)
   return Number.isFinite(delta) && delta >= 0 && delta < 5 * 60 * 1000
@@ -2000,6 +2001,9 @@ onBeforeUnmount(() => {
                       <div v-if="!isGrouped(index)" class="messenger-msg-head">
                         <span class="messenger-msg-author"><span v-for="(part, index) in nameGlyphs(messageAuthorName(msg), msg.senderNameColors ?? [])" :key="index" :style="msg.senderNameColors?.length ? { color: part.color } : undefined">{{ part.glyph }}</span></span>
                         <span v-if="msg.senderHandle" class="messenger-msg-handle"><span v-for="(part, index) in nameGlyphs('@' + msg.senderHandle, msg.senderNameColors ?? [], 0.8)" :key="index" :style="msg.senderNameColors?.length ? { color: part.color } : undefined">{{ part.glyph }}</span></span>
+                        <span v-if="msg.originServerName" class="messenger-msg-handle">
+                          {{ msg.importedFromServer ? site.t(`Импортировано из ${msg.originServerName}`, `Imported from ${msg.originServerName}`) : msg.originServerName }}
+                        </span>
                         <time class="messenger-msg-time" :datetime="msg.createdAt">
                           {{ formatShortTime(msg.createdAt) }}
                         </time>

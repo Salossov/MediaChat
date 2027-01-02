@@ -79,8 +79,9 @@ export const Wardrobe = (() => {
       const yz = pz * chy + x * shy
       return project([yx, -8 + py, yz])
     }
-    const faces: { depth: number, paint: () => void }[] = []
-    function box(img: Texture, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false, uvScaleX = 1, uvScaleY = 1, projector = project) {
+    type Face = { depth: number, paint: () => void }
+    const bodyFaces: Face[] = [], headFaces: Face[] = [], accessoryFaces: Face[] = []
+    function box(img: Texture | null, center: Point, w: number, h: number, d: number, u: number, v: number, extra = 0, roll = 0, mirror = false, projector = project, faces = bodyFaces) {
       const X = w / 2 + extra, Y = h / 2 + extra, Z = d / 2 + extra
       const point = (x: number, y: number, z: number) => projector([center[0] + x * Math.cos(roll) - y * Math.sin(roll), center[1] + y * Math.cos(roll) + x * Math.sin(roll), center[2] + z])
       function face(a: Point, b: Point, e: Point, tx: number, ty: number, tw: number, th: number, shade: number) {
@@ -92,7 +93,8 @@ export const Wardrobe = (() => {
             g.save()
             g.transform((bx - ax) / tw, (by - ay) / tw, (ex - ax) / th, (ey - ay) / th, ax, ay)
             if (mirror) { g.translate(tw, 0); g.scale(-1, 1) }
-            g.drawImage(img, (u + tx) * uvScaleX, (v + ty) * uvScaleY, tw * uvScaleX, th * uvScaleY, 0, 0, tw, th)
+            if (img) g.drawImage(img, u + tx, v + ty, tw, th, 0, 0, tw, th)
+            else { g.fillStyle = '#9291a2'; g.fillRect(0, 0, tw, th) }
             if (shade && !extra) { g.fillStyle = 'rgba(12,10,32,' + shade + ')'; g.fillRect(0, 0, tw, th) }
             g.restore()
           }
@@ -110,11 +112,11 @@ export const Wardrobe = (() => {
     function capeBox(img: Texture, center: Point, w: number, h: number, d: number) {
       const X = w / 2, Y = h / 2, Z = d / 2
       const ux = img.width / 64, uy = img.height / 32
-      const point = (x: number, y: number, z: number) => project([center[0] + x, center[1] + y, center[2] + z])
+      const point = (x: number, y: number, z: number) => project([center[0] + x, center[1] + y, center[2] + z - (y + Y) * .1])
       function face(a: Point, b: Point, e: Point, tx: number, ty: number, tw: number, th: number, shade: number) {
         const [ax, ay, az] = point(...a), [bx, by, bz] = point(...b), [ex, ey, ez] = point(...e)
         if ((bx - ax) * (ey - ay) - (by - ay) * (ex - ax) <= 0.001) return
-        faces.push({
+        accessoryFaces.push({
           depth: (bz + ez) / 2,
           paint() {
             g.save()
@@ -134,25 +136,35 @@ export const Wardrobe = (() => {
     }
     if (body) {
       const thin = look.thin ? 3 : 4
-      function layer(position: Point, w: number, h: number, d: number, x: number, y: number, u: number, v: number, projector = project) {
-        box(body!, position, w, h, d, x, y, 0, 0, false, 1, 1, projector)
-        box(body!, position, w, h, d, u, v, h === 8 ? .35 : .18, 0, false, 1, 1, projector)
+      function layer(position: Point, w: number, h: number, d: number, x: number, y: number, u: number, v: number, projector = project, faces = bodyFaces) {
+        box(body!, position, w, h, d, x, y, 0, 0, false, projector, faces)
+        box(body!, position, w, h, d, u, v, h === 8 ? .35 : .18, 0, false, projector, faces)
       }
-      layer([0, -12, 0], 8, 8, 8, 0, 0, 32, 0, hasHeadPose ? projectHead : project)
+      layer([0, -12, 0], 8, 8, 8, 0, 0, 32, 0, hasHeadPose ? projectHead : project, headFaces)
       layer([0, -2, 0], 8, 12, 4, 16, 16, 16, 32)
       layer([-4 - thin / 2, -2, 0], thin, 12, 4, 40, 16, 40, 32)
       layer([4 + thin / 2, -2, 0], thin, 12, 4, 32, 48, 48, 48)
       layer([-2, 10, 0], 4, 12, 4, 0, 16, 0, 32)
       layer([2, 10, 0], 4, 12, 4, 16, 48, 0, 48)
     }
-    // Never show cape and wings at the same time
-    if (part === 'wings' && wings) {
+    if (part === 'wings') {
       const z = body ? -4 : 0
-      for (const side of [-1, 1]) box(wings, [side * 6.4, 2, z], 10, 20, 2, 22, 0, 0, -side * .28, side === 1)
+      for (const side of [-1, 1]) box(wings, [side * 6.4, 2, z], 10, 20, 2, 22, 0, 0, -side * .28, side === 1, project, accessoryFaces)
     } else if (cape) {
-      capeBox(cape, [0, 0, body ? -3.3 : 0], 10, 16, 1)
+      capeBox(cape, [0, 0, body ? -2.85 : 0], 10, 16, 1)
     }
-    faces.sort((a, b) => a.depth - b.depth).forEach(f => f.paint())
+    const paint = (faces: Face[]) => faces.sort((a, b) => a.depth - b.depth).forEach(face => face.paint())
+    // The torso and limbs lie entirely in front of the accessory. Sort the two groups across
+    // that plane so a long leg face cannot paint over the cape when viewed from behind.
+    if (c >= 0) paint(accessoryFaces)
+    if (accessoryFaces.length && c < 0 && sp > 0) {
+      paint(bodyFaces)
+      paint(accessoryFaces)
+      paint(headFaces)
+    } else {
+      paint(bodyFaces.concat(headFaces))
+      if (c < 0) paint(accessoryFaces)
+    }
     return true
   }
   return { draw, tile, texture }

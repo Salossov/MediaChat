@@ -159,6 +159,15 @@ test('assignment cannot grant system roles or permissions the actor does not hol
   expect(target).toBeTruthy()
 })
 
+test('the instance owner can raise their own quota',async()=>{
+  const {store,addUser,call}=fixture()
+  const owner=addUser('owner-user',['everyone'])
+  store.run('INSERT INTO instance_owners(userId) VALUES(?)','owner-user')
+  const quota=store.user('owner-user').quota+1024**3
+  await call('POST','/api/admin/users/:id',owner,{quota},{id:'owner-user'})
+  expect(store.user('owner-user').quota).toBe(quota)
+})
+
 test('role member actions preserve other roles, match assignment guards, and record who changed them',async()=>{
   const {store,addRole,addUser,call}=fixture()
   addRole('manager',50,['roles.view','roles.assign'],[])

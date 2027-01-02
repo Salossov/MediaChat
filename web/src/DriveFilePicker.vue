@@ -4,15 +4,10 @@ import {
   ArrowLeft,
   ChevronRight,
   Cloud,
-  File as FileIcon,
-  Film,
-  Folder,
   FolderOpen,
   HardDrive,
-  Image as ImageIcon,
   Link2,
   LoaderCircle,
-  Music,
   RefreshCw,
   Search,
   Star,
@@ -20,7 +15,9 @@ import {
   X,
 } from 'lucide-vue-next'
 import './drivePicker.css'
-import { errorText, get, siteUrl } from './api'
+import { errorText, get } from './api'
+import DriveFileName from './DriveFileName.vue'
+import DriveThumbnail from './DriveThumbnail.vue'
 import {
   DRIVE_PICKER_SCOPES,
   buildBreadcrumbs,
@@ -49,6 +46,7 @@ const props = withDefaults(defineProps<{
   initialScope?: DrivePickerScope
   busy?: boolean
   error?: string
+  ownedOnly?: boolean
 }>(), {
   title: 'Выбрать файл с диска MediaChat',
   confirmLabel: 'Выбрать',
@@ -76,6 +74,9 @@ const scopeIcons = {
 } as const
 
 const scope = ref<DrivePickerScope>(props.initialScope)
+const scopes = computed(() => DRIVE_PICKER_SCOPES.filter(item =>
+  !props.ownedOnly || (item.id !== 'shared' && item.id !== 'common')
+))
 const folderId = ref<string | null>(null)
 const query = ref('')
 const onlyCompatible = ref(Boolean(props.accept && (props.accept.mimes?.length || props.accept.mimePrefixes?.length || props.accept.extensions?.length)))
@@ -121,7 +122,7 @@ const breadcrumbs = computed(() =>
 
 const visibleItems = computed(() =>
   filterPickerItems({
-    personalItems: personalItems.value,
+    personalItems: props.ownedOnly ? personalItems.value.filter(item => item.access === 'owner') : personalItems.value,
     commonFiles: commonFiles.value,
     scope: scope.value,
     folderId: folderId.value,
@@ -143,15 +144,6 @@ const searchPlaceholder = computed(() => {
   if (folderId.value) return 'Поиск в папке'
   return 'Поиск в разделе'
 })
-
-function rowIcon(entry: DrivePickerEntry) {
-  const kind = entryKind(entry)
-  if (kind === 'folder') return Folder
-  if (kind === 'image') return ImageIcon
-  if (kind === 'video') return Film
-  if (kind === 'audio') return Music
-  return FileIcon
-}
 
 function rowHint(entry: DrivePickerEntry): string {
   const parts: string[] = []
@@ -349,7 +341,7 @@ watch(() => props.open, async isOpen => {
     selectedId.value = null
     folderId.value = null
     query.value = ''
-    scope.value = props.initialScope
+    scope.value = scopes.value.some(item => item.id === props.initialScope) ? props.initialScope : 'mine'
     onlyCompatible.value = hasTypeConstraint.value
     personalLoaded.value = false
     commonLoaded.value = false
@@ -406,7 +398,7 @@ onBeforeUnmount(() => {
     <div class="dfp-body">
       <nav class="dfp-scopes" aria-label="Разделы диска">
         <button
-          v-for="item in DRIVE_PICKER_SCOPES"
+          v-for="item in scopes"
           :key="item.id"
           type="button"
           class="dfp-scope-btn"
@@ -556,25 +548,9 @@ onBeforeUnmount(() => {
                   @keydown="onRowKeydown($event, entry, index)"
                 >
                   <span class="dfp-row-name">
-                    <span class="dfp-thumb" :class="entryKind(entry)">
-                      <img
-                        v-if="isDrivePickerFile(entry) && entryKind(entry) === 'image' && siteUrl(entry.url)"
-                        :src="siteUrl(entry.url)"
-                        alt=""
-                        loading="lazy"
-                        draggable="false"
-                      >
-                      <component
-                        :is="rowIcon(entry)"
-                        v-else
-                        :size="18"
-                        :fill="isDrivePickerFile(entry) ? 'none' : 'currentColor'"
-                        :stroke-width="1.6"
-                        aria-hidden="true"
-                      />
-                    </span>
+                    <DriveThumbnail class="dfp-thumb" :kind="entryKind(entry)" :url="isDrivePickerFile(entry)?entry.url:undefined" :size="18"/>
                     <span class="dfp-label">
-                      <strong>{{ entry.name }}</strong>
+                      <strong><DriveFileName :name="entry.name" :file="isDrivePickerFile(entry)"/></strong>
                       <small v-if="rowHint(entry)">{{ rowHint(entry) }}</small>
                     </span>
                     <span class="dfp-badges">

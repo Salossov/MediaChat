@@ -51,7 +51,7 @@ public final class ChatVanillaBridge {
 
     public interface NativeChatLayout {
         void mediachat$addMessage(Component content);
-        void mediachat$clearMessages();
+        void mediachat$removeMessages(java.util.function.Predicate<Component> match);
         void mediachat$drawPlayerTooltip(GuiGraphics graphics, int x, int y);
     }
 

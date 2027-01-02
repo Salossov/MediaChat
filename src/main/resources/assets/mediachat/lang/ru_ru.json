@@ -30,6 +30,7 @@
   "screen.mediachat.login.signed_in": "MediaChat: вход выполнен",
   "screen.mediachat.login.signed_out": "MediaChat: вход не выполнен",
   "screen.mediachat.hud.attachment": "Вложение",
+  "screen.mediachat.hud.imported_from": "[Из истории %s] ",
   "screen.mediachat.hud.sticker": "Стикер",
   "screen.mediachat.hud.image": "Изображение",
   "screen.mediachat.hud.emoji": "Эмодзи",

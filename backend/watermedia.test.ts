@@ -109,6 +109,8 @@ describe('live HTTP WaterMedia and stream range behavior',()=>{
     expect(headRes.status).toBe(200)
     expect(headRes.headers.get('content-length')).toBe('10')
     expect((await headRes.arrayBuffer()).byteLength).toBe(0)
+    expect(await (await fetch(origin+'/watermedia')).text()).toBe('WaterMedia')
+    expect((await fetch(origin+'/watermedia',{method:'HEAD'})).headers.get('content-length')).toBe('10')
   })
 
   it('serves exact GET/HEAD 206 byte ranges and CORS over live Bun/Elysia for /watermedia, /f, /api/content and /api/items',async()=>{
@@ -263,5 +265,56 @@ describe('live HTTP WaterMedia and stream range behavior',()=>{
     }),{})).rejects.toMatchObject({status:401})
     expect(db.one('SELECT 1 FROM files WHERE name=?','revoked-web.bin')).toBeNull()
     expect(readdirSync(join(db.config.dir,'blobs'))).toHaveLength(0)
+  })
+
+  it('lets an authenticated transfer finish after rotating its upload credential',async()=>{
+    const handlers=new Map<string,(req:Request,params:Params)=>unknown>()
+    media(db,((method,path,fn)=>handlers.set(method+' '+path,fn)) as Routes)
+    const mint=()=>handlers.get('POST /api/game/watermedia/token')!(
+      new Request(origin+'/api/game/watermedia/token',{method:'POST',headers:{Authorization:'Bearer '+tokens.game}}),{}
+    ) as {token:string}
+    const {token}=mint()
+    let controller!:ReadableStreamDefaultController<Uint8Array>
+    const body=new ReadableStream<Uint8Array>({start(value){controller=value}})
+    const upload=handlers.get('POST /watermedia/upload')!
+    const headers={'X-WaterMedia-Token':token,'X-WaterMedia-Filename':'transfer.bin','Content-Length':String(payload.length)}
+    const active=upload(new Request(origin+'/watermedia/upload',{method:'POST',headers,body}),{}) as Promise<Response>
+    controller.enqueue(payload.slice(0,16))
+    expect(mint().token).not.toBe(token)
+    controller.enqueue(payload.slice(16))
+    controller.close()
+    expect(await (await active).text()).toMatch(/^[a-z0-9]{8}$/)
+    await expect(upload(new Request(origin+'/watermedia/upload',{method:'POST',headers,body:payload}),{})).rejects.toMatchObject({status:401})
+    expect(db.one('SELECT count(*) count FROM files')).toEqual({count:1})
+  })
+
+  it('lets a moderator revoke playlist-only access and invalidates a playlist on file deletion',async()=>{
+    db.run("INSERT INTO roles(id,name,color,position,allow,deny,system) VALUES('moderator','Moderator','#000000',10,'[\"files.manage\"]','[]',0)")
+    db.run("INSERT INTO membership(userId,roleId) VALUES('viewer','moderator')")
+    const fileId='playlist-source'
+    const playlistId=secret()
+    const stamp=new Date().toISOString()
+    writeFileSync(join(db.config.dir,'blobs',fileId),payload)
+    db.run("INSERT INTO files(id,ownerId,name,size,mime,createdAt) VALUES(?,'owner','source.mp4',?,'video/mp4',?)",fileId,payload.length,stamp)
+    db.run("INSERT INTO watermedia_playlists(id,ownerId,state,createdAt) VALUES(?,'owner','ready',?)",playlistId,stamp)
+    db.run("INSERT INTO watermedia_playlist_files(playlistId,fileId,name,position) VALUES(?,?,'source.mp4',0)",playlistId,fileId)
+    const status=()=>db.one<{state:string}>('SELECT state FROM watermedia_playlists WHERE id=?',playlistId)?.state
+    const request=(path:string,token:string,body?:Record<string,boolean>)=>fetch(origin+path,{
+      method:'POST',headers:{Cookie:'mc_session='+token,...(body?{'Content-Type':'application/json'}:{})},
+      body:body?JSON.stringify(body):undefined,
+    })
+    const sharePath='/api/files/'+fileId+'/share'
+    const listed=await fetch(origin+'/api/admin/files',{headers:{Cookie:'mc_session='+tokens.viewer}})
+    expect(await listed.json()).toMatchObject({files:[{id:fileId,linkActive:true}]})
+
+    expect((await request(sharePath,tokens.owner,{enabled:false})).status).toBe(200)
+    expect(status()).toBe('ready')
+    expect((await request(sharePath,tokens.owner,{enabled:false,revokePlaylists:true})).status).toBe(403)
+    expect((await request(sharePath,tokens.viewer,{enabled:false,revokePlaylists:true})).status).toBe(200)
+    expect(status()).toBe('error')
+
+    db.run("UPDATE watermedia_playlists SET state='ready',error=NULL WHERE id=?",playlistId)
+    expect((await request('/api/files/'+fileId+'/delete',tokens.owner)).status).toBe(200)
+    expect(status()).toBe('error')
   })
 })
